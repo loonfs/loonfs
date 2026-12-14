@@ -331,17 +331,24 @@ Replaying a fork's unmerged commits onto a fresh fork of its parent namespace wh
 
 ### Writer position
 
-The in-memory head and manifest that an active writer session plans commits against. Reads in the writer's process start from the writer position instead of probing the WAL. The position advances on every local commit (before acknowledgement) and onto every manifest that the session's [publication lane](#publication-lane) publishes, each of which builds on the session's newest published manifest. Only the session's queues (the commit queue and the publication lane) change the position, so a read never changes it itself.
+The in-memory head and manifest that an active writer session plans commits against. Reads in the writer's runtime start from the writer position instead of probing the WAL. The position advances on every local commit (before acknowledgement) and onto every manifest that the session's [publication lane](#publication-lane) publishes, each of which builds on the session's newest published manifest. Only the session's queues (the commit queue and the publication lane) change the position, so a read never changes it itself.
 
-A manifest check of the position (a HEAD of the next manifest number and a conditional read of `boundary.json`) finds a newer manifest when the session's own publication is between its put and its record, or after another writer's claim. The read then asks the session to settle its position: the session waits for its publication lane, and when the position doesn't follow a newer manifest of the session's own, it loads the namespace again from the store under its writer epoch, which fences the session after a claim. `strong` reads wait for a fresh manifest check, while `eventual` reads wait only past `max_staleness_ms`. See [Replaying the visible WAL](format.md#42-replaying-the-visible-wal).
+A manifest check of the position (a HEAD of the next manifest number and a conditional read of `boundary.json`) finds a newer manifest when the session's own publication is between its put and its record, or after another writer's claim. The read then asks the session to settle its position: the session waits for its publication lane, and when the position doesn't follow a newer manifest of the session's own, it loads the namespace again from the store under its writer epoch, which fences the session after a claim. `strong` reads wait for a fresh manifest check, while `eventual` reads wait only past `max_staleness_ms`. A read whose checks never confirm the position returns `store_contention`, and a read that finds no position loads the head only between the session's [engine turns](#engine-turn), so it starts from a position that a turn stored meanwhile. See [Replaying the visible WAL](format.md#42-replaying-the-visible-wal).
 
+### Head gate
+
+A read-write lock per namespace in a runtime that orders the reads that load the namespace's head from the store against the [engine turns](#engine-turn) of its [writer session](#writer-session). Every turn takes it exclusively until the session has stored its [writer position](#writer-position), and a read takes it shared while it loads, so no read's load is in flight when a position appears. The runtime keeps one gate per namespace for every handle on it, writable or read-only, so a read through a read-only handle takes the same gate as the session's turns, even after the runtime's last writable handle is dropped. Reads from the position, and reads from the cached head within the maximum staleness, don't take it. See [Warm reads from a local writer position](format.md#warm-reads-from-a-local-writer-position).
+
+### Engine turn
+
+One task's use of a [writer session](#writer-session)'s commit engine, from the lock of the engine to its release, which stores the engine's [writer position](#writer-position) for reads. An open's claim, a commit batch, a load of the position, a settle, a retention advance and a deletion each run in a turn, one turn at a time, and each takes the namespace's [head gate](#head-gate) exclusively before the engine. See [Warm reads from a local writer position](format.md#warm-reads-from-a-local-writer-position).
 ### Consistency
 
 How recently a live read confirms the namespace [head](#head): `eventual` (the default) skips head confirmation while the last confirmation is younger than the runtime's `max_staleness_ms` setting, while `strong` confirms the head before every read. An HTTP request sets it with the `consistency` parameter, and a Rust caller sets it on the handle that the read goes through. Pinned reads (such as snapshot reads) have no consistency. See [Read consistency](api.md#read-consistency).
 
 ### Eventual read
 
-A live read using `eventual` [consistency](#consistency). While the cached head (or local [writer position](#writer-position)) was confirmed less than `max_staleness_ms` ago (1 second by default), the read sends no head-confirmation request and serves monotonically non-decreasing state within that process. See [Read consistency](api.md#read-consistency).
+A live read using `eventual` [consistency](#consistency). While the cached head (or local [writer position](#writer-position)) was confirmed less than `max_staleness_ms` ago (1 second by default), the read sends no head-confirmation request and serves monotonically non-decreasing state within that runtime. See [Read consistency](api.md#read-consistency).
 
 ### Revalidation bound
 

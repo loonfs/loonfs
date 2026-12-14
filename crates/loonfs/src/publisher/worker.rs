@@ -312,16 +312,9 @@ impl NamespacePublisher {
         // embedding crates) exceed rustc's type-recursion depth.
         let publish = Box::pin(engine.publish_batch(candidates, clock)).await;
         let fold_start = self.record_publication(&publish);
-        // A publication that wrote a sequence invalidates the cached head,
-        // which a read may have cached below the put, before any caller hears
-        // the outcome. Whether the session keeps a position can still change
-        // before the engine's release, because the lane can fence the session,
-        // so the rule doesn't ask.
-        if publish.published_seq.is_some() {
-            self.context
-                .runtime_core
-                .invalidate_namespace_read_cache(&self.namespace_id);
-        }
+        // The engine's release drops the cached head, which a read may have
+        // cached below the put, before any caller hears the outcome (see
+        // `NamespacePublisher::release_engine`).
         drop(engine);
         if let Some(start) = fold_start {
             let _ = start.send(());

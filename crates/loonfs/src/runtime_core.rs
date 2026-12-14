@@ -33,7 +33,9 @@ mod read_position;
 mod read_retry;
 
 pub(crate) use read_heads::HeadConfirmation;
-pub(crate) use read_position::{CheckedPosition, HeadPositions, ReadPositionSlot};
+pub(crate) use read_position::{
+    position_contention, CheckedPosition, HeadPositions, ReadPositionSlot,
+};
 
 /// The object-store client, settings, budget, clocks, caches, and metrics
 /// that read-only and writable runtimes share.
@@ -77,6 +79,9 @@ struct RuntimeCoreInner {
     /// runtime sets it once, after it builds its publisher registry. Weak,
     /// because the registry keeps this core.
     head_positions: OnceLock<Weak<dyn HeadPositions>>,
+    /// The head gate of each namespace that a read or a session through this
+    /// core keeps (see [`Self::head_gate`]).
+    head_gates: std::sync::Mutex<read_heads::HeadGates>,
 }
 
 impl RuntimeCore {
@@ -117,6 +122,7 @@ impl RuntimeCore {
                 object_cache: Arc::new(metadata_cache.objects),
                 instruments,
                 head_positions: OnceLock::new(),
+                head_gates: std::sync::Mutex::default(),
             }),
         }
     }
@@ -277,9 +283,10 @@ impl RuntimeCore {
         Arc::clone(&self.inner.metadata_segment_cache)
     }
 
-    /// This core's view of the head and WAL-tail caches, where each writer
-    /// session's position becomes the namespace's cached head, with its WAL
-    /// tail, when the position ends.
+    /// This core's view of the head and WAL-tail caches. A writer session's
+    /// position becomes the namespace's cached head at a healthy end of the
+    /// session, and its WAL tail goes into the cache at every end of the
+    /// position (see [`ReadPositionSlot`]).
     pub(crate) fn head_and_wal_tail_cache(&self) -> Arc<HeadAndWalTailCache> {
         Arc::clone(&self.inner.head_and_wal_tail_cache)
     }

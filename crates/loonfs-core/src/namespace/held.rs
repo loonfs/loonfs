@@ -213,10 +213,10 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// "Checking an in-memory manifest").
     ///
     /// `observed` is an observation read before the HEAD request, or before
-    /// an earlier request whose answer this check completes, such as a cached
-    /// view's WAL probe. `held` keeps the boundary that the check read, and
-    /// when the manifest is the newest, it takes `observed` as its check time
-    /// if `observed` is younger than its own.
+    /// an earlier request whose answer this check completes. `held` keeps the
+    /// boundary that the check read, and when the manifest is the newest, it
+    /// takes `observed` as its check time if `observed` is younger than its
+    /// own.
     pub(crate) async fn check_newest<M: HeldManifestForm>(
         &self,
         held: &mut Held<M>,

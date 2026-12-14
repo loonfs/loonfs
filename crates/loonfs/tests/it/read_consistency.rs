@@ -461,33 +461,42 @@ async fn an_eventual_read_after_a_strong_read_of_a_head_too_large_to_cache_loads
     peer.shutdown().await.expect("peer shutdown");
 }
 
-/// Checks that an eventual read after another writer's takeover drops the
-/// writer's position reads at the current head, not at a head from before
-/// the position.
+/// Checks that a commit that loads the session's position waits for a
+/// read's load in flight, and that the reads after it never return a head
+/// older than the load's.
 ///
-/// A read that loads the namespace while the writer has no position can
-/// finish after the writer's next commit starts a new position, with a head
-/// older than the reads from that position. The test parks that load's
-/// manifest check until the commit returns. After the takeover, the first
-/// eventual read past its maximum staleness runs the session's check, which
-/// finds the new writer's claim, so the runtime drops the position and the
-/// cached head it became, and the read loads the namespace again.
-#[tokio::test]
-async fn an_eventual_read_after_a_dropped_position_reads_the_current_head() {
-    let fixture = writer_position_reads::fixture("dropped-position", Parked::LoadChecks).await;
-    let gate = fixture.recording.inner();
-    // Dropping the position makes the next read load the namespace from the
-    // store.
+/// The test drops the session's position, so the next commit and the next
+/// read each load the namespace from the store. A strong read's load waits
+/// at its last manifest check. A commit started then sends nothing until
+/// the load returns, because every turn of the session's engine waits for
+/// the namespace's head gate, which the load keeps. The load then returns a
+/// head below the commit, and the reads after the commit start from the
+/// commit's position, and after the session's close from the head that the
+/// close installs. After a peer takes the namespace over, the first eventual
+/// read past its maximum staleness refreshes that cached head and returns
+/// the peer's commit.
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_loads_the_position_waits_for_a_reads_load() {
+    let fixture = writer_position_reads::fixture("reload-waits", Parked::LoadChecks).await;
+    let parked = fixture.recording.inner();
     fixture.drop_position().await;
-    gate.block_next();
-    let (loaded, commit) = futures::join!(fixture.reader.stat("/small.txt"), async {
-        gate.wait_until_blocked().await;
-        let commit = fixture
-            .put("/during.txt")
-            .await
-            .expect("a commit while the load waits");
-        gate.release();
-        commit
+    parked.block_next();
+    let strong = fixture.reader.strong();
+    let (loaded, commit) = futures::join!(strong.stat("/small.txt"), async {
+        parked.wait_until_blocked().await;
+        fixture.recording.reset();
+        let mut commit = std::pin::pin!(fixture.put("/during.txt"));
+        assert!(
+            writer_position_reads::stays_pending(commit.as_mut()).await,
+            "the commit waits for the read's load"
+        );
+        assert_eq!(
+            fixture.recording.take(),
+            [],
+            "the commit sends nothing while the load waits"
+        );
+        parked.release();
+        commit.await.expect("the commit after the load")
     });
     let loaded = loaded.expect("the load");
     assert!(
@@ -502,8 +511,21 @@ async fn an_eventual_read_after_a_dropped_position_reads_the_current_head() {
         .await
         .expect("a read from the new position");
     assert_eq!(positioned.head_seq, commit.committed_seq);
+    fixture
+        .writer
+        .open_namespace(&fixture.namespace_id)
+        .await
+        .expect("a handle on the session")
+        .close()
+        .await;
+    let closed = fixture
+        .reader
+        .stat("/during.txt")
+        .await
+        .expect("an eventual read after the close");
+    assert_eq!(closed.head_seq, commit.committed_seq);
 
-    let peer = writer_position_reads::peer(&fixture, "dropped-position-peer").await;
+    let peer = writer_position_reads::peer(&fixture, "reload-waits-peer").await;
     let peer_commit = peer
         .open_namespace(&fixture.namespace_id)
         .await
@@ -522,58 +544,115 @@ async fn an_eventual_read_after_a_dropped_position_reads_the_current_head() {
     assert_eq!(entry.head_seq, peer_commit.committed_seq);
 }
 
-/// Checks that a load that started before the writer's session took a
-/// position, and finished after the session closed, doesn't put its older
-/// head back into the read cache.
+/// Checks that an open in a runtime without a session sends no claim request
+/// while a read's load of the namespace is in flight, and that the
+/// runtime's reads after the open never return a head older than the load's,
+/// even after another runtime claims the namespace and commits.
 ///
-/// The steps follow the race. The load reads the WAL at the first commit's
-/// head and waits on its manifest check. The writer commits again, a read
-/// from the writer's position returns that newer head, the session closes,
-/// and then the load finishes. The session's close makes its position the
-/// namespace's cached head, and the load's older result doesn't replace a
-/// newer head, so the load starts from the position's head, and so does the
-/// eventual read at the end.
-#[tokio::test]
-async fn a_load_that_spans_a_writer_session_does_not_restore_an_older_head() {
-    let fixture = writer_position_reads::fixture("spanning-load", Parked::LoadChecks).await;
-    let gate = fixture.recording.inner();
-    // Dropping the position makes the next read load the namespace from the
-    // store.
-    fixture.drop_position().await;
-    gate.block_next();
-    let (loaded, positioned) = futures::join!(fixture.reader.stat("/small.txt"), async {
-        gate.wait_until_blocked().await;
-        let commit = fixture
-            .put("/during.txt")
-            .await
-            .expect("a commit while the load waits");
-        let positioned = fixture
-            .reader
-            .stat("/during.txt")
-            .await
-            .expect("a read from the writer's position");
-        assert_eq!(positioned.head_seq, commit.committed_seq);
-        fixture
-            .writer
-            .open_namespace(&fixture.namespace_id)
-            .await
-            .expect("a handle on the session")
-            .close()
-            .await;
-        gate.release();
-        positioned
+/// The load waits at its last manifest check, and the open's claim waits for
+/// the namespace's head gate, which the load keeps. So the session's
+/// position appears only after the load has cached its head, and the
+/// position is at least as new as that head.
+#[tokio::test(start_paused = true)]
+async fn an_open_waits_for_a_reads_load() {
+    let fixture = writer_position_reads::fixture("open-waits", Parked::LoadChecks).await;
+    let (runtime, _) = writer_position_reads::recorded_peer(&fixture, "open-waits-other").await;
+    let reader = runtime.read_only().namespace(&fixture.namespace_id);
+    let parked = fixture.recording.inner();
+    parked.block_next();
+    let (loaded, session) = futures::join!(reader.stat("/small.txt"), async {
+        parked.wait_until_blocked().await;
+        fixture.recording.reset();
+        let mut opening = std::pin::pin!(runtime.open_namespace(&fixture.namespace_id));
+        assert!(
+            writer_position_reads::stays_pending(opening.as_mut()).await,
+            "the open waits for the read's load"
+        );
+        assert_eq!(
+            fixture.recording.take(),
+            [],
+            "the open sends no claim request while the load waits"
+        );
+        parked.release();
+        opening.await.expect("the open after the load")
     });
     let loaded = loaded.expect("the load");
-    assert_eq!(
-        loaded.head_seq, positioned.head_seq,
-        "the load starts from the head that the session's close installed"
-    );
-    let entry = fixture
-        .reader
-        .stat_with_options("/small.txt", &StatOptions::default())
+    let third = writer_position_reads::peer(&fixture, "open-waits-third").await;
+    let commit = third
+        .open_namespace(&fixture.namespace_id)
         .await
-        .expect("an eventual read after the close");
-    assert_eq!(entry.head_seq, positioned.head_seq);
+        .expect("open namespace")
+        .put_file("/third.txt", b"third")
+        .await
+        .expect("the third runtime claims and commits");
+    let within = reader
+        .stat("/small.txt")
+        .await
+        .expect("an eventual read within the maximum staleness");
+    assert!(
+        within.head_seq >= loaded.head_seq,
+        "the read's head {} is below the load's {}",
+        within.head_seq,
+        loaded.head_seq
+    );
+    fixture
+        .clock
+        .advance_ms(writer_position_reads::MAX_STALENESS_MS);
+    let after = reader
+        .stat("/third.txt")
+        .await
+        .expect("an eventual read past the maximum staleness");
+    assert_eq!(after.head_seq, commit.committed_seq);
+    drop(session);
+}
+
+/// Checks that an eventual read with no cached head that arrives during an
+/// open waits for the open, sends nothing meanwhile, and then starts from
+/// the session's new position without loading the namespace.
+///
+/// The open's fence put waits, and the read, which finds no position and no
+/// cached head, waits for the namespace's head gate, which the open's claim
+/// keeps. Once the claim has stored its position, the read looks at the
+/// session again and starts from the position.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waited_for_an_open_starts_from_the_position() {
+    let fixture = writer_position_reads::fixture("read-waits-for-open", Parked::WalPuts).await;
+    let (runtime, recorder) =
+        writer_position_reads::recorded_peer(&fixture, "read-waits-for-open-other").await;
+    let reader = runtime.read_only().namespace(&fixture.namespace_id);
+    let parked = fixture.recording.inner();
+    parked.block_next();
+    let (session, entry) = futures::join!(runtime.open_namespace(&fixture.namespace_id), async {
+        parked.wait_until_blocked().await;
+        fixture.recording.reset();
+        let mut read = std::pin::pin!(reader.stat("/small.txt"));
+        assert!(
+            writer_position_reads::stays_pending(read.as_mut()).await,
+            "the read waits for the open"
+        );
+        assert_eq!(
+            fixture.recording.take(),
+            [],
+            "the read sends nothing while the open waits"
+        );
+        parked.release();
+        read.await.expect("the read after the open")
+    });
+    let session = session.expect("the open");
+    assert_eq!(
+        writer_position_reads::head_sources(&recorder),
+        (1, 0),
+        "the read starts from the position and loads nothing"
+    );
+    assert_eq!(
+        entry.head_seq,
+        fixture
+            .namespace
+            .last_published_seq()
+            .expect("the fixture's commit"),
+        "the read returns the namespace's head"
+    );
+    drop(session);
 }
 
 /// Checks that the strong reads of one namespace in a reader runtime share
@@ -932,4 +1011,214 @@ async fn an_eventual_page_ahead_of_the_head_confirms_it_once_at_zero_staleness()
     assert!(!requests[1].is_empty(), "a strong page confirms the head");
     assert_eq!(requests[0], requests[1]);
     fixture.shutdown().await;
+}
+
+/// Checks that a strong read whose WAL probe waits longer than the manifest
+/// check interval sends the manifest check after the probe's response, and
+/// returns a commit that a fold and a collection moved out of the WAL while
+/// the probe waited.
+///
+/// The reader's view is at a manifest with a WAL object above its tip that
+/// it hasn't read, and its manifest check isn't due when the read starts.
+/// While the WAL probe is parked, the clock passes the interval, a fold
+/// folds that WAL object into a newer manifest, and a collection deletes the
+/// WAL object. The probe then finds nothing, so only the manifest check
+/// finds the newer manifest.
+#[tokio::test]
+async fn a_wal_probe_longer_than_the_interval_is_followed_by_a_manifest_check() {
+    let namespace_id = namespace_id("long-probe");
+    let blocking = Arc::new(BlockingStore::new(
+        MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+        OperationSelector::Get,
+    ));
+    let store: SharedObjectStore = blocking.clone();
+    // Records the reader's requests only.
+    let recording = Arc::new(RecordingStore::new(blocking.clone(), KeyPredicate::any()));
+    let writer = writer(store.clone(), "long-probe").await;
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("namespace");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
+    namespace
+        .put_file("/file.txt", b"file")
+        .await
+        .expect("commit file");
+    writer.drain().await.expect("drain");
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let reader = LoonFs::builder_with_store(recording.clone(), loonfs::Context::Service)
+        .read_only()
+        .monotonic_timer(clock.clone())
+        .config(loonfs::RuntimeConfig {
+            manifest_revalidation_interval_ms: INTERVAL_MS,
+            ..loonfs::RuntimeConfig::default()
+        })
+        .build()
+        .await
+        .expect("reader")
+        .namespace(&namespace_id);
+    reader.stat("/file.txt").await.expect("cache a view");
+    let unread = loonfs_core::test_support::namespace_store(&store, &namespace_id)
+        .load_read_state()
+        .await
+        .expect("load head")
+        .wal_no
+        .successor()
+        .expect("next WAL number");
+    let next = namespace
+        .put_file("/next.txt", b"next")
+        .await
+        .expect("commit above the view");
+    writer.drain().await.expect("drain");
+
+    recording.reset();
+    blocking.block_next();
+    let strong = reader.strong();
+    let (entry, ()) = futures::join!(strong.stat("/next.txt"), async {
+        blocking.wait_until_blocked().await;
+        clock.advance_ms(INTERVAL_MS + 1);
+        writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace")
+            .fold_wal()
+            .await
+            .expect("fold the WAL");
+        store
+            .delete(&crate::common::wal_key(&namespace_id, unread))
+            .await
+            .expect("collect the folded WAL object");
+        blocking.release();
+    });
+    let entry = entry.expect("the read returns the folded commit");
+    assert_eq!(entry.head_seq, next.committed_seq);
+    let unread_key = crate::common::wal_key(&namespace_id, unread);
+    let next_key =
+        crate::common::wal_key(&namespace_id, unread.successor().expect("next WAL number"));
+    let manifests = metadata_manifest_prefix(&namespace_id);
+    let boundary = loonfs_objectstore::keys::boundary(&namespace_id);
+    let segments = loonfs_objectstore::keys::metadata_segment_prefix(&namespace_id);
+    let operations = recording.take();
+    // The WAL probe finds nothing, and the manifest check after it finds the
+    // fold's manifest, so the read runs discovery: a boundary read, a
+    // listing, the manifest load, a conditional boundary read, the WAL probe
+    // above the manifest, and the check of that manifest. The read then
+    // loads the segments.
+    assert_matches!(
+        operations.as_slice(),
+        [
+            RecordedOperation::Get { key: probe, range: None, result_bytes: 0 },
+            RecordedOperation::Head { key: check },
+            RecordedOperation::GetWithMetadata { key: discovery_boundary, .. },
+            RecordedOperation::List { prefix: listing },
+            RecordedOperation::Get { key: manifest, range: None, .. },
+            RecordedOperation::GetWithMetadata { key: discovered_boundary, .. },
+            RecordedOperation::Get { key: discovered_probe, range: None, result_bytes: 0 },
+            RecordedOperation::Head { key: discovered_check },
+            RecordedOperation::GetWithMetadata { key: checked_boundary, .. },
+            loads @ ..,
+        ] if *probe == unread_key
+            && check.starts_with(&manifests)
+            && *discovery_boundary == boundary
+            && *listing == manifests
+            && manifest == check
+            && *discovered_boundary == boundary
+            && *discovered_probe == next_key
+            && discovered_check.starts_with(&manifests)
+            && *checked_boundary == boundary
+            && !loads.is_empty()
+            && loads.iter().all(|load| load.key().starts_with(&segments)),
+        "{operations:?}"
+    );
+    writer.shutdown().await.expect("writer shutdown");
+}
+
+/// Checks that a manifest check after a slow WAL probe records the time of
+/// its own HEAD request, so the next manifest check waits a whole interval
+/// from that request.
+///
+/// The namespace doesn't change. A strong read's WAL probe is parked while
+/// the clock passes the interval, so the manifest check runs after the
+/// probe's response. A second strong read right after the first sends only
+/// its WAL probe, because the first read's manifest check is younger than
+/// the interval.
+#[tokio::test]
+async fn a_manifest_check_after_a_slow_wal_probe_waits_an_interval_from_its_own_request() {
+    let namespace_id = namespace_id("slow-probe-check");
+    let blocking = Arc::new(BlockingStore::new(
+        MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+        OperationSelector::Get,
+    ));
+    let store: SharedObjectStore = blocking.clone();
+    // Records the reader's requests only.
+    let recording = Arc::new(RecordingStore::new(blocking.clone(), KeyPredicate::any()));
+    let writer = writer(store, "slow-probe-check").await;
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("namespace");
+    writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace")
+        .put_file("/file.txt", b"file")
+        .await
+        .expect("commit file");
+    writer.drain().await.expect("drain");
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let reader = LoonFs::builder_with_store(recording.clone(), loonfs::Context::Service)
+        .read_only()
+        .monotonic_timer(clock.clone())
+        .config(loonfs::RuntimeConfig {
+            manifest_revalidation_interval_ms: INTERVAL_MS,
+            ..loonfs::RuntimeConfig::default()
+        })
+        .build()
+        .await
+        .expect("reader")
+        .namespace(&namespace_id);
+    reader.stat("/file.txt").await.expect("cache a view");
+    let strong = reader.strong();
+    let wal = wal_prefix(&namespace_id);
+    let manifests = metadata_manifest_prefix(&namespace_id);
+    let boundary = loonfs_objectstore::keys::boundary(&namespace_id);
+
+    recording.reset();
+    blocking.block_next();
+    let (first, ()) = futures::join!(strong.stat("/file.txt"), async {
+        blocking.wait_until_blocked().await;
+        clock.advance_ms(INTERVAL_MS + 1);
+        blocking.release();
+    });
+    first.expect("the first strong read");
+    let operations = recording.take();
+    assert_matches!(
+        operations.as_slice(),
+        [
+            RecordedOperation::Get { key: probe, range: None, result_bytes: 0 },
+            RecordedOperation::Head { key: check },
+            RecordedOperation::GetWithMetadata { key: checked_boundary, .. },
+        ] if probe.starts_with(&wal)
+            && check.starts_with(&manifests)
+            && *checked_boundary == boundary,
+        "{operations:?}"
+    );
+
+    strong
+        .stat("/file.txt")
+        .await
+        .expect("the second strong read");
+    let operations = recording.take();
+    assert_matches!(
+        operations.as_slice(),
+        [RecordedOperation::Get { key: probe, range: None, result_bytes: 0 }]
+            if probe.starts_with(&wal),
+        "{operations:?}"
+    );
+    writer.shutdown().await.expect("writer shutdown");
 }

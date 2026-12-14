@@ -6,50 +6,72 @@ use super::{
 use async_trait::async_trait;
 use std::fmt;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::Notify;
 
 type Predicate = dyn for<'a> Fn(&OperationContext<'a>) -> bool + Send + Sync;
 
-async fn wait_for_latch(flag: &AtomicBool, notify: &Notify) {
-    loop {
-        let mut notified = pin!(notify.notified());
-        notified.as_mut().enable();
-        if flag.load(Ordering::SeqCst) {
-            return;
-        }
-        notified.await;
-    }
+/// The gate's arming, its releases and whether an operation parked, which
+/// change together under one lock.
+#[derive(Debug, Default)]
+struct GateState {
+    /// Whether every selected operation parks.
+    armed: bool,
+    /// How many more selected operations park when the gate isn't armed.
+    block_next: usize,
+    /// The number of the last arming. Each arming takes the next number.
+    arming: usize,
+    /// The number of the last arming that the test released. An operation
+    /// waits until the arming it parked under is released, so a release
+    /// before it parks lets it through, and a later arming doesn't park
+    /// again an operation that a release woke and that hasn't run yet.
+    released: usize,
+    /// Whether an operation parked under the last arming.
+    blocked: bool,
 }
 
 #[derive(Debug, Default)]
 struct Gate {
-    armed: AtomicBool,
-    block_next: AtomicUsize,
-    blocked: AtomicBool,
-    released: AtomicBool,
+    state: Mutex<GateState>,
     blocked_notify: Notify,
     release_notify: Notify,
 }
 
 impl Gate {
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state
+            .lock()
+            .expect("the blocking store's gate lock should not be poisoned")
+    }
+
     async fn park(&self) {
-        let level_triggered = self.armed.load(Ordering::SeqCst);
-        let one_shot = !level_triggered
-            && self
-                .block_next
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                    remaining.checked_sub(1)
-                })
-                .is_ok();
-        if !level_triggered && !one_shot {
-            return;
-        }
-        self.blocked.store(true, Ordering::SeqCst);
+        let arming = {
+            let mut state = self.lock();
+            if !state.armed {
+                let Some(left) = state.block_next.checked_sub(1) else {
+                    return;
+                };
+                state.block_next = left;
+            }
+            state.blocked = true;
+            state.arming
+        };
         self.blocked_notify.notify_waiters();
-        wait_for_latch(&self.released, &self.release_notify).await;
-        self.blocked.store(false, Ordering::SeqCst);
+        self.wait_for(&self.release_notify, |state| state.released >= arming)
+            .await;
+    }
+
+    /// Waits until `done` returns true for the gate's state, rechecking at
+    /// each notification of `notify`.
+    async fn wait_for(&self, notify: &Notify, done: impl Fn(&GateState) -> bool) {
+        loop {
+            let mut notified = pin!(notify.notified());
+            notified.as_mut().enable();
+            if done(&self.lock()) {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -95,37 +117,41 @@ impl<S> InterceptStore<S, BlockingInterceptor> {
 
     /// Arms a level-triggered gate. Every matching operation parks until release.
     pub fn arm(&self) {
-        self.prepare();
-        self.interceptor().gate.armed.store(true, Ordering::SeqCst);
+        let mut state = self.prepare();
+        state.armed = true;
     }
 
     /// Arms a one-shot gate for the next matching operation.
     pub fn block_next(&self) {
-        self.prepare();
-        self.interceptor()
-            .gate
-            .block_next
-            .store(1, Ordering::SeqCst);
+        let mut state = self.prepare();
+        state.block_next = 1;
     }
 
     /// Waits until a selected operation has parked.
     pub async fn wait_until_blocked(&self) {
         let gate = &self.interceptor().gate;
-        wait_for_latch(&gate.blocked, &gate.blocked_notify).await;
+        gate.wait_for(&gate.blocked_notify, |state| state.blocked)
+            .await;
     }
 
     /// Releases all parked operations and disarms a level-triggered gate.
     pub fn release(&self) {
         let gate = &self.interceptor().gate;
-        gate.armed.store(false, Ordering::SeqCst);
-        gate.released.store(true, Ordering::SeqCst);
+        {
+            let mut state = gate.lock();
+            state.armed = false;
+            state.released = state.arming;
+        }
         gate.release_notify.notify_waiters();
     }
 
-    fn prepare(&self) {
-        let gate = &self.interceptor().gate;
-        gate.released.store(false, Ordering::SeqCst);
-        gate.blocked.store(false, Ordering::SeqCst);
+    /// Starts a new arming, and returns the gate's state locked for the
+    /// caller to arm.
+    fn prepare(&self) -> MutexGuard<'_, GateState> {
+        let mut state = self.interceptor().gate.lock();
+        state.arming += 1;
+        state.blocked = false;
+        state
     }
 }
 
@@ -184,5 +210,76 @@ mod tests {
         put.await
             .expect("join the parked put")
             .expect("the released put succeeds");
+    }
+
+    async fn parked_put(store: &BlockingStore<LocalFsStore>, key: &str) {
+        store
+            .put(key, Bytes::from_static(b"body"), PutMode::CreateIfAbsent)
+            .await
+            .expect("the put succeeds");
+    }
+
+    /// Checks that an operation that a release woke, and that runs only after
+    /// the test armed the gate again and another operation parked, neither
+    /// parks again nor hides the parked operation from
+    /// [`BlockingStore::wait_until_blocked`].
+    #[tokio::test(start_paused = true)]
+    async fn an_old_waiter_that_runs_after_a_new_operation_parks_hides_nothing() {
+        let temp_dir = tempdir().expect("tempdir");
+        let store = BlockingStore::new(
+            LocalFsStore::new(temp_dir.path()).expect("create local-fs store"),
+            KeyPredicate::prefix("parked"),
+            OperationSelector::Put,
+        );
+        store.block_next();
+        let mut old = pin!(parked_put(&store, "parked-old"));
+        assert!(
+            futures::poll!(old.as_mut()).is_pending(),
+            "the old put parks"
+        );
+        store.release();
+        store.block_next();
+        let mut new = pin!(parked_put(&store, "parked-new"));
+        assert!(
+            futures::poll!(new.as_mut()).is_pending(),
+            "the new put parks"
+        );
+
+        old.await;
+        crate::clock::bounded(Duration::from_secs(3_600), store.wait_until_blocked())
+            .await
+            .expect("the new put is still parked");
+        assert!(futures::poll!(new.as_mut()).is_pending());
+        store.release();
+        new.await;
+    }
+
+    /// Checks that a release before the selected operation parks lets the
+    /// operation through, and that the next arming parks the next one.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_before_the_park_lets_the_operation_through() {
+        let temp_dir = tempdir().expect("tempdir");
+        let store = BlockingStore::new(
+            LocalFsStore::new(temp_dir.path()).expect("create local-fs store"),
+            KeyPredicate::prefix("parked"),
+            OperationSelector::Put,
+        );
+        store.block_next();
+        store.release();
+        parked_put(&store, "parked-first").await;
+        store.block_next();
+        let mut second = pin!(parked_put(&store, "parked-second"));
+        let parked = crate::clock::bounded(Duration::from_secs(3_600), async {
+            tokio::select! {
+                biased;
+                () = store.wait_until_blocked() => true,
+                () = second.as_mut() => false,
+            }
+        })
+        .await
+        .expect("the put parks or finishes");
+        assert!(parked, "the next arming parks");
+        store.release();
+        second.await;
     }
 }

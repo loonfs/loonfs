@@ -244,9 +244,10 @@ pub enum ErrorCause {
     /// For `store_contention`: a metadata publication stopped at its time budget before it
     /// published.
     PublicationBudget,
-    /// For `store_contention`: another publication changed the namespace first on every attempt
-    /// that LoonFS made. For example, a newer manifest replaced the one that the request
-    /// read, and garbage collection deleted the older manifest's segments.
+    /// For `store_contention`: the work used all its attempts to publish or to confirm a result
+    /// against the namespace's head. Another publication is the usual reason and not the only
+    /// one. For example, a newer manifest replaced the one that the request read, and garbage
+    /// collection deleted the older manifest's segments.
     LostRace,
     /// For `outcome_unknown`: the server cancelled the request at its `request_deadline_ms`.
     Deadline,

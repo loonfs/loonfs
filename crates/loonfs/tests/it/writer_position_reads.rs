@@ -68,6 +68,9 @@ pub(crate) enum Parked {
     /// Reads of the namespace's manifest boundary, such as the one after a
     /// manifest put, which comes before the session records the manifest.
     BoundaryReads,
+    /// A HEAD request for a manifest right after a WAL put: a claim's check
+    /// of its manifest's successor, after its fence put.
+    FenceChecks,
 }
 
 /// Creates a writer runtime with a one-second maximum staleness, a namespace
@@ -108,6 +111,22 @@ async fn fixture_with_cache(name: &str, parked: Parked, metadata_cache: Metadata
         }
         Parked::WalReads => {
             BlockingStore::new(memory, KeyPredicate::prefix(wal), OperationSelector::Get)
+        }
+        Parked::FenceChecks => {
+            let manifests = metadata_manifest_prefix(&namespace_id);
+            // Whether the last request was a WAL put.
+            let after_wal_put = AtomicBool::new(false);
+            BlockingStore::matching(memory, move |operation| {
+                let check = after_wal_put.load(Ordering::SeqCst)
+                    && operation.key().starts_with(&manifests)
+                    && OperationSelector::Head.matches(operation.kind());
+                after_wal_put.store(
+                    operation.key().starts_with(&wal)
+                        && OperationSelector::PutCreateIfAbsent.matches(operation.kind()),
+                    Ordering::SeqCst,
+                );
+                check
+            })
         }
         Parked::BoundaryReads => BlockingStore::new(
             memory,
@@ -161,6 +180,50 @@ pub(crate) async fn peer(fixture: &Fixture, name: &str) -> LoonFs<Writable> {
     writer(fixture.recording.clone(), name).await
 }
 
+/// Opens another writer runtime over the fixture's store, with the fixture's
+/// clock and maximum staleness, and returns it with its metrics.
+pub(crate) async fn recorded_peer(
+    fixture: &Fixture,
+    name: &str,
+) -> (LoonFs<Writable>, Arc<DefaultMetricsRecorder>) {
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    let runtime = LoonFs::builder_with_store(fixture.recording.clone(), loonfs::Context::Service)
+        .writer_id(writer_id(name))
+        .config(loonfs::RuntimeConfig {
+            min_publish_interval_ms: 0,
+            max_staleness_ms: MAX_STALENESS_MS,
+            ..loonfs::RuntimeConfig::default()
+        })
+        .monotonic_timer(fixture.clock.clone())
+        .metrics_recorder(recorder.clone())
+        .build()
+        .await
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
+    (runtime, recorder)
+}
+
+/// Returns how many reads of the runtime with `recorder` started from the
+/// writer's position and how many refreshed or loaded the namespace's head.
+pub(crate) fn head_sources(recorder: &DefaultMetricsRecorder) -> (u64, u64) {
+    let source = |label| {
+        counter(
+            &recorder.snapshot(),
+            "loonfs.read_head.source",
+            &[("source", label)],
+        )
+    };
+    (source("position"), source("refreshed") + source("loaded"))
+}
+
+/// Returns whether `future` is still pending once no task of the test's
+/// runtime can run, in a test whose runtime starts with its clock paused.
+/// A paused clock moves forward only when every task waits, so the timeout
+/// fires only after everything that could finish `future` has stopped.
+pub(crate) async fn stays_pending(future: impl std::future::Future + Unpin) -> bool {
+    bounded(Duration::from_secs(3_600), future).await.is_err()
+}
+
 impl Fixture {
     pub(crate) async fn put(&self, path: &str) -> loonfs::Result<Commit> {
         self.namespace.put_file(path, b"file").await
@@ -178,14 +241,7 @@ impl Fixture {
     /// Returns how many reads started from the writer's position and how
     /// many refreshed or loaded the namespace's head.
     pub(crate) fn head_sources(&self) -> (u64, u64) {
-        let source = |label| {
-            counter(
-                &self.recorder.snapshot(),
-                "loonfs.read_head.source",
-                &[("source", label)],
-            )
-        };
-        (source("position"), source("refreshed") + source("loaded"))
+        head_sources(&self.recorder)
     }
 
     /// Returns how many lookups of a namespace head in the read cache hit
@@ -564,6 +620,45 @@ async fn a_fenced_sessions_next_read_reads_the_store() {
     assert_eq!(fixture.head_sources(), (positions, anchors + 1));
 }
 
+/// Checks that an open that finds another writer's claim between its fence
+/// put and the check of its claim manifest's successor returns
+/// `writer_fenced` and leaves no cached head in its runtime. The claim
+/// fails before the session has a position, and the runtime's next
+/// `eventual` read, within the maximum staleness of the head that the closed
+/// session left, loads the namespace and sees the other writer's commit.
+#[tokio::test]
+async fn an_open_fenced_before_its_position_leaves_no_cached_head() {
+    let fixture = fixture("fenced-open", Parked::FenceChecks).await;
+    fixture.close_session().await;
+    let peer = peer(&fixture, "fenced-open-peer").await;
+    fixture.recording.inner().block_next();
+    let (opened, peer_commit) = futures::join!(
+        fixture.writer.open_namespace(&fixture.namespace_id),
+        async {
+            fixture.recording.inner().wait_until_blocked().await;
+            let commit = peer
+                .open_namespace(&fixture.namespace_id)
+                .await
+                .expect("the peer claims")
+                .put_file("/peer.txt", b"peer")
+                .await
+                .expect("the peer commits");
+            fixture.recording.inner().release();
+            commit
+        }
+    );
+    assert_eq!(
+        opened.expect_err("the peer's claim fences the open").code(),
+        ErrorCode::WriterFenced
+    );
+    let entry = fixture
+        .reader
+        .stat("/peer.txt")
+        .await
+        .expect("the read loads the namespace");
+    assert_eq!(entry.head_seq, peer_commit.committed_seq);
+}
+
 /// Checks that a fork keeps the runtime's view of the source. The fork folds
 /// the source's tail through the runtime's fold path, which moves the
 /// position onto the fold's manifest, and the snapshot records that the fork
@@ -607,17 +702,18 @@ async fn a_fork_keeps_the_sources_position() {
     );
 }
 
-/// Checks that a refresh that started before the runtime dropped the
-/// namespace's cached head, and finishes after the drop, installs nothing,
-/// so the next read loads the namespace by discovery.
+/// Checks that a drop of the session's view waits for a strong read's
+/// refresh in flight, and then drops the head that the refresh cached, so
+/// the next read loads the namespace by discovery.
 ///
 /// The test drops the position first, and a read loads the namespace into
 /// the read cache. A strong read's refresh of that view then waits at its
-/// WAL probe while the test drops the cached head. The refresh's head is from
-/// before the drop, so an eventual read after it would otherwise start from
-/// that head without a request.
-#[tokio::test]
-async fn a_refresh_that_spans_a_drop_of_the_cached_head_installs_nothing() {
+/// WAL probe. A drop started then waits for the refresh, because the drop
+/// locks the session's engine, and every turn of the engine waits for the
+/// namespace's head gate, which the refresh keeps until it has cached its
+/// head.
+#[tokio::test(start_paused = true)]
+async fn a_drop_of_the_cached_head_waits_for_a_refresh_in_flight() {
     let fixture = fixture("spanning-refresh", Parked::WalReads).await;
     fixture.drop_position().await;
     fixture
@@ -630,10 +726,15 @@ async fn a_refresh_that_spans_a_drop_of_the_cached_head_installs_nothing() {
     let strong = fixture.reader.strong();
     let (refreshed, ()) = futures::join!(strong.stat("/small.txt"), async {
         gate.wait_until_blocked().await;
-        fixture.drop_position().await;
+        let mut dropping = pin!(fixture.drop_position());
+        assert!(
+            stays_pending(dropping.as_mut()).await,
+            "the drop waits for the refresh"
+        );
         gate.release();
+        dropping.await;
     });
-    refreshed.expect("the read whose refresh spans the fork");
+    refreshed.expect("the read whose refresh the drop waited for");
     let (positions, anchors) = fixture.head_sources();
     fixture.recording.reset();
     fixture
@@ -1923,4 +2024,92 @@ async fn a_window_change_and_an_extension_entry_during_a_commits_put_do_not_wait
         .await
         .expect("the commit is in the tail above both manifests");
     assert_eq!(entry.head_seq, during.committed_seq);
+}
+
+/// Checks that a read whose check of the writer's position finds a newer
+/// manifest on every attempt returns `store_contention` and loads nothing.
+///
+/// Before each check's HEAD of the successor manifest, the store publishes
+/// the namespace's next manifest under the session's writer epoch, as the
+/// session's own publication between its put and its record would look. So
+/// each check finds the position's manifest replaced, the session settles
+/// its position by loading the namespace (whose listing finds the newest
+/// manifest, so the load's own HEAD finds no successor), and the next check
+/// finds a newer manifest again. A load of the namespace beside the
+/// position could return a commit that the position doesn't have yet, so
+/// the read loads nothing. Each of the read's `MAX_CONTENTION_ATTEMPTS`
+/// attempts waits for one check of the session, which checks the position up
+/// to `MAX_CONTENTION_ATTEMPTS` times, so the read returns after that many
+/// publications squared.
+#[tokio::test]
+async fn a_read_whose_position_check_never_confirms_returns_store_contention() {
+    use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
+    let namespace_id = namespace_id("unconfirmed-position");
+    let recording = Arc::new(RecordingStore::new(
+        MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
+        KeyPredicate::any(),
+    ));
+    let rival: SharedObjectStore = recording.clone();
+    let manifests = metadata_manifest_prefix(&namespace_id);
+    // Whether the namespace's manifests were listed since the last manifest
+    // HEAD, which is when the HEAD ends a load rather than starts a check.
+    let listed = AtomicBool::new(false);
+    let publishing = Arc::new(loonfs_test_support::stores::NewerManifestStore::matching(
+        recording.clone(),
+        rival,
+        namespace_id.clone(),
+        move |operation| {
+            if !operation.key().starts_with(&manifests) {
+                return false;
+            }
+            if OperationSelector::List.matches(operation.kind()) {
+                listed.store(true, Ordering::SeqCst);
+            }
+            OperationSelector::Head.matches(operation.kind())
+                && !listed.swap(false, Ordering::SeqCst)
+        },
+    ));
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    let writer = LoonFs::builder_with_store(publishing.clone(), loonfs::Context::Service)
+        .writer_id(writer_id("unconfirmed-position"))
+        .config(loonfs::RuntimeConfig {
+            min_publish_interval_ms: 0,
+            ..loonfs::RuntimeConfig::default()
+        })
+        .metrics_recorder(recorder.clone())
+        .build()
+        .await
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("namespace");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
+    namespace
+        .put_file("/small.txt", b"small")
+        .await
+        .expect("small file");
+    let sources = head_sources(&recorder);
+    publishing.arm();
+    let error = writer
+        .read_only()
+        .namespace(&namespace_id)
+        .strong()
+        .stat("/small.txt")
+        .await
+        .expect_err("no check confirms the position");
+    assert_eq!(error.code(), ErrorCode::StoreContention);
+    assert_eq!(
+        publishing.published(),
+        MAX_CONTENTION_ATTEMPTS * MAX_CONTENTION_ATTEMPTS
+    );
+    assert_eq!(
+        head_sources(&recorder),
+        sources,
+        "the read starts from no head"
+    );
 }
