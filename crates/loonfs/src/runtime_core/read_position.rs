@@ -30,20 +30,6 @@ pub(crate) trait HeadPositions: Send + Sync {
     /// `None` when the runtime has no session for the namespace.
     fn read_position_slot(&self, namespace_id: &NamespaceId) -> Option<Arc<ReadPositionSlot>>;
 
-    /// Returns the namespace's head gate, which orders the reads that load
-    /// the namespace's head from the store against the turns of its writer
-    /// session's engine, which put positions into the slot.
-    ///
-    /// Every turn of the engine keeps the gate exclusively from before its
-    /// first store request until its release has stored the position (see
-    /// `NamespacePublisher::lock_engine`), and a read keeps it shared while
-    /// it loads (see [`RuntimeCore::with_current_head`]). So no read's load
-    /// is in flight when a position appears, and a read that waited for the
-    /// gate starts from the position. Every session of the namespace in this runtime,
-    /// and every read with or without a session, gets the same gate while
-    /// any of them keeps it.
-    fn head_gate(&self, namespace_id: &NamespaceId) -> Arc<tokio::sync::RwLock<()>>;
-
     /// Settles the position of the namespace's writer session after a read's
     /// check found its manifest, manifest `replaced`, replaced (see
     /// `NamespacePublisher::settle_replaced_position`). A runtime without a

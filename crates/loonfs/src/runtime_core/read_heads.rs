@@ -24,7 +24,8 @@ use loonfs_core::time::Observation;
 use loonfs_core::Phase;
 use loonfs_core::{MetadataProjectionLoadError, RuntimeReadContext, VerifiedSnapshot};
 use loonfs_types::format::control::NamespaceStatus;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, Weak};
 use tracing::Instrument;
 
 /// How a read confirms the namespace head that it starts from.
@@ -242,30 +243,23 @@ impl RuntimeCore {
     /// the gate.
     ///
     /// The session's turns that put a position into an empty slot keep the
-    /// gate exclusively (see
-    /// [`HeadPositions::head_gate`](super::HeadPositions::head_gate)), so no
-    /// position appears while the load is in flight, and a read that waited
+    /// gate exclusively (see [`Self::head_gate`]), so no position appears
+    /// while the load is in flight, and a read that waited
     /// for such a turn finds its position and starts from it. The look at the
     /// slot is [`ReadPositionSlot::current`](super::ReadPositionSlot::current),
     /// which never waits, because a check of the position can settle it,
     /// which waits for the gate exclusively. The read releases the gate once the load has installed its head,
-    /// before it reads from the head. A read-only runtime has no sessions and
-    /// no gate.
+    /// before it reads from the head.
     async fn load_head_without_position(
         &self,
         namespace_id: &NamespaceId,
         max_staleness_ms: Option<u64>,
     ) -> std::result::Result<Option<Arc<CachedHead>>, CoreError> {
-        let Some(positions) = self.head_positions() else {
-            return self
-                .load_namespace_head_cached(namespace_id, max_staleness_ms)
-                .await
-                .map(Some);
-        };
-        let gate = positions.head_gate(namespace_id);
+        let gate = self.head_gate(namespace_id);
         let _shared = gate.read().await;
-        let positioned = positions
-            .read_position_slot(namespace_id)
+        let positioned = self
+            .head_positions()
+            .and_then(|positions| positions.read_position_slot(namespace_id))
             .is_some_and(|slot| slot.current().is_some());
         if positioned {
             return Ok(None);
@@ -273,6 +267,27 @@ impl RuntimeCore {
         self.load_namespace_head_cached(namespace_id, max_staleness_ms)
             .await
             .map(Some)
+    }
+
+    /// Returns the namespace's head gate, which orders the reads that load
+    /// the namespace's head from the store against the turns of its writer
+    /// session's engine, which put positions into the slot.
+    ///
+    /// Every turn of the engine keeps the gate exclusively from before its
+    /// first store request until its release has stored the position (see
+    /// `NamespacePublisher::lock_engine`), and a read keeps it shared while
+    /// it loads (see [`Self::load_head_without_position`]). So no read's load
+    /// is in flight when a position appears, and a read that waited for the
+    /// gate starts from the position. The core keeps the table, so every
+    /// session of the namespace and every read through this core, from a
+    /// writable or a read-only handle, gets the same gate while any of them
+    /// keeps it, even after the session registry is gone.
+    pub(crate) fn head_gate(&self, namespace_id: &NamespaceId) -> Arc<tokio::sync::RwLock<()>> {
+        self.inner
+            .head_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_create(namespace_id)
     }
 
     /// Returns the namespace's cached head for an eventual read that can take
@@ -465,4 +480,63 @@ impl RuntimeCore {
 /// anchor's check and its head confirmed at that observation.
 fn cached_head(anchor: &NamespaceReadAnchor, observed: Observation) -> CachedHead {
     CachedHead::new(anchor.held_basis(), observed)
+}
+
+/// The head gates of a runtime's namespaces, kept weakly, so a gate that
+/// nothing keeps is dropped.
+///
+/// A lookup that finds a live gate is one hash probe. A lookup that creates
+/// a gate removes the entries of dropped gates only once the table has twice
+/// the entries it had after the last removal, so creating N gates costs
+/// O(N) in all, and the table has at most twice the live gates that it had
+/// at the last removal, or two entries.
+#[derive(Default)]
+pub(super) struct HeadGates {
+    gates: HashMap<NamespaceId, Weak<tokio::sync::RwLock<()>>>,
+    /// The number of entries after the last removal of dropped gates.
+    pruned_len: usize,
+}
+
+impl HeadGates {
+    fn get_or_create(&mut self, namespace_id: &NamespaceId) -> Arc<tokio::sync::RwLock<()>> {
+        if let Some(gate) = self.gates.get(namespace_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        if self.gates.len() >= 2 * self.pruned_len.max(1) {
+            self.gates.retain(|_, gate| gate.strong_count() > 0);
+            self.pruned_len = self.gates.len();
+        }
+        let gate = Arc::default();
+        self.gates
+            .insert(namespace_id.clone(), Arc::downgrade(&gate));
+        gate
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NamespaceId;
+
+    /// Checks that the gate table doesn't grow without bound when gates are
+    /// created and dropped, and keeps the live ones.
+    #[test]
+    fn the_gate_table_stays_bounded_as_gates_come_and_go() {
+        let mut table = HeadGates::default();
+        let namespace = |index: usize| NamespaceId::parse(format!("ns-{index}")).expect("id");
+        let live: Vec<_> = (0..10)
+            .map(|index| table.get_or_create(&namespace(index)))
+            .collect();
+        for index in 10..10_000 {
+            drop(table.get_or_create(&namespace(index)));
+            assert!(
+                table.gates.len() <= 2 * live.len() + 1,
+                "{}",
+                table.gates.len()
+            );
+        }
+        for (index, gate) in live.iter().enumerate() {
+            assert!(Arc::ptr_eq(gate, &table.get_or_create(&namespace(index))));
+        }
+    }
 }

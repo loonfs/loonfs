@@ -337,7 +337,7 @@ A manifest check of the position (a HEAD of the next manifest number and a condi
 
 ### Head gate
 
-A read-write lock per namespace in a writable runtime that orders the reads that load the namespace's head from the store against the [engine turns](#engine-turn) of its [writer session](#writer-session). Every turn takes it exclusively until the session has stored its [writer position](#writer-position), and a read takes it shared while it loads, so no read's load is in flight when a position appears. Reads from the position, and reads from the cached head within the maximum staleness, don't take it. See [Warm reads from a local writer position](format.md#warm-reads-from-a-local-writer-position).
+A read-write lock per namespace in a runtime that orders the reads that load the namespace's head from the store against the [engine turns](#engine-turn) of its [writer session](#writer-session). Every turn takes it exclusively until the session has stored its [writer position](#writer-position), and a read takes it shared while it loads, so no read's load is in flight when a position appears. The runtime keeps one gate per namespace for every handle on it, writable or read-only, so a read through a read-only handle takes the same gate as the session's turns, even after the runtime's last writable handle is dropped. Reads from the position, and reads from the cached head within the maximum staleness, don't take it. See [Warm reads from a local writer position](format.md#warm-reads-from-a-local-writer-position).
 
 ### Engine turn
 

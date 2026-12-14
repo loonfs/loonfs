@@ -46,7 +46,7 @@ mod two_folds;
 mod worker;
 mod write_stop;
 
-use crate::runtime_core::{HeadPositions, ReadPositionSlot, RuntimeCore};
+use crate::runtime_core::{ReadPositionSlot, RuntimeCore};
 use crate::{CoreError, SharedObjectStore, WriterState};
 use admission::PublicationAdmission;
 #[cfg(test)]
@@ -132,9 +132,9 @@ struct NamespacePublisher {
     /// records its manifest here without locking the engine.
     read_position: Arc<ReadPositionSlot>,
     /// The namespace's head gate, which every turn of the engine keeps
-    /// exclusively (see [`Self::lock_engine`]). Strong, so every session of the namespace in
-    /// this runtime and every read of it finds the same gate while this
-    /// session exists (see [`HeadPositions::head_gate`]).
+    /// exclusively (see [`Self::lock_engine`]). Strong, so every session of
+    /// the namespace in this runtime and every read of it finds the same gate
+    /// while this session exists (see [`RuntimeCore::head_gate`]).
     head_gate: Arc<tokio::sync::RwLock<()>>,
     /// Weak: the session table owns its publishers, and a strong reference
     /// back would cycle the whole structure into a leak. The registry is
@@ -337,7 +337,7 @@ impl NamespacePublisher {
             shared.context.runtime_core.head_and_wal_tail_cache(),
             lane.session_status().clone(),
         ));
-        let head_gate = shared.head_gate(&namespace_id);
+        let head_gate = shared.context.runtime_core.head_gate(&namespace_id);
         Self {
             context: Arc::clone(&shared.context),
             namespace_id,
@@ -526,7 +526,7 @@ impl NamespacePublisher {
     /// so every turn (an open's claim, a commit unit, a load of the writer
     /// position, a settle, a retention advance and a deletion) has the gate
     /// before its first store request. A read loads the namespace's head
-    /// only while it keeps the gate shared (see [`HeadPositions::head_gate`]),
+    /// only while it keeps the gate shared (see [`RuntimeCore::head_gate`]),
     /// so no read's load is in flight when a position appears. While the
     /// slot has a position no read loads, so the gate is uncontended.
     ///
@@ -655,7 +655,7 @@ impl NamespacePublisher {
     /// others discard (see [`ReadPositionSlot::discard`]). Reads have one
     /// source at a time, because the cached head can be older than the
     /// position, such as a head cached before the open's claim. While a position is visible nothing installs a cached head:
-    /// reads don't load (see [`HeadPositions::head_gate`]), a healthy end of
+    /// reads don't load (see [`RuntimeCore::head_gate`]), a healthy end of
     /// the session installs the position itself as it removes it (see
     /// [`ReadPositionSlot::end_as_cached_head`]), and a discard installs
     /// nothing (see [`ReadPositionSlot::discard`]). So when the position goes

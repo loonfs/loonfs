@@ -447,6 +447,38 @@ async fn a_turn_waiting_for_the_gate_holds_no_engine() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that a read through a read-only handle waits for a turn of the
+/// namespace's engine after every writable value of the runtime is gone.
+///
+/// The session's tasks keep running on their own copies of the publisher
+/// once the session registry is dropped with the last writable value, and
+/// a read can no longer find the session's position. The runtime core keeps
+/// the head gate, so the read's load still waits for the turn, which a kept
+/// copy of the publisher stands in for here.
+#[tokio::test(start_paused = true)]
+async fn a_read_only_handle_waits_for_a_turn_after_the_writable_values_are_gone() {
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let store: SharedStore = Arc::new(loonfs_test_support::stores::MemoryStore::new(
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    ));
+    let (writer, namespace) = published_namespace(store).await;
+    let reader = writer.read_only().namespace(&namespace_id).strong();
+    let publisher = namespace.session().publisher.clone();
+    let turn = publisher.lock_engine().await;
+    drop(namespace);
+    drop(writer);
+
+    let mut read = std::pin::pin!(reader.stat("/"));
+    assert!(
+        bounded(Duration::from_secs(3_600), read.as_mut())
+            .await
+            .is_err(),
+        "the read's load waits for the turn"
+    );
+    drop(turn);
+    read.await.expect("the read after the turn");
+}
+
 /// Checks that an engine release that finds the engine without a position
 /// discards the slot's position and installs nothing in the read cache, so
 /// no read can take the discarded position as the cached head.

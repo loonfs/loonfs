@@ -79,6 +79,9 @@ struct RuntimeCoreInner {
     /// runtime sets it once, after it builds its publisher registry. Weak,
     /// because the registry keeps this core.
     head_positions: OnceLock<Weak<dyn HeadPositions>>,
+    /// The head gate of each namespace that a read or a session through this
+    /// core keeps (see [`Self::head_gate`]).
+    head_gates: std::sync::Mutex<read_heads::HeadGates>,
 }
 
 impl RuntimeCore {
@@ -119,6 +122,7 @@ impl RuntimeCore {
                 object_cache: Arc::new(metadata_cache.objects),
                 instruments,
                 head_positions: OnceLock::new(),
+                head_gates: std::sync::Mutex::default(),
             }),
         }
     }
