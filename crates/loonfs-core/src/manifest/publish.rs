@@ -110,10 +110,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// epoch, so the next publication of the lane puts at the same number,
     /// loses, and reads the winner.
     ///
-    /// Every error of the publication is recorded on the turn before it
-    /// returns (see [`LaneTurn::record_error`]), so a put that finds the
-    /// namespace deleted or retired ends the session, as a fence does.
-    ///
     /// # Panics
     ///
     /// Panics if `turn` is a turn of another namespace's lane, which is a
@@ -132,17 +128,10 @@ impl<S: ObjectStore> NamespaceStore<S> {
             self.namespace_id,
             "a publication takes a turn of its own namespace's publication lane"
         );
-        let sent = turn
+        let outcome = turn
             .session()
             .send_put(self.publish_manifest_from(payload, added, clock, Some(turn.basis())))
-            .await;
-        let outcome = match sent {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                turn.record_error(&error);
-                return Err(error);
-            }
-        };
+            .await?;
         let winner = match outcome {
             ManifestPublicationOutcome::Published(published) => {
                 turn.record(&published);

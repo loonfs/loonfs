@@ -2,10 +2,7 @@
 //! deleted the namespace, after a collection retired the namespace.
 
 use loonfs::test_support::writer;
-use loonfs::{
-    ErrorCode, LoonFs, MetadataCache, Namespace, RetentionWindow, SessionEnd, SharedObjectStore,
-    Writable,
-};
+use loonfs::{ErrorCode, LoonFs, MetadataCache, SharedObjectStore, Writable};
 use loonfs_objectstore::keys::namespace_prefix;
 use loonfs_objectstore::{ObjectStore, ObjectStoreExtension};
 use loonfs_test_support::ids::{namespace_id, writer_id};
@@ -46,18 +43,16 @@ async fn prefix_objects(
     objects
 }
 
-/// A writer session older than the namespace's deletion, from
-/// [`stale_session`].
-struct StaleSession {
-    runtime: LoonFs<Writable>,
-    session: Namespace<Writable>,
-    recording: Arc<RecordingStore<MemoryStore>>,
-    store: SharedObjectStore,
-}
-
 /// Runs the sequence and returns the commit's result, the requests that the
 /// commit sent, and the objects under the namespace's prefix before and
-/// after the commit (see [`stale_session`]).
+/// after the commit.
+///
+/// Runtime A opens a writer session and commits, so its position is on the
+/// namespace's active manifest, which A's segment cache keeps when `cached`
+/// is set. Runtime B deletes the namespace. For [`Stage::Retired`],
+/// collections one grace window later retire the namespace and then delete
+/// every object under its prefix that the reference collector deletes.
+/// Nothing is deleted by hand. A client then commits through A.
 async fn commit_through_the_stale_session(
     name: &str,
     stage: Stage,
@@ -68,31 +63,6 @@ async fn commit_through_the_stale_session(
     Vec<(String, u64)>,
     Vec<(String, u64)>,
 ) {
-    let namespace_id = namespace_id(name);
-    let StaleSession {
-        session,
-        recording,
-        store,
-        ..
-    } = stale_session(name, stage, cached).await;
-    let before = prefix_objects(&store, &namespace_id).await;
-    recording.reset();
-    let committed = session.put_file("/after.txt", b"after").await;
-    let lines = request_lines(&recording.take());
-    let after = prefix_objects(&store, &namespace_id).await;
-    (committed, lines, before, after)
-}
-
-/// Returns runtime A and its writer session after the namespace's deletion
-/// reached `stage`.
-///
-/// Runtime A opens a writer session and commits, so its position is on the
-/// namespace's active manifest, which A's segment cache keeps when `cached`
-/// is set. Runtime B deletes the namespace. For [`Stage::Retired`],
-/// collections one grace window later retire the namespace and then delete
-/// every object under its prefix that the reference collector deletes.
-/// Nothing is deleted by hand.
-async fn stale_session(name: &str, stage: Stage, cached: bool) -> StaleSession {
     let namespace_id = namespace_id(name);
     let recording = Arc::new(RecordingStore::new(
         MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
@@ -151,12 +121,12 @@ async fn stale_session(name: &str, stage: Stage, cached: bool) -> StaleSession {
             previous = now;
         }
     }
-    StaleSession {
-        runtime: runtime_a,
-        session,
-        recording,
-        store,
-    }
+    let before = prefix_objects(&store, &namespace_id).await;
+    recording.reset();
+    let committed = session.put_file("/after.txt", b"after").await;
+    let lines = request_lines(&recording.take());
+    let after = prefix_objects(&store, &namespace_id).await;
+    (committed, lines, before, after)
 }
 
 /// Checks that a commit through a writer session that committed before
@@ -245,38 +215,4 @@ async fn a_commit_through_a_session_older_than_the_deletion_is_refused_after_ret
             );
         }
     }
-}
-
-/// Checks that a window change through a writer session older than the
-/// deletion, after a collection retired the namespace, returns
-/// `namespace_deleted` and ends the session, so opening the namespace again
-/// in the session's runtime fails as a deleted namespace's open does. The
-/// session's position is on its cached manifest, so the change puts at the
-/// number after it, which the collection emptied, and the boundary read
-/// finds the namespace retired.
-#[tokio::test]
-async fn a_window_change_that_finds_the_namespace_retired_ends_the_session() {
-    let name = "retired-window-change";
-    let StaleSession {
-        runtime, session, ..
-    } = stale_session(name, Stage::Retired, true).await;
-    let window = RetentionWindow::new(2 * 86_400_000).expect("window");
-
-    let changed = session.set_retention_window(Some(window)).await;
-
-    assert_eq!(
-        changed.map(|_| ()).map_err(|error| error.code()),
-        Err(ErrorCode::NamespaceDeleted)
-    );
-    assert_eq!(
-        session.session_status().end(),
-        Some(&SessionEnd::NamespaceGone),
-        "the session ends with the namespace"
-    );
-    let reopened = runtime.open_namespace(&namespace_id(name)).await;
-    assert_eq!(
-        reopened.map(|_| ()).map_err(|error| error.code()),
-        Err(ErrorCode::NamespaceDeleted),
-        "the open starts a new session, which finds the namespace deleted"
-    );
 }
