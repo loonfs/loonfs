@@ -25,7 +25,7 @@ use loonfs_core::Phase;
 use loonfs_core::{MetadataProjectionLoadError, RuntimeReadContext, VerifiedSnapshot};
 use loonfs_types::format::control::NamespaceStatus;
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use tracing::Instrument;
 
 /// How a read confirms the namespace head that it starts from.
@@ -73,7 +73,7 @@ impl RuntimeCore {
     /// cached head doesn't move backwards whatever order a refresh and the
     /// end of a writer position finish in. The reads start from whichever
     /// head that returns.
-    pub(crate) async fn load_namespace_head_cached(
+    async fn load_namespace_head_cached(
         &self,
         namespace_id: &NamespaceId,
         max_staleness_ms: Option<u64>,
@@ -292,7 +292,7 @@ impl RuntimeCore {
         self.inner
             .head_gates
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("the head gate table lock should not be poisoned")
             .get_or_create(namespace_id)
     }
 
