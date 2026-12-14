@@ -4,8 +4,8 @@
 //! `stat_current_files_by_inode` and reads their content in an ordered queue
 //! of content reads. Both take read permits from the runtime's execution
 //! budget. These tests run first pages over a namespace whose candidates
-//! need a second batch, with a content read held at the store until every
-//! read permit is taken, and check that the pages finish.
+//! need several batches, with the content reads held at the store until they
+//! take every read permit, and check that the pages finish.
 
 use crate::common::{page_request, publish_one_value_files, request, share_writer, GrepHost};
 use crate::grep_step_permits::content_object_writer;
@@ -19,29 +19,23 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 
-/// Content values in the namespace. More than the page's 32 content reads in
-/// flight, so the page fills its queue before it runs out of values.
-const VALUES: usize = 40;
-/// Files of each value. 32 values of 30 files is 960 candidates, so the
-/// page's second batch of candidates (a batch resolves at most 1,000) starts
-/// while the first values' content reads are in flight.
+/// Content values in the namespace, within the page's budget of 256 values
+/// whose content it reads.
+const VALUES: usize = 136;
+/// Files of each value. A batch resolves at most 1,000 candidates, and 32
+/// values of 30 files is 960 candidates, so the page has filled its queue of
+/// content reads before its second batch. The 4,080 files, within the page's
+/// budget of 4,096 examined candidates, make three more batches, and each of
+/// them starts while content reads are in flight.
 const FILES_PER_VALUE: usize = 30;
 /// The content reads that one page keeps in flight.
 const GREP_CONTENT_READS_IN_FLIGHT: usize = 32;
 
-/// How a set of concurrent first pages ended.
-#[derive(Debug)]
-enum Outcome {
-    Finished,
-    /// The pages were still running after the timeout, with these reads
-    /// holding or waiting for permits.
-    Hung(ExecutionBudgetStats),
-}
-
 /// Runs `pages` first pages at once through `host`, whose reader draws from
 /// `budget` with `permits` read permits. Every content read parks at the
 /// store until the content reads hold every permit, or every page has its
-/// 32 content reads parked, and then the store releases them.
+/// 32 content reads parked, and then the store releases them. Returns the
+/// budget's counts if the pages are still running after the timeout.
 async fn run_pages(
     blocking: &BlockingStore<LocalFsStore>,
     host: &GrepHost,
@@ -49,7 +43,9 @@ async fn run_pages(
     permits: usize,
     namespace_id: &NamespaceId,
     pages: usize,
-) -> Outcome {
+) -> Result<(), Box<ExecutionBudgetStats>> {
+    // Every file has the pattern's grams and no match, so no page fills
+    // before it has examined every candidate.
     let needle = request("needle");
     blocking.arm();
     let mut queries = pin!(futures::future::join_all((0..pages).map(|_| host.grep(
@@ -72,14 +68,14 @@ async fn run_pages(
     .await
     .unwrap_or_else(|_| panic!("the content reads never parked: {:?}", budget.stats()));
     blocking.release();
-    tokio::select! {
-        responses = &mut queries => {
+    match bounded(Duration::from_secs(20), &mut queries).await {
+        Ok(responses) => {
             for response in responses {
-                response.expect("grep page");
+                assert!(response.expect("grep page").matches.is_empty());
             }
-            Outcome::Finished
+            Ok(())
         }
-        () = tokio::time::sleep(Duration::from_secs(20)) => Outcome::Hung(budget.stats()),
+        Err(_) => Err(Box::new(budget.stats())),
     }
 }
 
@@ -104,7 +100,7 @@ async fn concurrent_grep_pages_finish_whatever_the_read_permits() {
         .await
         .expect("open namespace");
     for value in 0..VALUES {
-        let content = format!("needle {value}\n");
+        let content = format!("needl edle {value}\n");
         publish_one_value_files(
             &namespace,
             &format!("value-{value:02}"),
@@ -137,9 +133,9 @@ async fn concurrent_grep_pages_finish_whatever_the_read_permits() {
             .build();
         let host =
             GrepHost::with_reader(&store, |builder| builder.execution_budget(budget.clone())).await;
-        let outcome = run_pages(&blocking, &host, &budget, permits, &namespace_id, pages).await;
-        eprintln!("{pages} page(s) under {permits} read permits: {outcome:?}");
-        if let Outcome::Hung(stats) = outcome {
+        if let Err(stats) =
+            run_pages(&blocking, &host, &budget, permits, &namespace_id, pages).await
+        {
             hung.push((permits, pages, stats));
         }
     }
