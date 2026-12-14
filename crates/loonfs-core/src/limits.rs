@@ -272,7 +272,10 @@ pub const PROVIDER_PUBLICATION_REQUEST_BOUND_MS: u64 =
 /// It runs from the start of the publication, before the publisher loads the
 /// manifest it builds on, until the manifest put-if-absent is initiated. A
 /// publication that exceeds it aborts without publishing; its immutable outputs
-/// remain unreachable garbage-collection candidates.
+/// remain unreachable garbage-collection candidates. A commit batch's plan
+/// has the same budget, from the plan's start until its WAL put is
+/// initiated, and a batch whose plan exceeds it puts nothing (see
+/// [`PUBLICATION_COMPLETION_BOUND_MS`]).
 pub const METADATA_PUBLICATION_BUDGET_MS: u64 = 15 * 60 * 1000;
 
 /// Combined allowance for age overstatement from host-to-provider or
@@ -289,12 +292,14 @@ const _: () = assert!(GC_SAFETY_MARGIN_MS >= 1000);
 /// publication's put.
 ///
 /// Every manifest put starts within the publication budget of the start of
-/// its publication, and the provider applies it within its request bound, so
-/// an object older than the budget plus the request bound plus the clock
-/// allowance was written before any manifest put still in flight was planned.
-/// A WAL put has no budget, because no process deletes the fences that a
-/// late WAL put collides with. The grace window is at least
-/// this long. Collection roots only the
+/// its publication. Every commit batch's WAL put starts within the budget of
+/// the start of its plan, so it also starts within the budget of the write of
+/// every content object that the batch's plan writes. The provider applies a put within
+/// its request bound, so an object older than the budget plus the request
+/// bound plus the clock allowance was written before any manifest or WAL put
+/// still in flight was planned, and no collection deletes an object that
+/// such a put is about to reference. The
+/// grace window is at least this long. Collection roots only the
 /// current manifest and the manifests that snapshots keep. A read whose
 /// manifest a newer one replaced can find a segment collected, and then the
 /// read runs again on the current manifest. A read that must outlive the current

@@ -111,6 +111,18 @@ pub(crate) struct PublicationClock<'a> {
 /// whose evidence expired, so a batch of N candidates plans again at most N
 /// times, N + 1 plans in all.
 ///
+/// No root refers to a content object that a plan writes until the WAL put,
+/// so right before the put the batch also checks when its plan started. If
+/// the plan started more than the publication budget
+/// ([`METADATA_PUBLICATION_BUDGET_MS`](crate::limits::METADATA_PUBLICATION_BUDGET_MS))
+/// earlier, the batch sends nothing, as a fold over its budget does. A
+/// result that stands without the batch keeps its value, as it does after
+/// an expired evidence check, and every other candidate fails with
+/// `MetadataPublicationBudgetExceeded`, so the caller sends those commits
+/// again (format spec, "Clock and operation assumptions"). A plan after an
+/// expired evidence check writes its own objects, so the budget runs from
+/// the start of the latest plan.
+///
 /// A batch that returns, or is dropped, while it's still planning sends no
 /// put, so the session keeps its epoch.
 pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
@@ -140,6 +152,7 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
     let mut admission_now_ms = clock.batch.observed_at_ms(&clock.attempt);
     let mut settled = vec![None; candidates.len()];
     loop {
+        let planned = clock.batch.observe();
         let (mut slots, accepted_payloads) =
             plan_batch(candidates, view, clock.batch, admission_now_ms, &settled).await;
         let Some(commits) = WalCommits::new(accepted_payloads) else {
@@ -155,6 +168,13 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
         };
         let resulting_head = view.head().after_wal_object(wal.envelope().payload());
         let publication_now_ms = clock.batch.now_ms();
+        if let Err(error) = clock
+            .batch
+            .ensure_metadata_publication_budget_since(&planned, namespace_id)
+        {
+            fail_slots_that_need_the_batch(&mut slots, &error);
+            return PublishBatchReport::unchanged(finish_batch_outcomes(slots));
+        }
         if !accepted_content_still_valid(candidates, &slots, namespace_id, publication_now_ms) {
             admission_now_ms = publication_now_ms;
             for (settled, slot) in settled.iter_mut().zip(slots) {
@@ -366,6 +386,22 @@ fn settle_admission(slot: BatchOutcomeSlot, has_accepted_commits: bool) -> Batch
             depends_on_batch: depends_on_batch && has_accepted_commits,
         },
         slot => slot,
+    }
+}
+
+/// Replaces the result of every candidate of a batch that sends nothing
+/// with `error`, except a result that stands without the batch (see
+/// [`BatchOutcomeSlot::stands_without_the_batch`]), which stays correct
+/// because the batch's view is unchanged.
+fn fail_slots_that_need_the_batch(slots: &mut [BatchOutcomeSlot], error: &CoreError) {
+    for slot in slots
+        .iter_mut()
+        .filter(|slot| !slot.stands_without_the_batch())
+    {
+        *slot = BatchOutcomeSlot::Settled {
+            outcome: Err(error.clone()),
+            depends_on_batch: false,
+        };
     }
 }
 
