@@ -15,14 +15,16 @@ use loonfs_types::{InodeId, RevisionNo};
 use std::collections::{BTreeMap, VecDeque};
 
 /// Data blocks of each segment that one read of a value's `content_revisions`
-/// rows reads. A data block stores several hundred of these rows, and the
-/// reads are bounded so that a value that many retained revisions refer to
-/// costs a page about the rows that the page examines.
+/// rows reads. A data block stores several hundred of these rows. The reads
+/// stop once they have found [`MAX_VALUE_FILES_PER_PAGE`] files, so a value
+/// that many retained revisions refer to costs a page the rows of that many
+/// files, plus at most one read's blocks past them.
 const CONTENT_REVISION_READ_BLOCKS: usize = 4;
 
-/// Files of one value that a page reads at most. A page examines at most
+/// Files of one value from the index after which a load of the value's rows
+/// starts no more reads. A page examines at most
 /// [`MAX_GREP_EXAMINED_CANDIDATES_PER_PAGE`] files, and the file after them
-/// is what tells the page that the value has more.
+/// tells the page that more candidates remain.
 const MAX_VALUE_FILES_PER_PAGE: usize = MAX_GREP_EXAMINED_CANDIDATES_PER_PAGE + 1;
 
 /// The files of one candidate value in inode order: the newest revision at
@@ -38,14 +40,15 @@ pub(super) struct ValueFiles {
 }
 
 impl ValueFiles {
-    /// Returns the files of `value` that a page can read, with every row
-    /// that they need read. A page walk loads the values ahead of the one it
-    /// examines, and examining a value reads nothing more, so it never waits
-    /// for a block that the load of a value ahead is reading.
+    /// Returns the files of `value` that a page can examine, with every row
+    /// that those files need already read. A page walk loads the values
+    /// ahead of the one it examines, and examining a value reads no more
+    /// rows, so the examining side never waits for a block that the load of a
+    /// value ahead is reading.
     ///
-    /// The rows are read until they end or the page's
-    /// [`MAX_VALUE_FILES_PER_PAGE`] are found. The rows after that point are
-    /// of inodes after every file found, which the page never reaches.
+    /// The rows are read until they end or at least
+    /// [`MAX_VALUE_FILES_PER_PAGE`] files are found. The rows after that point
+    /// belong to inodes after every file found, which the page never reaches.
     pub(super) async fn load<S: ObjectStore>(
         plan: &QueryPlan<'_, S>,
         candidate: CandidateValue,
@@ -127,12 +130,12 @@ impl ValueFiles {
 
     /// Reads the value's next rows from `lower`, a bounded number of data
     /// blocks in each segment, and keeps each inode's newest revision at or
-    /// below the cut. `current_inode` is the inode whose rows the reads are
-    /// in, and whether its revision at or below the cut is found.
+    /// below the cut.
     ///
-    /// The rows are complete up to the last key that every segment read
-    /// through, so the next read starts after that key: this returns where,
-    /// or `None` once the rows end.
+    /// `current_inode` is the inode whose rows the reads are in, and whether
+    /// its revision at or below the cut has been found. The rows are complete
+    /// up to the last key that every segment read through, so the next read
+    /// starts after that key. Returns that start, or `None` once the rows end.
     async fn read_rows<S: ObjectStore>(
         &mut self,
         plan: &QueryPlan<'_, S>,

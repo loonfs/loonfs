@@ -592,8 +592,9 @@ pub(crate) async fn publish_one_value_files(
     publish_prepared_files(namespace, prefix, count, prepared).await
 }
 
-/// Publishes `count` files under `/{prefix}-{index}.txt` that hold the value
-/// that `prepared` names, in one commit, and returns its content ID.
+/// Publishes `count` files under `/{prefix}-{index}.txt` that contain the
+/// value that `prepared` refers to, in one commit, and returns the value's
+/// content ID.
 pub(crate) async fn publish_prepared_files(
     namespace: &loonfs::Namespace<Writable>,
     prefix: &str,

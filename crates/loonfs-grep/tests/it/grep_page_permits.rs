@@ -25,8 +25,8 @@ const VALUES: usize = 136;
 /// Files of each value. A batch resolves at most 1,000 candidates, and 32
 /// values of 30 files is 960 candidates, so the page has filled its queue of
 /// content reads before its second batch. The 4,080 files, within the page's
-/// budget of 4,096 examined candidates, make three more batches, and each of
-/// them starts while content reads are in flight.
+/// budget of 4,096 examined candidates, need five batches, and each batch
+/// after the first starts while content reads are in flight.
 const FILES_PER_VALUE: usize = 30;
 /// The content reads that one page keeps in flight.
 const GREP_CONTENT_READS_IN_FLIGHT: usize = 32;

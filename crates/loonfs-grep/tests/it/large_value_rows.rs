@@ -3,11 +3,11 @@
 //!
 //! A page reads the rows of the values ahead of the one it examines. A
 //! value's rows end in the data block where the next value's rows start, so
-//! the next value's read and the rest of this value's rows need the same
-//! block. The test holds the store's reads so that the next value's read
-//! asks for that block before the first value's rows are read past their
-//! first blocks, and checks that the page finishes with the page it returns
-//! when nothing is held.
+//! the next value's read and the rest of the first value's rows need the
+//! same block. The test holds the store's reads so that the next value's
+//! read asks for that block before the first value's rows are read past
+//! their first read, and checks that the page finishes and returns the same
+//! page as when nothing is held.
 
 use crate::common::{
     default_block_cache, drive_worker_to_current, grep_with, page_request, publish_prepared_files,
@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tempfile::tempdir;
 
-/// Files of the value that the page rejects. A data block holds about 300
+/// Files of the value that the page rejects. A data block stores about 300
 /// rows, so its rows span about 10 blocks: more than the 4 blocks of the
 /// first read of a value's rows.
 const REJECTED_FILES: usize = 3000;
@@ -36,7 +36,7 @@ const WORDS_BYTES: usize = 96 * 1024;
 const FIRST_READ_BLOCKS: usize = 4;
 
 /// Returns `first_line` followed by [`WORDS_BYTES`] of words of letters other
-/// than `n`, which hold most three-letter grams of those letters and never
+/// than `n`, which contain most three-letter grams of those letters and never
 /// the pattern.
 fn content(first_line: &[u8], seed: u64) -> Vec<u8> {
     let mut state = seed;
@@ -238,8 +238,9 @@ async fn a_page_reads_a_value_whose_rows_span_more_blocks_than_its_first_read() 
 
     // The same page with a cold block cache. While the rejected value's
     // first read waits, the matching value's read asks for the block that
-    // its rows start in. The page then reads the rejected value's rows, and
-    // its later blocks wait until the page does.
+    // its rows start in. Once the first read is released, the rejected
+    // value's load reads its later blocks, which wait until the test
+    // releases them.
     let service = GrepService::new(default_block_cache());
     first.arm();
     later.arm();

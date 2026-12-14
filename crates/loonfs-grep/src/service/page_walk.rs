@@ -344,18 +344,20 @@ pub(super) struct GrepPage {
 /// bytes the page reads once. The groups are the upstream of a buffered
 /// stream of content reads, with at most [`GREP_CONTENT_READS_IN_FLIGHT`] in
 /// flight, which returns their results in candidate order. Each poll of the
-/// stream polls both the resolution of the next candidates and every content
-/// read in flight, so a content read that holds a read permit keeps running
-/// while the next candidates wait for one. A page that fills drops the reads
-/// still in flight, so it discards at most that many reads.
+/// stream polls every content read in flight, and, while fewer than that many
+/// are in flight, the resolution of the next candidates too. So a content
+/// read that has a read permit keeps running while the next candidates
+/// wait for one. A page that fills drops the reads still in flight, so it
+/// discards at most that many reads.
 ///
 /// The candidate values map from the index's ordinals as the walk reaches
-/// them, and the reads of their `content_revisions` rows run ahead of the
+/// them, and the loads of their `content_revisions` rows run ahead of the
 /// walk, with at most [`GREP_READS_IN_FLIGHT`] values in flight. The walk
 /// takes the values in content order. A value's rows are read once, by the
-/// read that runs ahead: the walk polls those reads only while it waits for
-/// the next value, and a read of the current value's rows could wait for a
-/// block that a read ahead started.
+/// load that runs ahead, because the walk polls those loads only while it
+/// waits for the next value. If examining the current value read more of its
+/// rows, that read could wait for a block that a load ahead started, and
+/// nothing would poll that load.
 pub(super) async fn walk_page<S: ObjectStore>(
     plan: &QueryPlan<'_, S>,
     limit: usize,
@@ -388,8 +390,8 @@ pub(super) async fn walk_page<S: ObjectStore>(
     Ok(matches.page())
 }
 
-/// One step of the walk's stream of candidate values: the next value, and
-/// the position that the value after it comes from.
+/// Returns the next candidate value and the walk's position after it, as one
+/// step of the walk's stream of candidate values.
 async fn next_value_step<S: ObjectStore>(
     mut values: CandidateValues,
     plan: &QueryPlan<'_, S>,
@@ -398,8 +400,8 @@ async fn next_value_step<S: ObjectStore>(
     Ok(value.map(|value| (value, values)))
 }
 
-/// One step of the walk's stream of groups: the next group, and the
-/// candidates that the group after it comes from.
+/// Returns the next group and the candidates that the group after it comes
+/// from, as one step of the walk's stream of groups.
 async fn next_group_step<'c, 'f, S: ObjectStore>(
     candidates: &'c mut PageCandidates<'f>,
     plan: &QueryPlan<'_, S>,
@@ -415,7 +417,7 @@ async fn next_group_step<'c, 'f, S: ObjectStore>(
 /// page reads.
 struct PageCandidates<'f> {
     /// The files of the plan's candidate values in content order, whose
-    /// reads run ahead of the walk.
+    /// loads run ahead of the walk.
     files: BoxStream<'f, Result<ValueFiles>>,
     current_value: Option<ValueFiles>,
     /// Checked candidates, each with its file's state and whether the page
@@ -428,7 +430,8 @@ struct PageCandidates<'f> {
     last_verified_value: Option<ContentValue>,
     rejected_frontier: Option<CandidatePosition>,
     budget_exhausted: bool,
-    /// The group whose value the walk is reading candidates of.
+    /// The group of the current content value, which the walk adds
+    /// candidates to until a candidate with another value arrives.
     filling: Option<ValueGroup>,
     /// Whether the walk has returned its last candidate.
     exhausted: bool,
