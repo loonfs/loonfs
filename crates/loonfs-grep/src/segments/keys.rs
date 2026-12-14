@@ -255,16 +255,11 @@ mod tests {
     use loonfs::engine::DecodedBlockCacheConfig;
     use loonfs_objectstore::local_fs_store::LocalFsStore;
     use loonfs_test_support::clock::bounded;
-    use loonfs_test_support::stores::{
-        Intercept, InterceptStore, Interceptor, KeyPredicate, OperationContext, OperationKind,
-        RecordingStore,
-    };
+    use loonfs_test_support::stores::{KeyPredicate, OneReadAtATimeStore, RecordingStore};
     use loonfs_types::{ContentId, NamespaceId};
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::NonZeroUsize;
-    use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
     const SEGMENTS: u64 = 4;
     /// Enough `texts` rows that a segment's filter isn't inline.
@@ -421,27 +416,6 @@ mod tests {
         }
     }
 
-    /// Lets one GET run at a time: a GET keeps the store's only slot until
-    /// its future finishes or is dropped.
-    #[derive(Debug)]
-    struct OneGetAtATime(Arc<Semaphore>);
-
-    #[async_trait::async_trait]
-    impl Interceptor for OneGetAtATime {
-        type Guard = Option<OwnedSemaphorePermit>;
-
-        async fn before(&self, context: &OperationContext<'_>) -> (Intercept, Self::Guard) {
-            let OperationKind::Get { .. } = context.kind() else {
-                return (Intercept::Continue, None);
-            };
-            let slot = Arc::clone(&self.0)
-                .acquire_owned()
-                .await
-                .expect("the slot is never closed");
-            (Intercept::Continue, Some(slot))
-        }
-    }
-
     /// Checks that a lookup finishes when its store runs one GET at a time.
     ///
     /// The lookup reads two segments without a cache, two reads at a time.
@@ -455,10 +429,7 @@ mod tests {
     #[tokio::test]
     async fn a_lookup_finishes_when_its_store_runs_one_get_at_a_time() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let store = InterceptStore::with_interceptor(
-            LocalFsStore::new(directory.path()).expect("store"),
-            OneGetAtATime(Arc::new(Semaphore::new(1))),
-        );
+        let store = OneReadAtATimeStore::new(LocalFsStore::new(directory.path()).expect("store"));
         let namespace_id = NamespaceId::parse("one-get").expect("namespace id");
         let segments = GrepSegments {
             store: &store,
