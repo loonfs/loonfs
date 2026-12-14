@@ -24,6 +24,8 @@ fn actor() -> ActorId {
 /// `/keep.txt`.
 struct Diverged {
     _directory: TempDir,
+    /// The store, which a reader with nothing cached reads from.
+    store: crate::SharedObjectStore,
     runtime: LoonFs<Writable>,
     main: Namespace<Writable>,
     fork: Namespace<Writable>,
@@ -41,7 +43,7 @@ async fn diverged() -> Diverged {
 /// Creates the namespaces of [`Diverged`] in a runtime on `store`, which
 /// stores its objects in `directory`.
 async fn diverged_on(directory: TempDir, store: crate::SharedObjectStore) -> Diverged {
-    let runtime = LoonFs::builder_with_store(store, crate::Context::Service)
+    let runtime = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .writer_id(writer_id("rebase-writer"))
         .build()
         .await
@@ -70,6 +72,7 @@ async fn diverged_on(directory: TempDir, store: crate::SharedObjectStore) -> Div
         .expect("delete a file in the fork");
     Diverged {
         _directory: directory,
+        store,
         runtime,
         main,
         fork,
@@ -304,12 +307,12 @@ async fn a_merge_of_the_fork_and_of_its_new_fork_refuse_the_second_to_commit() {
             expected,
             "new fork first: {new_fork_first}: {error:?}"
         );
-        let head_seq = family
-            .main
-            .strong()
+        let head_seq = crate::test_support::fresh_reader(family.store.clone())
+            .await
+            .namespace(family.main.id())
             .metadata()
             .await
-            .expect("main")
+            .expect("a fresh read of main's metadata")
             .head_seq;
         assert_eq!(
             head_seq, committed.committed_seq,
