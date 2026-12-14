@@ -387,6 +387,77 @@ async fn a_turn_that_finds_the_slot_empty_loads_the_position_again() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that a turn waiting for the namespace's head gate holds nothing,
+/// so a turn cancelled there leaves the engine to the follow of the
+/// session's newest published manifest.
+///
+/// A strong read's refresh keeps the gate shared while it waits at its WAL
+/// probe. A turn that waits for the gate meanwhile doesn't have the engine,
+/// so a publication of the lane in that wait finds the engine free and
+/// follows its manifest at once (see `NamespacePublisher::follow_published`),
+/// and dropping the turn skips no release.
+#[tokio::test(start_paused = true)]
+async fn a_turn_waiting_for_the_gate_holds_no_engine() {
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let store = Arc::new(BlockingStore::new(
+        loonfs_test_support::stores::MemoryStore::new(loonfs_types::ChecksumAlgorithm::Crc64nvme),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+        OperationSelector::Get,
+    ));
+    let (writer, namespace) = published_namespace(store.clone() as SharedStore).await;
+    let publisher = namespace.session().publisher.clone();
+    assert!(publisher.read_position.end_as_cached_head(), "the slot had a position");
+    store.block_next();
+    let strong = writer.read_only().namespace(&namespace_id).strong();
+    let (refreshed, ()) = futures::join!(strong.stat("/"), async {
+        store.wait_until_blocked().await;
+        {
+            let mut turn = std::pin::pin!(publisher.lock_engine());
+            assert!(
+                bounded(Duration::from_secs(3_600), turn.as_mut())
+                    .await
+                    .is_err(),
+                "the turn waits for the read's refresh"
+            );
+            assert!(
+                publisher.engine.try_lock().is_ok(),
+                "the turn that waits for the gate doesn't have the engine"
+            );
+        }
+        store.release();
+    });
+    refreshed.expect("the read whose refresh the turn waited for");
+    drop(publisher.lock_engine().await);
+    writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that an engine release that finds the engine without a position
+/// discards the slot's position and installs nothing in the read cache, so
+/// no read can take the discarded position as the cached head.
+#[tokio::test]
+async fn a_release_without_an_engine_position_installs_no_cached_head() {
+    let store: SharedStore = Arc::new(loonfs_test_support::stores::MemoryStore::new(
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    ));
+    let (writer, namespace) = published_namespace(store).await;
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let publisher = namespace.session().publisher.clone();
+    let cache = writer.core.head_and_wal_tail_cache();
+    assert!(writer.core.writer_position(&namespace_id).is_some());
+    let inserts = cache.head_stats().inserts;
+
+    publisher.lock_engine().await.invalidate_projection();
+
+    assert!(writer.core.writer_position(&namespace_id).is_none());
+    assert!(cache.get_head(&namespace_id).is_none(), "no cached head");
+    assert_eq!(
+        cache.head_stats().inserts,
+        inserts,
+        "the discard installed no head"
+    );
+    writer.shutdown().await.expect("shutdown");
+}
+
 /// Checks that an open of a session that has its epoch and no position
 /// loads the position, and returns the load's error when the load fails. So
 /// an open never returns a session whose position no open loaded.
