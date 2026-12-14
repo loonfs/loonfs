@@ -134,6 +134,36 @@ impl NamespacePublisher {
             () = cancellation.cancelled() => return Ok(UnitReport::from_store(TurnInstall::Cancelled)),
             lane = self.lock_lane() => lane,
         };
+        // A compaction's install can drop a layout row that a commit unit in
+        // flight planned from, and a pool collection could then delete an
+        // object that the unit's WAL object lists. So a compaction's install
+        // waits for the engine and releases it at once, which lets the unit
+        // that keeps the engine write its WAL object first. An extension's
+        // entry drops no row, so it doesn't wait for a commit unit.
+        //
+        // The wait is enough without keeping the engine for the put. An
+        // install drops only rows that the session's newest published
+        // manifest already supersedes, and every turn of the engine plans
+        // from that manifest or a newer one: `release_engine` and
+        // `follow_published` keep the engine's position on it, and
+        // `lock_engine` drops the position when a read removed the slot's,
+        // so the unit loads one from the store. So a unit that takes the
+        // engine after the wait plans from rows that the install keeps.
+        //
+        // The wait comes after the lane, because every task that keeps the
+        // lane and the engine takes the lane first. The install doesn't keep
+        // the engine for its manifest put, so a commit never waits for a
+        // manifest put. The turn comes after the wait: a unit whose put ended
+        // the session cancels the session's stop before it releases the
+        // engine (see `Self::record_session_end`), so the install returns
+        // `Cancelled`, and `lane_turn` refuses a session that has ended.
+        if matches!(verified, VerifiedBuild::Compaction(_)) {
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Ok(UnitReport::from_store(TurnInstall::Cancelled)),
+                engine = self.lock_engine() => drop(engine),
+            }
+        }
         let turn = self.lane_turn(&mut lane)?;
         if cancellation.is_cancelled() {
             return Ok(UnitReport::from_store(TurnInstall::Cancelled));

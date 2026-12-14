@@ -4330,6 +4330,7 @@ async fn current_manifest_no(
 mod basis_publications;
 mod caller_loads;
 mod deletion;
+mod dropped_extent;
 mod fenced_session;
 mod head_positions;
 mod inline_writer;
