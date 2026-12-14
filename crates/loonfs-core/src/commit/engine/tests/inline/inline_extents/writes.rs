@@ -690,10 +690,22 @@ async fn a_batch_planned_longer_ago_than_the_budget_fails_and_succeeds_when_sent
             WriterId::parse("writer").expect("writer"),
         );
         engine.load_position_alone().await.expect("acquire writer");
+        // A commit that the batch replays from its receipt, a result that
+        // stands without the batch.
+        let replayed = candidate("replayed", vec![inline(Bytes::from_static(b"r"))]);
+        let original = publish(
+            &mut engine,
+            &crate::test_support::writer_at("writer", 1_000),
+            replayed.clone(),
+        )
+        .await
+        .expect("publish the commit that the batch replays");
+        let wal_before = crate::test_support::commit_wal_keys(file.store.as_ref(), &target).await;
         blocked.block_next();
         let timer = Arc::new(ManualClock::new(0));
         let clock = crate::time::OperationClock::start(1_000, timer.clone());
         let candidates = [
+            replayed,
             request(case, vec![operation]),
             request("stop", vec![append("/pause-0", b"!")]),
         ];
@@ -733,17 +745,28 @@ async fn a_batch_planned_longer_ago_than_the_budget_fails_and_succeeds_when_sent
             collected
         };
         let (late, collected) = tokio::join!(published, collect_while_stopped);
-        for result in late.results {
+        let [replay, late @ ..] = late.results.as_slice() else {
+            panic!("{case}: expected a result per candidate");
+        };
+        assert_eq!(
+            replay
+                .as_ref()
+                .expect("the replay keeps its result")
+                .commit()
+                .committed_seq,
+            original.committed_seq,
+            "{case}"
+        );
+        for result in late {
             assert_matches!(
                 result,
                 Err(CoreError::MetadataPublicationBudgetExceeded { .. }),
                 "{case}"
             );
         }
-        assert!(
-            crate::test_support::commit_wal_keys(file.store.as_ref(), &target)
-                .await
-                .is_empty(),
+        assert_eq!(
+            crate::test_support::commit_wal_keys(file.store.as_ref(), &target).await,
+            wal_before,
             "{case}: the late batch put a WAL object"
         );
         let again = engine

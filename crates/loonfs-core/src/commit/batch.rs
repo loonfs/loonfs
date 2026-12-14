@@ -115,8 +115,9 @@ pub(crate) struct PublicationClock<'a> {
 /// so right before the put the batch also checks when its plan started. If
 /// the plan started more than the publication budget
 /// ([`METADATA_PUBLICATION_BUDGET_MS`](crate::limits::METADATA_PUBLICATION_BUDGET_MS))
-/// earlier, the batch sends nothing, as a fold over its budget does, and
-/// every result except a preparation panic becomes
+/// earlier, the batch sends nothing, as a fold over its budget does. A
+/// result that stands without the batch keeps its value, as it does after
+/// an expired evidence check, and every other candidate fails with
 /// `MetadataPublicationBudgetExceeded`, so the caller sends those commits
 /// again (format spec, "Clock and operation assumptions"). A plan after an
 /// expired evidence check writes its own objects, so the budget runs from
@@ -171,7 +172,7 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
             .batch
             .ensure_metadata_publication_budget_since(&planned, namespace_id)
         {
-            fail_unpublished_slots(&mut slots, &error);
+            fail_slots_that_need_the_batch(&mut slots, &error);
             return PublishBatchReport::unchanged(finish_batch_outcomes(slots));
         }
         if !accepted_content_still_valid(candidates, &slots, namespace_id, publication_now_ms) {
@@ -385,6 +386,22 @@ fn settle_admission(slot: BatchOutcomeSlot, has_accepted_commits: bool) -> Batch
             depends_on_batch: depends_on_batch && has_accepted_commits,
         },
         slot => slot,
+    }
+}
+
+/// Replaces the result of every candidate of a batch that sends nothing
+/// with `error`, except a result that stands without the batch (see
+/// [`BatchOutcomeSlot::stands_without_the_batch`]), which the batch's view
+/// still gives, because the view is unchanged.
+fn fail_slots_that_need_the_batch(slots: &mut [BatchOutcomeSlot], error: &CoreError) {
+    for slot in slots
+        .iter_mut()
+        .filter(|slot| !slot.stands_without_the_batch())
+    {
+        *slot = BatchOutcomeSlot::Settled {
+            outcome: Err(error.clone()),
+            depends_on_batch: false,
+        };
     }
 }
 
