@@ -737,7 +737,7 @@ async fn a_commit_at_the_byte_write_stop_waits_for_the_fold_and_commits() {
 }
 
 async fn engine_wal_tail_bytes(publisher: &NamespacePublisher) -> usize {
-    publisher.engine.lock().await.wal_tail_bytes().unwrap_or(0)
+    publisher.lock_engine().await.wal_tail_bytes().unwrap_or(0)
 }
 
 /// Returns whether a commit in `publisher`'s queue waits after the engine
@@ -806,7 +806,7 @@ async fn inline_commits_stop_at_the_inline_tail_limit_until_a_fold() {
             .expect("a commit below the limit while the fold is parked");
     }
     assert_eq!(
-        publisher.engine.lock().await.wal_tail_inline_bytes(),
+        publisher.lock_engine().await.wal_tail_inline_bytes(),
         Some(LIMIT)
     );
 

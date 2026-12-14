@@ -3076,7 +3076,7 @@ async fn a_failed_fold_keeps_the_position_until_the_next_fold() {
         .publisher
         .live_publisher(&namespace_id)
         .expect("live session");
-    let tail_objects = || async { publisher.engine.lock().await.wal_tail_objects() };
+    let tail_objects = || async { publisher.lock_engine().await.wal_tail_objects() };
 
     assert_eq!(failing.attempts(), 1);
     assert!(
@@ -3202,7 +3202,7 @@ async fn a_panicked_fold_drops_the_position_and_ends_the_session() {
         .publisher
         .live_publisher(&namespace_id)
         .expect("live session");
-    let tail_objects = publisher.engine.lock().await.wal_tail_objects();
+    let tail_objects = publisher.lock_engine().await.wal_tail_objects();
     assert!(
         tail_objects.is_some_and(|objects| objects < FOLD_AT_WAL_OBJECTS.get()),
         "{tail_objects:?}"

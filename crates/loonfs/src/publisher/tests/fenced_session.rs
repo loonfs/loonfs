@@ -292,7 +292,7 @@ async fn a_fenced_session_refuses_its_queued_work_and_leaves_with_its_last_handl
     let (writer, old, _) = superseded_session(store.clone()).await;
     let namespace_id = old.id().clone();
     let publisher = &old.session().publisher.clone();
-    let engine = publisher.engine.lock().await;
+    let engine = publisher.lock_engine().await;
     let mut discovery = Box::pin(discover_fence(&old));
     assert!(futures::poll!(discovery.as_mut()).is_pending());
     bounded(Duration::from_secs(10), async {

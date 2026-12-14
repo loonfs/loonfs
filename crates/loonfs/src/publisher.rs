@@ -515,9 +515,9 @@ impl NamespacePublisher {
         )
     }
 
-    /// Waits for the namespace's head gate exclusively and then for the
-    /// session's engine, and keeps both until the caller drops the guard,
-    /// whose drop stores the engine's position for reads (see
+    /// Waits for the namespace's head gate exclusively, takes the session's
+    /// engine, and keeps both until the caller drops the guard, whose drop
+    /// stores the engine's position for reads (see
     /// [`Self::release_engine`]). Every task that locks the engine goes
     /// through this guard, except the synchronous `try_lock` of
     /// [`Self::follow_published`].
@@ -539,31 +539,36 @@ impl NamespacePublisher {
     /// that stores it, after every read's load that came before.
     ///
     /// The gate comes before the engine in the session's order: the fold
-    /// lock, the permits, the lane, the gate, the engine. Every turn takes
-    /// the gate first, so a turn that has the gate finds the engine free, or
-    /// locked for a moment by `follow_published`, and a call cancelled while
-    /// it waits for the gate leaves the engine untouched. (With the engine
-    /// first, such a cancellation unlocked the engine without its release, which skips the
-    /// follow of the newest published manifest that another task's failed
-    /// `try_lock` left to the release.)
+    /// lock, the permits, the lane, the gate, the engine. The gate is the
+    /// call's only wait. Every other task that locks the engine has the gate,
+    /// and `follow_published` locks the engine only with the session's
+    /// status locked, so with the status locked the engine is free, and the
+    /// call takes it without waiting and builds the guard at once. So a call
+    /// cancelled while it waits leaves the engine untouched, and every task
+    /// that had the engine runs the release.
     ///
-    /// A task that keeps the gate doesn't wait for a read permit (each read
-    /// keeps one while it waits for the gate), a publication permit, a fold
-    /// permit or the lane. A read keeps the gate only for its look at the
-    /// slot and its load, and nothing that runs under the engine reads a
-    /// namespace through the read cache. Under the engine a turn waits for
-    /// the store, short synchronous locks, and the waits that planning and a
-    /// fold have in any case: the SSD cache's read permits, another task's
-    /// segment-block load, and a content-write permit. A streamed upload
-    /// (`upload_content_stream`, `stage_owned_stream`) keeps its
-    /// content-write permit while the caller's body streams, so a turn under
-    /// the gate can wait for a caller's stream. A caller's stream that waits
-    /// for a write through the same runtime can deadlock, and so can one that
-    /// waits for a read that needs a load while the session reloads its
-    /// position.
+    /// A task that keeps the gate doesn't wait for a read permit, a
+    /// publication permit, a fold permit or the lane. A read keeps the gate
+    /// only for its look at the slot and its load, and nothing that runs
+    /// under the engine reads a namespace through the read cache. Under the
+    /// engine a turn waits for the store, short synchronous locks, and the
+    /// waits that planning and a fold have in any case: the SSD cache's read
+    /// permits, another task's segment-block load, and a content-write
+    /// permit. An upload (`stage_owned_stream` and `upload_content_stream`,
+    /// which the server's upload handler calls with the request body) keeps
+    /// its content-write permit while the caller's body streams, and a read
+    /// that waits for the gate keeps its read permit. So when every
+    /// content-write permit is kept by an upload whose caller is itself
+    /// waiting for a read that needs this gate or a read permit, the turn,
+    /// the uploads and the reads wait for each other.
     pub(super) async fn lock_engine(&self) -> LockedEngine<'_> {
         let gate = self.head_gate.write().await;
-        let mut guard = self.engine.lock().await;
+        let status = self.lane.session_status().lock();
+        let mut guard = self
+            .engine
+            .try_lock()
+            .expect("every task that locks the engine has the gate or the session's status");
+        drop(status);
         if self.read_position.is_empty() {
             guard.invalidate_projection();
         }
@@ -757,9 +762,9 @@ impl NamespacePublisher {
     /// move, which then follows the manifest, or the release comes before
     /// this attempt, which then finds the engine free, or locked by a later
     /// task, whose release comes after the record. A task has the engine
-    /// only inside [`Self::lock_engine`]'s guard, which the call builds right
-    /// after it locks the engine, with no wait in between, so every task that
-    /// had the engine runs the release.
+    /// only inside [`Self::lock_engine`]'s guard, which the call builds in
+    /// the same poll that takes the engine, so every task that had the engine
+    /// runs the release.
     ///
     /// The engine's `try_lock` here doesn't take the namespace's head gate,
     /// because a follow never puts a position into an empty slot: it moves
