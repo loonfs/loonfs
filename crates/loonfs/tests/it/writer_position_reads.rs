@@ -68,6 +68,9 @@ pub(crate) enum Parked {
     /// Reads of the namespace's manifest boundary, such as the one after a
     /// manifest put, which comes before the session records the manifest.
     BoundaryReads,
+    /// A HEAD request for a manifest right after a WAL put: a claim's check
+    /// of its manifest's successor, after its fence put.
+    FenceChecks,
 }
 
 /// Creates a writer runtime with a one-second maximum staleness, a namespace
@@ -108,6 +111,22 @@ async fn fixture_with_cache(name: &str, parked: Parked, metadata_cache: Metadata
         }
         Parked::WalReads => {
             BlockingStore::new(memory, KeyPredicate::prefix(wal), OperationSelector::Get)
+        }
+        Parked::FenceChecks => {
+            let manifests = metadata_manifest_prefix(&namespace_id);
+            // Whether the last request was a WAL put.
+            let after_wal_put = AtomicBool::new(false);
+            BlockingStore::matching(memory, move |operation| {
+                let check = after_wal_put.load(Ordering::SeqCst)
+                    && operation.key().starts_with(&manifests)
+                    && OperationSelector::Head.matches(operation.kind());
+                after_wal_put.store(
+                    operation.key().starts_with(&wal)
+                        && OperationSelector::PutCreateIfAbsent.matches(operation.kind()),
+                    Ordering::SeqCst,
+                );
+                check
+            })
         }
         Parked::BoundaryReads => BlockingStore::new(
             memory,
@@ -599,6 +618,45 @@ async fn a_fenced_sessions_next_read_reads_the_store() {
     assert_eq!(entry.head_seq, peer_commit.committed_seq);
     assert!(!fixture.recording.take().is_empty());
     assert_eq!(fixture.head_sources(), (positions, anchors + 1));
+}
+
+/// Checks that an open that finds another writer's claim between its fence
+/// put and the check of its claim manifest's successor returns
+/// `writer_fenced` and leaves no cached head in its runtime. The claim
+/// fails before the session has a position, and the runtime's next
+/// `eventual` read, within the maximum staleness of the head that the closed
+/// session left, loads the namespace and sees the other writer's commit.
+#[tokio::test]
+async fn an_open_fenced_before_its_position_leaves_no_cached_head() {
+    let fixture = fixture("fenced-open", Parked::FenceChecks).await;
+    fixture.close_session().await;
+    let peer = peer(&fixture, "fenced-open-peer").await;
+    fixture.recording.inner().block_next();
+    let (opened, peer_commit) = futures::join!(
+        fixture.writer.open_namespace(&fixture.namespace_id),
+        async {
+            fixture.recording.inner().wait_until_blocked().await;
+            let commit = peer
+                .open_namespace(&fixture.namespace_id)
+                .await
+                .expect("the peer claims")
+                .put_file("/peer.txt", b"peer")
+                .await
+                .expect("the peer commits");
+            fixture.recording.inner().release();
+            commit
+        }
+    );
+    assert_eq!(
+        opened.expect_err("the peer's claim fences the open").code(),
+        ErrorCode::WriterFenced
+    );
+    let entry = fixture
+        .reader
+        .stat("/peer.txt")
+        .await
+        .expect("the read loads the namespace");
+    assert_eq!(entry.head_seq, peer_commit.committed_seq);
 }
 
 /// Checks that a fork keeps the runtime's view of the source. The fork folds

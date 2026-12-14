@@ -684,14 +684,9 @@ impl NamespacePublisher {
                 self.read_position.store(position);
             }
             None => {
-                // When the slot had a position, the engine found a change it
-                // can't follow, such as another writer's claim, so the position
-                // may be out of date, and the slot discards it. (A put of
-                // either queue that ends while the session has no epoch drops
-                // the cached head itself before its caller hears the outcome,
-                // whether or not the slot had a position, see `SessionEpoch`
-                // in core, and so does every commit batch that wrote a
-                // sequence, see `publish_once`.)
+                // The engine found a change it can't follow, such as another
+                // writer's claim, or failed before it had a position, so the
+                // slot's position and the cached head may be out of date.
                 self.read_position.discard();
             }
         }
@@ -791,7 +786,7 @@ impl NamespacePublisher {
 
     /// Drops the session's view of the namespace after a panic: the engine's
     /// position, the position that reads start from, and the namespace's
-    /// cached head, even when the slot had no position.
+    /// cached head (see [`ReadPositionSlot::discard`]).
     ///
     /// The work that panicked may have stopped after a put whose outcome the
     /// session hasn't recorded, so the put may have committed. After this,
@@ -803,9 +798,6 @@ impl NamespacePublisher {
     fn drop_view_after_panic(&self, engine: &mut NamespaceCommitEngine<SharedObjectStore>) {
         engine.invalidate_projection();
         self.read_position.discard();
-        self.context
-            .runtime_core
-            .invalidate_namespace_read_cache(&self.namespace_id);
     }
 
     /// Records a panic that the publisher or the core contained, in the log

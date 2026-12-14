@@ -228,9 +228,9 @@ impl ReadPositionSlot {
         }
     }
 
-    /// Puts the tail of `removed`, a position that the slot discarded, into
-    /// the read cache, and drops the namespace's cached head (see
-    /// [`Self::discard`]).
+    /// Puts the tail of `removed`, a position that couldn't follow the
+    /// session's newest published manifest, into the read cache, and drops
+    /// the namespace's cached head, as [`Self::discard`] does.
     fn hand_over_removed(&self, removed: &WriterPosition) {
         self.insert_tail(removed);
         self.head_and_wal_tail_cache
@@ -340,18 +340,23 @@ impl ReadPositionSlot {
     }
 
     /// Removes the position that the engine no longer has, after a change
-    /// that the engine can't follow or a panic, and installs nothing: the
-    /// position's tail goes into the read cache and the namespace's cached
-    /// head is dropped, so the next read loads the namespace by discovery.
+    /// that the engine can't follow, a failure or a panic, and drops the
+    /// namespace's cached head whether or not the slot had a position. The
+    /// position's tail goes into the read cache, and the next read loads the
+    /// namespace by discovery.
     ///
     /// A discarded position is never the cached head, because the change
     /// that discarded it, such as another writer's claim, can make it older
-    /// than the namespace's head.
+    /// than the namespace's head. The cached head is dropped even from an
+    /// empty slot, because the change can come before the session has a
+    /// position, such as a claim that finds another writer's fence.
     pub(crate) fn discard(&self) {
         let removed = self.lock().take();
         if let Some(removed) = removed {
-            self.hand_over_removed(&removed);
+            self.insert_tail(&removed);
         }
+        self.head_and_wal_tail_cache
+            .invalidate_head(&self.namespace_id);
     }
 
     /// Records `check`, a check that found its manifest the newest, on the
