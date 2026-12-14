@@ -587,16 +587,16 @@ impl NamespacePublisher {
     }
 
     /// Finishes a turn of the session's publication lane once the lane is
-    /// released: records the session's end when the turn found a fence or a
-    /// deleted namespace, or published the tombstone (see
-    /// [`Self::record_session_end`]), and brings the session's
-    /// positions and the namespace's cached head up to the session's newest
-    /// published manifest.
+    /// released: when the session's status shows an end that the turn found
+    /// (a fence, a deleted namespace or the tombstone), ends the session (see
+    /// [`Self::record_session_end`]), and brings the session's positions and
+    /// the namespace's cached head up to the session's newest published
+    /// manifest.
     ///
-    /// Every publication of the lane passes here. A publication of the lane
-    /// runs without the engine, so a fence or a tombstone that it finds is
-    /// recorded here. The engine's release records one that a unit of the
-    /// commit queue found. The positions follow the newest
+    /// Every publication of the lane passes here. Core recorded a fence or a
+    /// tombstone that a publication found in the session's status during the
+    /// publication, and the release sees it. The engine's release does the
+    /// same for an end that a unit of the commit queue found. The positions follow the newest
     /// published manifest at once when no task has the engine (see
     /// [`Self::follow_published`]), and the cached head stays when it's
     /// against that manifest or a later one and is dropped otherwise (see
@@ -644,10 +644,11 @@ impl NamespacePublisher {
     }
 
     /// Stores the engine's position for reads, and releases the engine. The
-    /// first release after the engine found the session fenced or its
-    /// namespace deleted records the session's end (see
-    /// [`Self::record_session_end`]). A publication of the lane records what
-    /// it finds when it releases the lane (see [`Self::release_lane`]).
+    /// first release that sees the session's status ended, by a fence or a
+    /// deleted namespace that core recorded during the turn, ends the session
+    /// (see [`Self::record_session_end`]). The lane's release does the same
+    /// for an end that a publication of the lane found (see
+    /// [`Self::release_lane`]).
     ///
     /// Every release drops the namespace's cached head, so a head that a read
     /// cached below the turn's puts is gone before any caller hears their
@@ -709,13 +710,10 @@ impl NamespacePublisher {
 
     /// Ends the session the first time this finds that its status ended it,
     /// whichever unit found out: cancels the session's stop, and so its
-    /// compaction, drops the namespace's cached head, and records a fence in
-    /// the `loonfs.publisher.sessions_fenced` metric.
-    ///
-    /// The cached head is dropped at every end (a fence, a deleted namespace
-    /// or a put whose outcome is unknown), whatever the slot has, because a
-    /// read can have cached it after the slot lost its position, and it can
-    /// be older than the store's head.
+    /// compaction, and records a fence in the
+    /// `loonfs.publisher.sessions_fenced` metric. The session's status
+    /// drops the namespace's cached head before it records the end (see
+    /// [`SharedWriterSessionStatus`](loonfs_core::publish::SharedWriterSessionStatus)).
     ///
     /// A fenced session, and one whose namespace is gone, publishes nothing
     /// more and refuses new work (see [`Self::live_session`]). Its drain ends
@@ -732,9 +730,6 @@ impl NamespacePublisher {
             return;
         }
         self.stop.cancel();
-        self.context
-            .runtime_core
-            .invalidate_namespace_read_cache(&self.namespace_id);
         if fenced {
             self.context
                 .runtime_core

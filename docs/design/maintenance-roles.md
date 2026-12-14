@@ -71,7 +71,7 @@ A [snapshot](../specs/glossary.md#snapshot) is a record under the namespace's sn
 
 ## Costs
 
-Folds, compactions, snapshots, and retention advances claim no epoch, so none of them publishes a manifest besides its own result. (A retention advance writes one floor object, and then folds the namespace when no manifest records the new floor.) A writer session's position doesn't show another runtime's publications, so before a compaction unit that's due plans from the position, the runtime sends one HEAD for the manifest after the position's manifest and reads the manifest boundary. When another runtime has published a compaction since, the unit plans from the newest manifest instead of rewriting runs that were already replaced. Two hosts that compact one namespace at once each lose at most the units whose inputs the other replaced.
+Folds, compactions, snapshots, and retention advances claim no epoch, so none of them publishes a manifest besides its own result. (A retention advance writes one floor object, and then folds the namespace when no manifest records the new floor.) A writer session's position doesn't show another runtime's publications, so before a compaction unit that's due plans from the position, the runtime sends one HEAD for the manifest after the position's manifest and, when the HEAD finds none, reads the manifest boundary. When another runtime has published a compaction since, the unit plans from the newest manifest instead of rewriting runs that were already replaced. Two hosts that compact one namespace at once each lose at most the units whose inputs the other replaced.
 
 ## What the format and API specs say
 

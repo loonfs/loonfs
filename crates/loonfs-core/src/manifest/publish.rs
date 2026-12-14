@@ -92,7 +92,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// publication lane, whose turn is `turn`: puts it once, as the successor of the
     /// turn's basis, the session's newest published manifest, under the
     /// session's epoch (see
-    /// [`SessionEpoch::send_put`](crate::commit::session_epoch::SessionEpoch::send_put)), and records the
+    /// [`SharedWriterSessionStatus::send_put`](crate::commit::session_status::SharedWriterSessionStatus::send_put)), and records the
     /// published manifest as the session's newest published manifest before
     /// the lane takes the next publication (format spec, "Publishing a
     /// manifest").
@@ -103,7 +103,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// boundary read reports at or below the boundary) can only have lost to
     /// another writer's claim. The call then returns `writer_fenced` with the
     /// claim's writer block, read from the manifest that won, records the
-    /// session as fenced, and doesn't put again. A winner with the session's
+    /// session as fenced, and doesn't put again. When that writer deleted the
+    /// namespace and a collection retired it, the search for the manifest
+    /// that won reads the retired boundary and returns `namespace_deleted`. A winner with the session's
     /// own epoch returns `namespace_corrupt`, because no other process
     /// publishes under that epoch. When the read of the manifest that won
     /// fails, the call returns that read's error, and the session keeps its
@@ -129,7 +131,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             "a publication takes a turn of its own namespace's publication lane"
         );
         let outcome = turn
-            .epoch(self)
+            .session()
             .send_put(self.publish_manifest_from(payload, added, clock, Some(turn.basis())))
             .await?;
         let winner = match outcome {

@@ -2,7 +2,6 @@
 //! publication of one writer session goes, the guard of the kept lane, and
 //! the turn that one publication takes.
 
-use super::session_epoch::SessionEpoch;
 use super::session_status::SharedWriterSessionStatus;
 use crate::error::CoreError;
 use crate::namespace::control::LoadedManifest;
@@ -39,7 +38,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct PublicationLane(Arc<LaneState>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct LaneState {
     /// A `tokio` mutex, because a publication keeps the lane across its
     /// manifest put and the boundary read after it.
@@ -48,10 +47,16 @@ struct LaneState {
 }
 
 impl PublicationLane {
-    /// Returns the lane of a new writer session, which its commit engine
-    /// creates.
-    pub(crate) fn new() -> Self {
-        Self(Arc::default())
+    /// Returns the lane of a new writer session of `namespace`, which its
+    /// commit engine creates.
+    pub(crate) fn new<S>(namespace: &NamespaceStore<S>) -> Self {
+        Self(Arc::new(LaneState {
+            turn: tokio::sync::Mutex::default(),
+            status: SharedWriterSessionStatus::new(
+                Arc::clone(&namespace.head_and_wal_tail_cache),
+                namespace.namespace_id.clone(),
+            ),
+        }))
     }
 
     /// Waits for the lane and keeps it until the caller drops the guard.
@@ -95,7 +100,7 @@ impl LaneGuard<'_> {
     /// published one is another writer's, which the snapshot can write its
     /// record on as any process can.
     pub fn basis_over(&self, planned: Held<LoadedManifest>) -> Held<LoadedManifest> {
-        match self.lane.0.status.recorded() {
+        match self.lane.session_status().recorded() {
             Some(recorded) if recorded.manifest_no() > planned.manifest_no() => recorded,
             _ => planned,
         }
@@ -176,16 +181,16 @@ impl LaneTurn<'_> {
         &self.writer
     }
 
-    /// Returns the epoch of the session of `namespace`, which the
-    /// publication sends its manifest put through.
-    pub(crate) fn epoch<'a, S>(&'a self, namespace: &'a NamespaceStore<S>) -> SessionEpoch<'a> {
-        SessionEpoch::new(&self.guard.lane.0.status, namespace)
+    /// Returns the session's status, which the publication sends its
+    /// manifest put through (see [`SharedWriterSessionStatus::send_put`]).
+    pub(crate) fn session(&self) -> &SharedWriterSessionStatus {
+        self.guard.lane.session_status()
     }
 
     /// Records `published`, the manifest that the publication published, as
     /// the session's newest published manifest, and ends the turn.
     pub(crate) fn record(self, published: &Held<LoadedManifest>) {
-        self.guard.lane.0.status.record(published);
+        self.session().record(published);
     }
 
     /// Records what `error`, the error of the publication's put, says about
@@ -193,6 +198,6 @@ impl LaneTurn<'_> {
     /// [`SharedWriterSessionStatus::record_session_error`]), and ends the turn. A
     /// fence then stops both queues of the session.
     pub(crate) fn record_error(self, error: &CoreError) {
-        self.guard.lane.0.status.record_session_error(error);
+        self.session().record_session_error(error);
     }
 }

@@ -513,7 +513,7 @@ impl HeadAndWalTailCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::block_cache::charged_bytes;
     use crate::metadata::{InodeRecord, MetadataState};
@@ -547,7 +547,7 @@ mod tests {
 
     /// Creates a head for namespace `demo` at head sequence `seq` against
     /// manifest `manifest_no`, with both checks at `checked`.
-    fn head_at(seq: u64, manifest_no: u64, checked: &Observation) -> CachedHead {
+    pub(crate) fn head_at(seq: u64, manifest_no: u64, checked: &Observation) -> CachedHead {
         head_of("demo", seq, manifest_no, checked)
     }
 

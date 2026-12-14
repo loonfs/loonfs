@@ -7,7 +7,6 @@ use super::{
 use crate::commit::batch::{PublishBatchReport, PublishViewEffect};
 use crate::commit::engine::CommitCandidate;
 use crate::commit::publish_view::{ViewStart, WriterPosition};
-use crate::commit::session_epoch::SessionEpoch;
 use crate::commit::session_status::{KeptPosition, LockedWriterSessionStatus};
 use crate::commit::unit_report::{stands_without_confirmation, UnitBasis};
 use crate::error::{CoreError, Result};
@@ -103,7 +102,6 @@ impl PositionState {
         } = loaded;
         let wal_tail_discovered = publish_view.tail_discovered;
         let writer = publish_view.acquired_writer.clone();
-        let epoch = SessionEpoch::new(self.current.session_status(), namespace);
         let published = crate::commit::batch::publish_namespace_commits_batch_against_publish_view(
             candidates,
             &publish_view,
@@ -111,7 +109,7 @@ impl PositionState {
                 batch: clock,
                 attempt,
             },
-            &epoch,
+            self.current.session_status(),
         )
         .await;
         let position = publish_view.into_position();

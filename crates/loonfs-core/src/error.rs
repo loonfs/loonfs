@@ -600,9 +600,9 @@ impl CoreError {
             CoreError::WriterSessionClosed { .. } => ErrorCode::WriterSessionClosed,
             CoreError::ShuttingDown => ErrorCode::ShuttingDown,
             CoreError::ContentNotMaterialized { .. } => ErrorCode::ContentNotMaterialized,
-            // An over-budget publication stops before its next write, so
-            // nothing was published, and the client backs off before it
-            // retries, as it does after contention.
+            // An over-budget publication stops before its next write, and
+            // the client backs off before it retries, as it does after
+            // contention.
             CoreError::MetadataPublicationBudgetExceeded { .. } => ErrorCode::StoreContention,
             // The deployment's read memory cannot fit this namespace's
             // collection live set; an operator raises the limit.

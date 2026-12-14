@@ -109,7 +109,7 @@ This section lists what the design costs, compared with the advance under the wr
 - The WAL has a second kind of object with no commit records, so a collision at `tip + 1` doesn't always mean that another writer has taken the namespace over. The writer handles a collision the same way in both designs, but the format spec's explanation of a collision changes (see [Publication and group commit](../specs/format.md#63-publication-and-group-commit)).
 - A view's floor is computed from the manifest and the tail, instead of being read from one manifest field.
 - A writer session in another process learns of a new floor at its next commit or from the fold's manifest (see [What the writer does](#what-the-writer-does)).
-- A floor object that a process without the writer epoch creates costs one check after its put: a HEAD request and a read of the manifest boundary.
+- A floor object that a process without the writer epoch creates costs one check after its put: a HEAD request and, when it finds no manifest, a read of the manifest boundary.
 - A session whose probe finds another process's fold over a floor object drops its position and runs discovery once.
 - A floor object counts toward the unfolded WAL object thresholds, as a fence does.
 - LoonFS creates no floor object in a deleted namespace. A floor object that is written between a namespace deletion's fold and the namespace tombstone stays unfolded, has no effect, and is collected under the WAL rule for a deleted namespace.
