@@ -53,7 +53,7 @@ This section describes what the host keeps for each session that it has open.
 
 Each entry in `Namespaces` for an open session stores:
 
-- the handle and the last time it was opened,
+- the handle and the time of its last open, which is when a request last found the session open in the table, or when the session's open ended if no request has found it since (a request that waited for that open and resumes later doesn't change the time),
 - a count of index marks, and the sequence number and the count at which the scheduler last brought the index up to date, and
 - for each call (metadata and index), a retry time and the number of times in a row that the call has failed.
 

@@ -501,8 +501,10 @@ impl<S> HeldNamespace<S> {
         end.or_else(|| self.close_status.running().map(|_| SessionEnd::Closed))
     }
 
-    /// Returns when an open last returned the session's handle, on the
-    /// runtime's monotonic timer.
+    /// Returns when a request last found the session open in the table, or
+    /// when the session's open ended if no request has found it since, on
+    /// the runtime's monotonic timer. A request that waited for the open and
+    /// resumes later leaves the time as it is.
     pub fn last_opened_at_ms(&self) -> u64 {
         self.last_opened_at_ms
     }
@@ -702,20 +704,10 @@ impl<S: HostState> Namespaces<S> {
         let timer = Arc::clone(&self.timer);
         let opened_id = namespace_id.clone();
         let task = tokio::spawn(async move {
-            let opened = AssertUnwindSafe(runtime.open_namespace(&opened_id))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|payload| {
-                    Err(loonfs::Error::RuntimeTask(format!(
-                        "opening the session panicked: {}",
-                        loonfs_types::panic_message(payload.as_ref())
-                    )))
-                });
-            // The table is locked, as it is whenever the opens under way
-            // change.
-            let mut handles = lock_table(&handles);
-            lock_opens(&opens).remove(&opened_id);
-            if let Ok(handle) = &opened {
+            // The entry is built before the table is locked, because the
+            // timer and the host state are the host's code.
+            let opened = AssertUnwindSafe(async {
+                let handle = runtime.open_namespace(&opened_id).await?;
                 let held = HeldNamespace {
                     handle: handle.clone(),
                     last_opened_at_ms: timer.monotonic_now_ms(),
@@ -723,9 +715,24 @@ impl<S: HostState> Namespaces<S> {
                     index_marks: 0,
                     host_state: S::new(),
                 };
+                loonfs::Result::Ok((handle, held))
+            })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|payload| {
+                Err(loonfs::Error::RuntimeTask(format!(
+                    "opening the session panicked: {}",
+                    loonfs_types::panic_message(payload.as_ref())
+                )))
+            });
+            // The table is locked, as it is whenever the opens under way
+            // change.
+            let mut handles = lock_table(&handles);
+            lock_opens(&opens).remove(&opened_id);
+            opened.map(|(handle, held)| {
                 handles.insert(opened_id, Arc::new(Mutex::new(held)));
-            }
-            opened
+                handle
+            })
         });
         let open = task
             .map(|joined| {
