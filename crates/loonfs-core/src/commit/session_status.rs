@@ -668,4 +668,29 @@ mod tests {
             "the commit's known outcome leaves the session without its epoch"
         );
     }
+
+    /// Checks that a fence that the session finds after an unknown outcome
+    /// ended its epoch is still recorded, so the runtime knows that another
+    /// writer has the namespace and doesn't claim it back.
+    #[tokio::test]
+    async fn a_fence_found_after_an_unknown_outcome_is_recorded() {
+        let session = acquired_session();
+        let unknown = session
+            .send_put(async { Err::<(), _>(outcome_unknown("boundary")) })
+            .await;
+        assert_matches!(unknown, Err(CoreError::OutcomeUnknown { .. }));
+        session.record_session_error(&CoreError::WriterFenced(crate::error::WriterFence {
+            fenced_epoch: loonfs_types::WriterEpoch(1),
+            active_epoch: loonfs_types::WriterEpoch(2),
+            active_writer: loonfs_types::format::control::WriterBlock {
+                writer_id: loonfs_test_support::ids::writer_id("writer-b"),
+                acquired_at_ms: 2_000,
+            },
+        }));
+        assert_matches!(
+            *session.lock(),
+            WriterSessionStatus::Fenced(_),
+            "the fence replaces the ended epoch"
+        );
+    }
 }
