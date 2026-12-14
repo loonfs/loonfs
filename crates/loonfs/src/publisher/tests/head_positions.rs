@@ -393,8 +393,8 @@ async fn a_turn_that_finds_the_slot_empty_loads_the_position_again() {
     writer.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a turn waiting for the namespace's head gate holds nothing,
-/// so a turn cancelled there leaves the engine to the follow of the
+/// Checks that a turn waiting for the namespace's head gate doesn't have the
+/// engine, so a turn cancelled there leaves the engine to the follow of the
 /// session's newest published manifest.
 ///
 /// A strong read's refresh keeps the gate shared while it waits at its WAL

@@ -541,9 +541,9 @@ impl NamespacePublisher {
     /// The gate comes before the engine in the session's order: the fold
     /// lock, the permits, the lane, the gate, the engine. Every turn takes
     /// the gate first, so a turn that has the gate finds the engine free, or
-    /// held for a moment by `follow_published`, and a call cancelled while
-    /// it waits for the gate holds nothing. (With the engine first, such a
-    /// cancellation unlocked the engine without its release, which skips the
+    /// locked for a moment by `follow_published`, and a call cancelled while
+    /// it waits for the gate leaves the engine untouched. (With the engine
+    /// first, such a cancellation unlocked the engine without its release, which skips the
     /// follow of the newest published manifest that another task's failed
     /// `try_lock` left to the release.)
     ///
