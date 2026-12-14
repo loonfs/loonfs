@@ -462,17 +462,20 @@ impl<M: crate::Mode> Namespace<M> {
     /// missing from the store. A collection can delete the segments of a
     /// replaced manifest, so the missing segment means a corrupt store only
     /// while the basis's manifest is current. The check waits for a read
-    /// permit, as a read-only load of a basis does.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the manifest of `basis` belongs to another namespace.
+    /// permit, as a read-only load of a basis does. A basis that is a
+    /// manifest of another namespace returns `invalid_request` before any
+    /// request.
     pub async fn ensure_basis_current(&self, basis: &ExtensionBasis) -> Result<()> {
-        assert_eq!(
-            basis.manifest().namespace_id,
-            self.namespace_id,
-            "an extension checks the basis of its own namespace"
-        );
+        let basis_namespace_id = &basis.manifest().namespace_id;
+        if *basis_namespace_id != self.namespace_id {
+            return Err(Error::InvalidRequest {
+                message: format!(
+                    "the basis is a manifest of namespace `{basis_namespace_id}`, not `{}`",
+                    self.namespace_id
+                ),
+                param: "basis",
+            });
+        }
         trace::in_operation(
             operation_span!(self.core, "ensure_basis_current", self.namespace_id),
             async {

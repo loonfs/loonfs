@@ -8,7 +8,6 @@ use crate::common::{
     control, drive_worker_to_current, page_request, request, writable_namespace, GrepHost,
 };
 use crate::content_index::ContentFixture;
-use loonfs::engine::InstallRefusal;
 use loonfs::{CoreError, LoonFs, NamespaceId, SharedObjectStore};
 use loonfs_grep::entry::grep_extension_name;
 use loonfs_grep::{
@@ -407,14 +406,15 @@ async fn a_build_step_whose_current_basis_lists_a_missing_index_segment_is_corru
 }
 
 /// Checks that a build step that finds a segment that an earlier step of its
-/// run wrote, and that a collection deleted before the run published it,
-/// returns the install's `output_missing` refusal and not `index_corrupt`,
-/// and that the run's next step indexes from a new basis.
+/// run wrote and didn't publish missing from the store returns
+/// `UnpublishedSegmentMissing` and not `index_corrupt`, and that the run's
+/// next step indexes from a new basis.
 ///
 /// Two files share one content value, and each step indexes one file, so
-/// the second step looks up the value in the first step's segment.
+/// the second step looks up the value in the first step's segment, which a
+/// collection deletes because no manifest lists it.
 #[tokio::test]
-async fn a_build_step_whose_unpublished_segment_was_collected_is_refused() {
+async fn a_build_step_whose_unpublished_segment_is_missing_starts_the_run_again() {
     let fixture = ContentFixture::new("grep-step-collected-output").await;
     fixture.put("/one.txt", b"a shared needle\n").await;
     fixture.copy("/one.txt", "/two.txt").await;
@@ -438,14 +438,57 @@ async fn a_build_step_whose_unpublished_segment_was_collected_is_refused() {
     );
     collect_index_segments(&fixture).await;
 
-    let second = steps
+    let error = steps
         .build_step(policy)
         .await
-        .expect("the second step finds its run's output missing");
-    assert_matches!(
-        second,
-        GrepBuildOutcome::Refused(InstallRefusal::OutputMissing { .. })
-    );
+        .expect_err("the second step finds its run's output missing");
+    assert_matches!(error, GrepError::UnpublishedSegmentMissing { .. });
     let next = steps.build_step(policy).await.expect("the next step");
     assert_matches!(next, GrepBuildOutcome::Indexed { .. });
+}
+
+/// Checks that a step whose pending entry lists both published segments and
+/// segments that the run wrote classifies a missing segment by the entry
+/// that lists it: a missing unpublished segment is
+/// `UnpublishedSegmentMissing`, and a missing published segment under the
+/// current basis is `index_corrupt`.
+///
+/// Each run's first step indexes a file of a new value, so its pending entry
+/// lists that unpublished segment beside the published one. Its second step
+/// looks up a copy's value, which only one of the two segments lists.
+#[tokio::test]
+async fn a_step_classifies_a_missing_segment_by_the_entry_that_lists_it() {
+    let fixture = indexed_fixture("grep-step-mixed-segments", 1).await;
+    let published = current_index_segment_keys(&fixture.store, &fixture.namespace_id).await;
+    let policy = GramIndexBuildPolicy::default();
+
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, u64::MAX).await;
+    fixture.put("/new.txt", b"an unpublished haystack\n").await;
+    steps.build_step(policy).await.expect("index the new file");
+    collect_index_segments(&fixture).await;
+    fixture.copy("/new.txt", "/new-copy.txt").await;
+    let error = steps
+        .build_step(policy)
+        .await
+        .expect_err("the run's own segment is missing");
+    assert_matches!(error, GrepError::UnpublishedSegmentMissing { .. });
+    drop(steps);
+
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, u64::MAX).await;
+    fixture
+        .put("/other.txt", b"another unpublished haystack\n")
+        .await;
+    steps
+        .build_step(policy)
+        .await
+        .expect("index the other file");
+    for key in &published {
+        fixture.store.delete(key).await.expect("delete the segment");
+    }
+    fixture.copy("/file-0.txt", "/old-copy.txt").await;
+    let error = steps
+        .build_step(policy)
+        .await
+        .expect_err("the basis's segment is missing");
+    assert_matches!(error, GrepError::IndexSegmentMissing { .. });
 }

@@ -73,6 +73,20 @@ pub enum GrepError {
         /// The key of the missing index segment.
         object_key: String,
     },
+    /// A step of a run of index steps found an index segment missing from
+    /// the store that an earlier step of the same run wrote and the run
+    /// hasn't published. No manifest lists such a segment, and a collection
+    /// deletes it once it's older than the grace window. The published index
+    /// isn't affected. The run drops its pending change, so its next step
+    /// plans from the session's position.
+    #[error(
+        "unpublished grep index segment `{object_key}` that this run of index steps wrote is \
+         missing from the store; the run's next step plans again from the current manifest"
+    )]
+    UnpublishedSegmentMissing {
+        /// The key of the missing segment.
+        object_key: String,
+    },
     /// Grep's entry has a format version that this build doesn't read. The
     /// build doesn't disable such an entry either, so it never discards an
     /// index that it can't read.
@@ -196,6 +210,10 @@ impl GrepError {
             Self::QueryUnindexable(_) => ErrorCode::QueryUnindexable,
             Self::IndexLagging { .. } => ErrorCode::IndexLagging,
             Self::StoreUnavailable { kind, .. } => loonfs::classify_store_failure(*kind),
+            // No wire code means "the index work's own unpublished state is
+            // gone": the request didn't use up attempts (`store_contention`)
+            // and nothing is corrupt.
+            Self::UnpublishedSegmentMissing { .. } => ErrorCode::ServerError,
             Self::IndexCorrupt { .. }
             | Self::IndexSegmentMissing { .. }
             | Self::UnsupportedVersion { .. } => ErrorCode::IndexCorrupt,

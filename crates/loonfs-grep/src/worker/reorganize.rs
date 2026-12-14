@@ -67,8 +67,10 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
     /// index segments, and keeps it until it writes its output. A step with
     /// nothing to reorganize takes no permit. The step ends by publishing the
     /// run's pending change when it's due. A step that finds a segment of
-    /// the pending entry missing from the store returns `manifest_replaced`
-    /// or `index_corrupt`, as [`GrepSteps`] describes.
+    /// the pending entry missing from the store returns `manifest_replaced`,
+    /// `index_corrupt`, or, for the run's own unpublished output,
+    /// [`GrepError::UnpublishedSegmentMissing`](crate::GrepError::UnpublishedSegmentMissing),
+    /// as [`GrepSteps`] describes.
     ///
     /// Each step translates the inputs' posting ordinals to the output run's
     /// ordinals, through one read of the input runs' value tables beside
@@ -93,8 +95,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
         let step: Pin<Box<dyn Future<Output = Result<GrepReorganizeOutcome>> + Send + '_>> =
             Box::pin(self.run_reorganize_step(policy));
         let result = step.await;
-        self.classify_index_result(result, GrepReorganizeOutcome::Refused)
-            .await
+        self.classify_index_result(result).await
     }
 
     async fn run_reorganize_step(

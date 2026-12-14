@@ -36,8 +36,10 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
     /// step that finds the index up to date, or that restarts the backfill,
     /// takes no permit. The step ends by publishing the run's pending change
     /// when it's due. A step that finds a segment of the pending entry
-    /// missing from the store returns `manifest_replaced` or
-    /// `index_corrupt`, as [`GrepSteps`] describes.
+    /// missing from the store returns `manifest_replaced`, `index_corrupt`,
+    /// or, for the run's own unpublished output,
+    /// [`GrepError::UnpublishedSegmentMissing`](crate::GrepError::UnpublishedSegmentMissing),
+    /// as [`GrepSteps`] describes.
     pub async fn build_step(&mut self, policy: GramIndexBuildPolicy) -> Result<GrepBuildOutcome> {
         // The step's future is boxed as a `Send` future, because its nested
         // reads are deeper than the compiler's recursion limit when it lays
@@ -46,8 +48,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
         let step: Pin<Box<dyn Future<Output = Result<GrepBuildOutcome>> + Send + '_>> =
             Box::pin(self.run_build_step(policy));
         let result = step.await;
-        self.classify_index_result(result, GrepBuildOutcome::Refused)
-            .await
+        self.classify_index_result(result).await
     }
 
     async fn run_build_step(&mut self, policy: GramIndexBuildPolicy) -> Result<GrepBuildOutcome> {

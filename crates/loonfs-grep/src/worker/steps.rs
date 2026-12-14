@@ -241,14 +241,15 @@ fn invalid_entry(basis: &ExtensionBasis, error: GrepEntryError) -> GrepError {
 /// before it publishes leaves its segments to the collector.
 ///
 /// A step that finds a segment missing from the store ends one of three
-/// ways. If the manifest that the change
-/// builds on lists the segment and a newer manifest replaced that manifest,
-/// the step returns `manifest_replaced`. If that manifest is still current,
-/// the step returns `index_corrupt`. If the segment is the run's own
-/// unpublished output, which a collection deleted, the step returns
-/// `Refused` with `output_missing`, the refusal that the install would
-/// return. A step that returns `manifest_replaced` or `Refused` drops the
-/// pending change, so the run's next step plans from the session's position.
+/// ways. If the manifest that the change builds on lists the segment and a
+/// newer manifest replaced that manifest, the step returns
+/// `manifest_replaced`. If that manifest is still current, the step returns
+/// `index_corrupt`. If the segment is the run's own unpublished output, which
+/// no manifest lists, the step returns
+/// [`GrepError::UnpublishedSegmentMissing`]. In the first and the last case
+/// the step drops the pending change, so the run's next step plans from the
+/// session's position. Any other error, a `manifest_replaced` from another
+/// read included, keeps the pending change.
 ///
 /// A builder's run (see [`GrepWorker::build`]) plans from a read-only handle
 /// instead, publishes nothing, and returns its change as a build result.
@@ -397,7 +398,7 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
 
     /// Returns `result`, a step's result, unless it's an index segment
     /// missing from the store. Which entry lists the segment decides the
-    /// step's outcome:
+    /// step's result:
     ///
     /// - When the basis's entry lists the segment, this returns
     ///   `manifest_replaced` if a newer manifest replaced the basis (see
@@ -406,19 +407,16 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
     ///   such as a disable's, doesn't list them. Under the current basis the
     ///   missing segment stands as corruption.
     /// - Otherwise the segment is output that the run's earlier steps wrote
-    ///   and didn't publish, which a collection deletes once it's old enough,
-    ///   because no manifest lists it. This returns the refusal that an
-    ///   install of the change would return, `output_missing`, as `refused`
-    ///   makes it.
+    ///   and didn't publish. No manifest lists it, and a collection deletes
+    ///   such output once it's older than the grace window. This returns
+    ///   [`GrepError::UnpublishedSegmentMissing`].
     ///
-    /// Both a `manifest_replaced` and a refusal drop the pending change, as a
-    /// refused install does, so the run's next step loads a new basis instead
-    /// of reading the same missing segment.
-    pub(super) async fn classify_index_result<T>(
-        &mut self,
-        result: Result<T>,
-        refused: fn(InstallRefusal) -> T,
-    ) -> Result<T> {
+    /// Both a `manifest_replaced` from the basis check and the missing
+    /// unpublished segment drop the pending change, as a refused install
+    /// does, so the run's next step loads a new basis instead of reading the
+    /// same missing segment. Any other error keeps the pending change, so
+    /// the run can still publish its earlier steps' work.
+    pub(super) async fn classify_index_result<T>(&mut self, result: Result<T>) -> Result<T> {
         let (Err(GrepError::IndexSegmentMissing { object_key }), Some(pending)) =
             (&result, &self.pending)
         else {
@@ -434,7 +432,7 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
         if !published {
             let object_key = object_key.clone();
             self.pending = None;
-            return Ok(refused(InstallRefusal::OutputMissing { object_key }));
+            return Err(GrepError::UnpublishedSegmentMissing { object_key });
         }
         let result = GrepError::classify_missing_segment(result, || {
             self.namespace.ensure_basis_current(&pending.basis)
@@ -523,11 +521,13 @@ mod tests {
     use loonfs::{LoonFs, SharedObjectStore};
     use loonfs_objectstore::local_fs_store::LocalFsStore;
     use loonfs_types::ManifestNo;
+    use std::assert_matches;
     use std::sync::Arc;
 
     /// Checks that a step's `manifest_replaced` from a read other than a
     /// segment lookup, such as a pinned listing of files, keeps the run's
-    /// pending change, so the run can still publish its earlier steps' work.
+    /// pending change, so the run still publishes the backfill that an
+    /// earlier step started.
     #[tokio::test]
     async fn a_manifest_replaced_from_another_read_keeps_the_pending_change() {
         let directory = tempfile::tempdir().expect("tempdir");
@@ -555,25 +555,32 @@ mod tests {
             .expect("build the reader");
         let worker = GrepWorker::new(store, reader, GrepStepBudget::default());
         let mut steps = worker.steps(&namespace, u64::MAX);
-        steps.pending().await.expect("load the pending change");
+        let captured_seq = steps.start_backfill().await.expect("start a backfill");
 
         let replaced = GrepError::from(CoreError::ManifestReplaced {
-            namespace_id,
+            namespace_id: namespace_id.clone(),
             replaced_manifest_no: ManifestNo(1),
             current_manifest_no: ManifestNo(2),
         });
         let result = steps
-            .classify_index_result(Err(replaced), GrepBuildOutcome::Refused)
+            .classify_index_result::<GrepBuildOutcome>(Err(replaced))
             .await;
-        assert!(
-            matches!(
-                result,
-                Err(GrepError::Runtime(loonfs::Error::Core(
-                    CoreError::ManifestReplaced { .. }
-                )))
-            ),
-            "{result:?}"
+        assert_matches!(
+            result,
+            Err(GrepError::Runtime(loonfs::Error::Core(
+                CoreError::ManifestReplaced { .. }
+            )))
         );
-        assert!(steps.pending.is_some(), "the run keeps its pending change");
+        assert_matches!(
+            steps.publish().await.expect("publish"),
+            GrepPublishOutcome::Published
+        );
+        assert_eq!(
+            worker.lifecycle(&namespace_id).await.expect("lifecycle"),
+            GrepIndexStatus::Backfilling {
+                captured_seq,
+                cursor_inode_id: None,
+            }
+        );
     }
 }
