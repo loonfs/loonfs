@@ -367,9 +367,11 @@ pub enum CoreError {
     },
     #[error("the outcome of the write to `{object_key}` is unknown: {message}")]
     OutcomeUnknown { object_key: String, message: String },
-    /// An operation on a control object used every attempt it was allowed,
-    /// because another publication changed the object first on every
-    /// attempt, or a read found a newer manifest on every attempt. The code is
+    /// The work used all its attempts to publish or to confirm a result
+    /// against the namespace's head. Another publication is the usual reason
+    /// and not the only one: a control-object write that lost every
+    /// compare-and-swap, a read that found a newer manifest on every attempt,
+    /// or a check of a writer position that never confirmed it. The code is
     /// `store_contention`, with the cause `lost_race`. Retrying can succeed.
     #[error("the operation on `{object_key}` used every attempt it was allowed")]
     StoreContention { object_key: String },

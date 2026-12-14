@@ -662,7 +662,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 revision_no,
                 start_offset,
                 &read.access(),
-                &self.namespace.content_writes,
+                self.namespace.write_permits.content_writes(),
             )
             .await
     }
@@ -683,7 +683,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 revision_no,
                 start_offset,
                 &read.access(),
-                &self.namespace.content_writes,
+                self.namespace.write_permits.content_writes(),
             )
             .await
     }

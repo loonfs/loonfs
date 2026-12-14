@@ -241,7 +241,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         let proofs = fork_layouts(
             ContentWrites::new(
                 &self.namespace.store,
-                &self.namespace.content_writes,
+                self.namespace.write_permits.content_writes(),
                 main.head(),
             ),
             classifier.source.view(),

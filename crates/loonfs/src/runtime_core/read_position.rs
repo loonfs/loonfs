@@ -53,9 +53,13 @@ pub(crate) enum CheckedPosition {
     /// the read's maximum staleness.
     Confirmed(Arc<WriterPosition>),
     /// The session has a position that its check didn't confirm, after the
-    /// session settled it on each check. The read loads the namespace's head from the
-    /// store as a `strong` read does, because the read cache's head can be
-    /// older than commits that the session acknowledged.
+    /// session settled it on each check, or that it had again after the
+    /// check found none. A read loads nothing beside a visible position,
+    /// because the load can return a commit of the session that the position
+    /// doesn't have yet, and a later read from the position would return an
+    /// older head, so the read starts its next attempt (see
+    /// `RuntimeCore::with_current_head`). A unit of the session runs once
+    /// more (see `NamespacePublisher::confirms`).
     Unconfirmed,
 }
 
@@ -73,8 +77,9 @@ pub(crate) enum CheckedPosition {
 pub(crate) struct ReadPositionSlot {
     /// The session's namespace.
     namespace_id: NamespaceId,
-    /// The runtime's read cache, where [`Self::clear`] installs the position
-    /// as the namespace's cached head, with the position's tail.
+    /// The runtime's read cache, where [`Self::end_as_cached_head`] installs
+    /// the position as the namespace's cached head, and where the tail of
+    /// every position that leaves the slot goes.
     head_and_wal_tail_cache: Arc<HeadAndWalTailCache>,
     /// The session's status, with the newest manifest that the session's
     /// runtime published.
@@ -209,10 +214,9 @@ impl ReadPositionSlot {
         }
     }
 
-    /// Puts the tail of `removed`, a position that can't follow the
+    /// Puts the tail of `removed`, a position that couldn't follow the
     /// session's newest published manifest, into the read cache, and drops
-    /// the namespace's cached head, as the engine's release does when it
-    /// finds no position to store.
+    /// the namespace's cached head, as [`Self::discard`] does.
     fn hand_over_removed(&self, removed: &WriterPosition) {
         self.insert_tail(removed);
         self.head_and_wal_tail_cache
@@ -267,15 +271,22 @@ impl ReadPositionSlot {
         Some(Arc::new(position))
     }
 
-    /// Stores a position that [`Self::prepare`] returned. Only
-    /// [`Self::clear`] removes a position.
+    /// Stores a position that [`Self::prepare`] returned. A position leaves
+    /// the slot at a healthy end of the session (see
+    /// [`Self::end_as_cached_head`]), when it's discarded (see
+    /// [`Self::discard`]), and when it can't follow the session's newest
+    /// published manifest (see [`Self::current`] and [`Self::follow_stored`]).
     pub(crate) fn store(&self, position: Arc<WriterPosition>) {
         *self.lock() = Some(position);
     }
 
-    /// Removes the position, so reads take the namespace's cached head until
-    /// the engine's next release stores one again, and returns whether the
-    /// slot had a position.
+    /// Whether the slot has no position, as the slot stores it.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().is_none()
+    }
+
+    /// Removes the position at a healthy end of the session, when the
+    /// session leaves the table, so reads take the namespace's cached head.
     ///
     /// The position becomes the namespace's cached head first, with both
     /// checks at the position's last successor check, because that check
@@ -296,15 +307,13 @@ impl ReadPositionSlot {
     /// from that head takes the tail without replaying the WAL. A tail under
     /// its key is never wrong (see
     /// [`RuntimeCore::invalidate_namespace_read_cache`]), so the slot hands
-    /// the tail over at every end of a position. After another writer's
-    /// claim, the caller then drops the cached head, and the tail stays
-    /// unused unless a later load finds the same head. A position that can't
-    /// move onto the session's newest published manifest never becomes the
-    /// cached head, because [`Self::current`] removes it first.
-    pub(crate) fn clear(&self) -> bool {
+    /// the tail over at every end of a position. A position that can't move
+    /// onto the session's newest published manifest never becomes the cached
+    /// head, because [`Self::current`] removes it first.
+    pub(crate) fn end_as_cached_head(&self) {
         let start = self.head_and_wal_tail_cache.start_head(&self.namespace_id);
         let Some(position) = self.current() else {
-            return false;
+            return;
         };
         self.insert_tail(&position);
         start.install(CachedHead::new(
@@ -312,7 +321,26 @@ impl ReadPositionSlot {
             position.basis().checked().clone(),
         ));
         *self.lock() = None;
-        true
+    }
+
+    /// Removes the position that the engine no longer has, after a change
+    /// that the engine can't follow, a failure or a panic, and drops the
+    /// namespace's cached head whether or not the slot had a position. The
+    /// position's tail goes into the read cache, and the next read loads the
+    /// namespace by discovery.
+    ///
+    /// A discarded position is never the cached head, because the change
+    /// that discarded it, such as another writer's claim, can make it older
+    /// than the namespace's head. The cached head is dropped even from an
+    /// empty slot, because the change can come before the session has a
+    /// position, such as a claim that finds another writer's fence.
+    pub(crate) fn discard(&self) {
+        let removed = self.lock().take();
+        if let Some(removed) = removed {
+            self.insert_tail(&removed);
+        }
+        self.head_and_wal_tail_cache
+            .invalidate_head(&self.namespace_id);
     }
 
     /// Records `check`, a check that found its manifest the newest, on the
@@ -329,7 +357,28 @@ impl ReadPositionSlot {
     }
 }
 
+/// Returns the error of work that settled on no confirmed writer position of
+/// the namespace in all the attempts it allows: a read that settled on no
+/// head in any of its attempts (see `RuntimeCore::with_current_head`), or a
+/// unit of the session whose position two runs didn't confirm (see
+/// `NamespacePublisher::run_confirmed`). The code is `store_contention`,
+/// which the caller can send again.
+pub(crate) fn position_contention(namespace_id: &NamespaceId) -> CoreError {
+    CoreError::StoreContention {
+        object_key: format!("{namespace_id} writer position"),
+    }
+}
+
 impl RuntimeCore {
+    /// Returns the writer sessions of this runtime, or `None` in a read-only
+    /// runtime, which has none.
+    pub(super) fn head_positions(&self) -> Option<Arc<dyn HeadPositions>> {
+        self.inner
+            .head_positions
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
     /// Returns the position of the namespace's writer session in this
     /// runtime for a read with `max_staleness_ms` to start from, or how the
     /// read starts from the read cache instead.
@@ -347,12 +396,7 @@ impl RuntimeCore {
         namespace_id: &NamespaceId,
         max_staleness_ms: Option<u64>,
     ) -> Result<CheckedPosition, CoreError> {
-        let Some(positions) = self
-            .inner
-            .head_positions
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        else {
+        let Some(positions) = self.head_positions() else {
             return Ok(CheckedPosition::Absent);
         };
         let Some(slot) = positions.read_position_slot(namespace_id) else {
@@ -409,12 +453,7 @@ impl RuntimeCore {
         namespace_id: &NamespaceId,
         check: &Held<LoadedManifest>,
     ) -> Option<Arc<WriterPosition>> {
-        let slot = self
-            .inner
-            .head_positions
-            .get()
-            .and_then(std::sync::Weak::upgrade)?
-            .read_position_slot(namespace_id)?;
+        let slot = self.head_positions()?.read_position_slot(namespace_id)?;
         slot.record_check(check);
         slot.current()
             .filter(|position| position.basis().is_confirmed_by(check))

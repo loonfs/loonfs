@@ -1,5 +1,5 @@
 //! [`NamespaceStore`]: one namespace's object store with the caches, clocks,
-//! content write permits, run policy, and inline tail limit that its
+//! content and upload write permits, run policy, and inline tail limit that its
 //! operations use. Each operation is a method in the module that implements
 //! it.
 
@@ -8,7 +8,7 @@ use crate::namespace::basis::ReadBasis;
 use crate::namespace::head_cache::HeadAndWalTailCache;
 use crate::namespace::state::NamespaceReadState;
 use crate::object_cache::ObjectCache;
-use crate::permits::Permits;
+use crate::permits::WritePermits;
 use crate::segment::{MetadataRunPolicy, MetadataSegmentCache};
 use crate::time::OperationClock;
 use loonfs_types::format::wal::MAX_WAL_INLINE_CONTENT_BYTES;
@@ -16,7 +16,7 @@ use loonfs_types::{MonotonicTimer, NamespaceId, WallClock};
 use std::sync::Arc;
 
 /// One namespace's object store, with the segment cache, clocks, content
-/// write permits, run policy, and inline tail limit that the namespace's
+/// and upload write permits, run policy, and inline tail limit that the namespace's
 /// operations use.
 #[derive(Debug, Clone)]
 pub struct NamespaceStore<S> {
@@ -33,8 +33,9 @@ pub struct NamespaceStore<S> {
     pub(crate) wall_clock: Arc<dyn WallClock>,
     /// The timer behind every operation clock and observation.
     pub(crate) timer: Arc<dyn MonotonicTimer>,
-    /// Where every content write takes its permit.
-    pub(crate) content_writes: Arc<Permits>,
+    /// Where every content write takes its permit: the engine's own writes
+    /// from one pool, and uploads from the other.
+    pub(crate) write_permits: Arc<WritePermits>,
     /// The budgets that folds and compactions run under.
     pub(crate) run_policy: MetadataRunPolicy,
     /// The inline content bytes of an unfolded tail at which publications
@@ -53,7 +54,7 @@ impl<S> NamespaceStore<S> {
     /// Returns the components of `namespace_id` in `store`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "each component is required, and each has its own type"
+        reason = "each component is required, and every argument but the two byte limits has its own type"
     )]
     pub fn new(
         store: S,
@@ -63,7 +64,7 @@ impl<S> NamespaceStore<S> {
         object_cache: Arc<ObjectCache>,
         wall_clock: Arc<dyn WallClock>,
         timer: Arc<dyn MonotonicTimer>,
-        content_writes: Arc<Permits>,
+        write_permits: Arc<WritePermits>,
         run_policy: MetadataRunPolicy,
         inline_content_tail_limit_bytes: usize,
         inline_content_threshold_bytes: usize,
@@ -80,7 +81,7 @@ impl<S> NamespaceStore<S> {
             object_cache,
             wall_clock,
             timer,
-            content_writes,
+            write_permits,
             run_policy,
             inline_content_tail_limit_bytes,
             inline_content_threshold_bytes,
@@ -98,7 +99,7 @@ impl<S> NamespaceStore<S> {
             object_cache: Arc::clone(&self.object_cache),
             wall_clock: Arc::clone(&self.wall_clock),
             timer: Arc::clone(&self.timer),
-            content_writes: Arc::clone(&self.content_writes),
+            write_permits: Arc::clone(&self.write_permits),
             run_policy: self.run_policy,
             inline_content_tail_limit_bytes: self.inline_content_tail_limit_bytes,
             inline_content_threshold_bytes: self.inline_content_threshold_bytes,

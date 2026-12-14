@@ -1,11 +1,11 @@
 //! [`PoolStore`]: one pool's object store with the caches, clocks, content
-//! write permits, run policy, inline tail limit, and inline threshold that
-//! its members use.
+//! and upload write permits, run policy, inline tail limit, and inline
+//! threshold that its members use.
 
 use crate::namespace::head_cache::HeadAndWalTailCache;
 use crate::namespace::store::NamespaceStore;
 use crate::object_cache::ObjectCache;
-use crate::permits::Permits;
+use crate::permits::WritePermits;
 use crate::segment::{MetadataRunPolicy, MetadataSegmentCache};
 use crate::time::OperationClock;
 use loonfs_types::{MonotonicTimer, NamespaceId, PoolId, WallClock};
@@ -23,7 +23,7 @@ pub struct PoolStore<S> {
     pub(crate) object_cache: Arc<ObjectCache>,
     pub(crate) wall_clock: Arc<dyn WallClock>,
     pub(crate) timer: Arc<dyn MonotonicTimer>,
-    pub(crate) content_writes: Arc<Permits>,
+    pub(crate) write_permits: Arc<WritePermits>,
     pub(crate) run_policy: MetadataRunPolicy,
     pub(crate) inline_content_tail_limit_bytes: usize,
     pub(crate) inline_content_threshold_bytes: usize,
@@ -33,7 +33,7 @@ impl<S> PoolStore<S> {
     /// Returns the components of `pool_id` in `store`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "each component is required, and each has its own type"
+        reason = "each component is required, and every argument but the two byte limits has its own type"
     )]
     pub fn new(
         store: S,
@@ -43,7 +43,7 @@ impl<S> PoolStore<S> {
         object_cache: Arc<ObjectCache>,
         wall_clock: Arc<dyn WallClock>,
         timer: Arc<dyn MonotonicTimer>,
-        content_writes: Arc<Permits>,
+        write_permits: Arc<WritePermits>,
         run_policy: MetadataRunPolicy,
         inline_content_tail_limit_bytes: usize,
         inline_content_threshold_bytes: usize,
@@ -56,7 +56,7 @@ impl<S> PoolStore<S> {
             object_cache,
             wall_clock,
             timer,
-            content_writes,
+            write_permits,
             run_policy,
             inline_content_tail_limit_bytes,
             inline_content_threshold_bytes,
@@ -74,7 +74,7 @@ impl<S> PoolStore<S> {
             Arc::clone(&self.object_cache),
             Arc::clone(&self.wall_clock),
             Arc::clone(&self.timer),
-            Arc::clone(&self.content_writes),
+            Arc::clone(&self.write_permits),
             self.run_policy,
             self.inline_content_tail_limit_bytes,
             self.inline_content_threshold_bytes,

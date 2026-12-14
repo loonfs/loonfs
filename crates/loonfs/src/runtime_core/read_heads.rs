@@ -5,9 +5,11 @@
 //! read of the position waits for the session's check for a newer manifest.
 //! The reads that need a refresh or a check share one. An eventual read
 //! skips these while its head was confirmed less than the runtime's maximum
-//! staleness ago.
+//! staleness ago. In a writable runtime, a read that loads or refreshes the
+//! cached head keeps the namespace's head gate shared, so the load waits for
+//! a turn of the writer session in flight and the turn waits for the load.
 
-use super::{CheckedPosition, RuntimeCore};
+use super::{position_contention, CheckedPosition, RuntimeCore};
 use crate::metrics::ReadHeadSource;
 use crate::pinned_read::PinnedRead;
 use crate::trace::phase_span;
@@ -17,12 +19,13 @@ use loonfs_core::cache::{CachedHead, ProjectedWalTail, WalTailCacheKey};
 use loonfs_core::control::{
     project_anchor_tail, Held, NamespaceReadAnchor, ReadBasis, SnapshotReadBasis,
 };
-use loonfs_core::limits::READ_REVALIDATION_BOUND_MS;
+use loonfs_core::limits::{MAX_CONTENTION_ATTEMPTS, READ_REVALIDATION_BOUND_MS};
 use loonfs_core::time::Observation;
 use loonfs_core::Phase;
 use loonfs_core::{MetadataProjectionLoadError, RuntimeReadContext, VerifiedSnapshot};
 use loonfs_types::format::control::NamespaceStatus;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, Weak};
 use tracing::Instrument;
 
 /// How a read confirms the namespace head that it starts from.
@@ -103,22 +106,25 @@ impl RuntimeCore {
             // a newer manifest and a collection then deleted the WAL object,
             // the WAL probe finds nothing, but the manifest check finds the
             // newer manifest, or the boundary above the view's manifest.
-            let check_due = head.basis().checked().age_ms()
-                >= self.inner.config.manifest_revalidation_interval_ms;
-            let observed = self.observation();
+            // Whether the check is due is decided after the probe's
+            // response too: a probe that waits past the interval may have
+            // waited past such a fold and collection. The check records its
+            // own observation, taken before its HEAD request.
             let probed = head
                 .probe_wal(
                     self.store(),
                     &self.inner.head_and_wal_tail_cache,
-                    observed.clone(),
+                    self.observation(),
                 )
                 .instrument(phase_span!(self, Phase::ValidationWalProbe, namespace_id))
                 .await
                 .map_err(MetadataProjectionLoadError::LoadHead)?;
+            let check_due = head.basis().checked().age_ms()
+                >= self.inner.config.manifest_revalidation_interval_ms;
             let current = probed
                 && (!check_due
                     || head
-                        .check_manifest(&namespace, observed)
+                        .check_manifest(&namespace, self.observation())
                         .instrument(phase_span!(
                             self,
                             Phase::ValidationManifestProbe,
@@ -179,6 +185,16 @@ impl RuntimeCore {
     /// Finds the namespace's current head as [`Self::current_read_context`]
     /// does, and returns what `build` returns for the head's basis and, for a
     /// writer session's position, the position's WAL tail.
+    ///
+    /// The read makes at most `MAX_CONTENTION_ATTEMPTS` attempts and then
+    /// returns `store_contention`. An attempt returns a confirmed position.
+    /// An attempt whose check didn't confirm the position starts the next
+    /// attempt (see [`CheckedPosition::Unconfirmed`]). An attempt that finds
+    /// no position returns the cached head when the read can take it as it
+    /// is, and otherwise loads the head under the namespace's head gate (see
+    /// [`Self::load_head_without_position`]), or starts the next attempt when
+    /// a position appeared while it waited for the gate. So a read never loads
+    /// the head while a position is visible.
     async fn with_current_head<T>(
         &self,
         namespace_id: &NamespaceId,
@@ -192,42 +208,89 @@ impl RuntimeCore {
             }
             HeadConfirmation::View => (None, Some(READ_REVALIDATION_BOUND_MS)),
         };
-        let (built, source) = match self
-            .checked_writer_position(namespace_id, position_staleness_ms)
-            .await?
-        {
-            CheckedPosition::Confirmed(position) => (
-                build(position.basis(), Some(Arc::clone(position.tail()))),
-                ReadHeadSource::Position,
-            ),
-            checked => {
-                // While the session has a position that its check didn't
-                // confirm, the cached head can be older than commits that the
-                // session acknowledged, so the read loads it as a `strong`
-                // read does.
-                let max_staleness_ms = match checked {
-                    CheckedPosition::Unconfirmed => None,
-                    _ => max_staleness_ms,
-                };
-                let (head, source) = match self.eventual_head(namespace_id, max_staleness_ms) {
-                    Some(head) => (head, ReadHeadSource::Eventual),
-                    None => {
-                        let cache = &self.inner.head_and_wal_tail_cache;
-                        let source = match cache.get_head(namespace_id) {
-                            Some(_) => ReadHeadSource::Refreshed,
-                            None => ReadHeadSource::Loaded,
-                        };
-                        let head = self
-                            .load_namespace_head_cached(namespace_id, max_staleness_ms)
-                            .await?;
-                        (head, source)
-                    }
-                };
-                (build(head.basis(), None), source)
+        for _attempt in 0..MAX_CONTENTION_ATTEMPTS {
+            match self
+                .checked_writer_position(namespace_id, position_staleness_ms)
+                .await?
+            {
+                CheckedPosition::Confirmed(position) => {
+                    self.inner.instruments.read_head(ReadHeadSource::Position);
+                    return build(position.basis(), Some(Arc::clone(position.tail())));
+                }
+                CheckedPosition::Unconfirmed => continue,
+                CheckedPosition::Absent => {}
             }
-        };
-        self.inner.instruments.read_head(source);
-        built
+            if let Some(head) = self.eventual_head(namespace_id, max_staleness_ms) {
+                self.inner.instruments.read_head(ReadHeadSource::Eventual);
+                return build(head.basis(), None);
+            }
+            let source = match self.inner.head_and_wal_tail_cache.get_head(namespace_id) {
+                Some(_) => ReadHeadSource::Refreshed,
+                None => ReadHeadSource::Loaded,
+            };
+            if let Some(head) = self
+                .load_head_without_position(namespace_id, max_staleness_ms)
+                .await?
+            {
+                self.inner.instruments.read_head(source);
+                return build(head.basis(), None);
+            }
+        }
+        Err(position_contention(namespace_id).into())
+    }
+
+    /// Loads or refreshes the namespace's cached head as
+    /// [`Self::load_namespace_head_cached`] does, while the read keeps the
+    /// namespace's head gate shared, and returns `None` without a request
+    /// when the namespace's writer session has a position once the read has
+    /// the gate.
+    ///
+    /// The session's turns that put a position into an empty slot keep the
+    /// gate exclusively (see [`Self::head_gate`]), so no position appears
+    /// while the load is in flight, and a read that waited
+    /// for such a turn finds its position and starts from it. The look at the
+    /// slot is [`ReadPositionSlot::current`](super::ReadPositionSlot::current),
+    /// which never waits, because a check of the position can settle it,
+    /// which waits for the gate exclusively. The read releases the gate once the load has installed its head,
+    /// before it reads from the head.
+    async fn load_head_without_position(
+        &self,
+        namespace_id: &NamespaceId,
+        max_staleness_ms: Option<u64>,
+    ) -> std::result::Result<Option<Arc<CachedHead>>, CoreError> {
+        let gate = self.head_gate(namespace_id);
+        let _shared = gate.read().await;
+        let positioned = self
+            .head_positions()
+            .and_then(|positions| positions.read_position_slot(namespace_id))
+            .is_some_and(|slot| slot.current().is_some());
+        if positioned {
+            return Ok(None);
+        }
+        self.load_namespace_head_cached(namespace_id, max_staleness_ms)
+            .await
+            .map(Some)
+    }
+
+    /// Returns the namespace's head gate, which orders the reads that load
+    /// the namespace's head from the store against the turns of its writer
+    /// session's engine, which put positions into the slot.
+    ///
+    /// Every turn of the engine keeps the gate exclusively from before its
+    /// first store request until its release has stored the position (see
+    /// `NamespacePublisher::lock_engine`), and a read keeps it shared while
+    /// it loads (see [`Self::load_head_without_position`]). So no read's load
+    /// is in flight when a position appears, and a read that waited for the
+    /// gate starts from the position. The core keeps the table, so every
+    /// session of the namespace and every read through this core, from a
+    /// writable or a read-only handle, gets the same gate while any of them
+    /// keeps it, even after the session registry is gone.
+    pub(crate) fn head_gate(&self, namespace_id: &NamespaceId) -> Arc<tokio::sync::RwLock<()>> {
+        self.inner
+            .head_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_create(namespace_id)
     }
 
     /// Returns the namespace's cached head for an eventual read that can take
@@ -404,7 +467,8 @@ impl RuntimeCore {
     /// replaced or recreated, a fence adds no rows, and a read inserts only
     /// a tail it read from the store or extended with WAL objects it read. The tail
     /// that a writer session's position ends with (see
-    /// [`ReadPositionSlot::clear`]) is the tail of a head that the session
+    /// [`ReadPositionSlot::end_as_cached_head`] and
+    /// [`ReadPositionSlot::discard`]) is the tail of a head that the session
     /// wrote. A tail whose key the confirmed head no longer uses is never
     /// wrong, only unused, and recency evicts it.
     pub(crate) fn invalidate_namespace_read_cache(&self, namespace_id: &NamespaceId) {
@@ -419,4 +483,63 @@ impl RuntimeCore {
 /// anchor's check and its head confirmed at that observation.
 fn cached_head(anchor: &NamespaceReadAnchor, observed: Observation) -> CachedHead {
     CachedHead::new(anchor.held_basis(), observed)
+}
+
+/// The head gates of a runtime's namespaces, kept weakly, so a gate that
+/// nothing keeps is dropped.
+///
+/// A lookup that finds a live gate is one hash probe. A lookup that creates
+/// a gate removes the entries of dropped gates only once the table has twice
+/// the entries it had after the last removal, so creating N gates costs
+/// O(N) in all, and the table has at most twice the live gates that it had
+/// at the last removal, or two entries.
+#[derive(Default)]
+pub(super) struct HeadGates {
+    gates: HashMap<NamespaceId, Weak<tokio::sync::RwLock<()>>>,
+    /// The number of entries after the last removal of dropped gates.
+    pruned_len: usize,
+}
+
+impl HeadGates {
+    fn get_or_create(&mut self, namespace_id: &NamespaceId) -> Arc<tokio::sync::RwLock<()>> {
+        if let Some(gate) = self.gates.get(namespace_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        if self.gates.len() >= 2 * self.pruned_len.max(1) {
+            self.gates.retain(|_, gate| gate.strong_count() > 0);
+            self.pruned_len = self.gates.len();
+        }
+        let gate = Arc::default();
+        self.gates
+            .insert(namespace_id.clone(), Arc::downgrade(&gate));
+        gate
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NamespaceId;
+
+    /// Checks that the gate table doesn't grow without bound when gates are
+    /// created and dropped, and keeps the live ones.
+    #[test]
+    fn the_gate_table_stays_bounded_as_gates_come_and_go() {
+        let mut table = HeadGates::default();
+        let namespace = |index: usize| NamespaceId::parse(format!("ns-{index}")).expect("id");
+        let live: Vec<_> = (0..10)
+            .map(|index| table.get_or_create(&namespace(index)))
+            .collect();
+        for index in 10..10_000 {
+            drop(table.get_or_create(&namespace(index)));
+            assert!(
+                table.gates.len() <= 2 * live.len() + 1,
+                "{}",
+                table.gates.len()
+            );
+        }
+        for (index, gate) in live.iter().enumerate() {
+            assert!(Arc::ptr_eq(gate, &table.get_or_create(&namespace(index))));
+        }
+    }
 }
