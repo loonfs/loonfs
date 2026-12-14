@@ -272,9 +272,9 @@ pub const PROVIDER_PUBLICATION_REQUEST_BOUND_MS: u64 =
 /// It runs from the start of the publication, before the publisher loads the
 /// manifest it builds on, until the manifest put-if-absent is initiated. A
 /// publication that exceeds it aborts without publishing; its immutable outputs
-/// remain unreachable garbage-collection candidates. A commit batch's plan
-/// has the same budget, from the plan's start until its WAL put is
-/// initiated, and a batch whose plan exceeds it puts nothing (see
+/// remain unreachable garbage-collection candidates. A commit batch has the
+/// same budget, from its commit time until its WAL put is initiated, and a
+/// batch that exceeds it puts nothing (see
 /// [`PUBLICATION_COMPLETION_BOUND_MS`]).
 pub const METADATA_PUBLICATION_BUDGET_MS: u64 = 15 * 60 * 1000;
 
@@ -293,8 +293,9 @@ const _: () = assert!(GC_SAFETY_MARGIN_MS >= 1000);
 ///
 /// Every manifest put starts within the publication budget of the start of
 /// its publication. Every commit batch's WAL put starts within the budget of
-/// the start of its plan, so it also starts within the budget of the write of
-/// every content object that the batch's plan writes. The provider applies a put within
+/// the batch's commit time, which precedes every plan of the batch, so it
+/// also starts within the budget of the write of every content object that
+/// the batch's plans write. The provider applies a put within
 /// its request bound, so an object older than the budget plus the request
 /// bound plus the clock allowance was written before any manifest or WAL put
 /// still in flight was planned, and no collection deletes an object that
