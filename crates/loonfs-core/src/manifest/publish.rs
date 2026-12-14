@@ -104,10 +104,8 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// another writer's claim. The call then returns `writer_fenced` with the
     /// claim's writer block, read from the manifest that won, records the
     /// session as fenced, and doesn't put again. When that writer deleted the
-    /// namespace and a collection retired it, no manifest is left to name the
-    /// writer: the boundary read after the put reports the put as lost, and
-    /// the search for the manifest that won finds the namespace retired and
-    /// returns `namespace_deleted`. A winner with the session's
+    /// namespace and a collection retired it, the search for the manifest
+    /// that won reads the retired boundary and returns `namespace_deleted`. A winner with the session's
     /// own epoch returns `namespace_corrupt`, because no other process
     /// publishes under that epoch. When the read of the manifest that won
     /// fails, the call returns that read's error, and the session keeps its
