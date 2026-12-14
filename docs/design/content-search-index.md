@@ -216,7 +216,7 @@ Each match identifies the inode, the revision, the derived absolute path, the li
 
 ### Pagination
 
-A page is limited by both its match limit and its budget of verified candidates.
+A page is limited by its match limit and by two candidate budgets, one for the files it examines and one for the values it verifies ([Querying](grep-across-a-pool.md#querying)).
 
 The continuation cursor records the scan's progress, including candidates that produced no matches, not just the last match that was returned. It's bound to the request fields that select results (the pattern, the case flag, the path scope, `allow_scan`, and `allow_stale`), and a request that reuses it with different values for those fields is rejected.
 
