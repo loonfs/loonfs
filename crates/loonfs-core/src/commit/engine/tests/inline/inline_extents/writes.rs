@@ -640,8 +640,9 @@ async fn a_forks_append_to_an_inherited_file_writes_the_inline_extent_to_an_obje
     }
 }
 
-/// Returns how many WAL puts of `namespace_id` requests sent since `file`'s
-/// store's last reset, a put sent again counted again.
+/// Returns the number of WAL puts for `namespace_id` that `file`'s store
+/// recorded since its last reset, counting each send of a put that is sent
+/// again.
 fn wal_puts(file: &InlineFile, namespace_id: &NamespaceId) -> usize {
     write_keys(
         &file.store.snapshot(),
@@ -650,10 +651,11 @@ fn wal_puts(file: &InlineFile, namespace_id: &NamespaceId) -> usize {
     .len()
 }
 
-/// Checks that a batch whose plan, and so its commit time, started more than
-/// the publication budget before its final check ends with `metadata_publication_budget_exceeded`
-/// and puts no WAL object, so no commit refers to a span object that its plan
-/// wrote and a pool collection deleted meanwhile, and that the same commits
+/// Checks that a batch whose commit time, and the start of its plan, are
+/// more than the publication budget before its final check ends with
+/// `MetadataPublicationBudgetExceeded` and sends no WAL put, so no commit
+/// refers to a span object that its plan wrote and a pool collection deleted
+/// meanwhile, and that the same commits
 /// sent again succeed. In a fork, an append to an inherited file whose layout
 /// is an inline extent, and a copy of a file whose layout ends in one, each
 /// make validation write a span object. A second commit's span write in the
@@ -813,10 +815,11 @@ async fn a_batch_planned_longer_ago_than_the_budget_fails_and_succeeds_when_sent
 
 /// Checks that a batch that plans twice fails when its second plan ends more
 /// than the publication budget after the batch's commit time, though less
-/// than the budget after that plan started, and sends no WAL put. A proof
-/// that expires during the first plan makes the batch plan again, and each
-/// plan of a fork's append to an inherited inline extent writes a span
-/// object, where the store stops the plan for 10 minutes.
+/// than the budget after that plan started, and sends no WAL put. The
+/// evidence of staged content expires during the first plan, so the batch
+/// plans again. Each plan writes a span object for a fork's append to an
+/// inherited file whose layout is an inline extent, and the store stops
+/// each plan at that write for 10 minutes.
 #[tokio::test]
 async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
     use crate::path::write::CommitIntent;
@@ -844,7 +847,7 @@ async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
     )
     .content_ref()
     .clone();
-    // The commit time is 1_000, and the proof expires before the first
+    // The commit time is 1_000, and the evidence expires before the first
     // plan's stop ends.
     let expiring = CommitCandidate::prepared(
         CommitIntent::single(

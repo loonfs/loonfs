@@ -410,7 +410,7 @@ A conditional object update that succeeds only if the object's version token (su
 
 ### Publication budget
 
-The maximum elapsed time allowed between starting a manifest publication and issuing its manifest put, or between a commit batch's commit time and issuing its WAL put (`METADATA_PUBLICATION_BUDGET_MS`, 15 minutes). The budget keeps every object that a publication or a commit's validation writes young enough that collection doesn't delete it before a put refers to it, and keeps a commit's time close to its publication, which retention relies on to keep replaced revisions for readers. Exceeding it aborts before putting and returns `store_contention` (`cause: "publication_budget"`). See [Publication and collection timing](format.md#c1-publication-and-collection-timing).
+The maximum elapsed time allowed between starting a manifest publication and issuing its manifest put, or between a commit batch's commit time (the `committed_at_ms` that every commit in the batch records, read when the batch starts) and issuing its WAL put (`METADATA_PUBLICATION_BUDGET_MS`, 15 minutes). The budget keeps every object that a publication or a commit's validation writes young enough that collection doesn't delete it before a put refers to it. It also keeps a commit's commit time close to when the commit becomes visible, because a retention advance keeps the revisions that a commit replaces for the grace window after the commit time. Exceeding it aborts before putting and returns `store_contention` (`cause: "publication_budget"`). See [Publication and collection timing](format.md#c1-publication-and-collection-timing).
 
 ## Deletion and garbage collection
 

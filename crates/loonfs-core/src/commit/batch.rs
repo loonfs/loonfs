@@ -111,19 +111,22 @@ pub(crate) struct PublicationClock<'a> {
 /// whose evidence expired, so a batch of N candidates plans again at most N
 /// times, N + 1 plans in all.
 ///
-/// Every commit of the batch records the start of `clock.batch` as its
-/// commit time, which retention compares with the grace window, so right
-/// before the put the batch also checks that time. If it is more than the
-/// publication budget
+/// Every commit of the batch records the wall time when `clock.batch`
+/// started as its commit time (`committed_at_ms`). A retention advance keeps
+/// the revisions that a commit replaces for the grace window after the
+/// commit time, so a commit published long after its commit time would
+/// leave readers less than that window. Right before the put, the batch
+/// also checks how long ago its commit time was. If the commit time is more
+/// than the publication budget
 /// ([`METADATA_PUBLICATION_BUDGET_MS`](crate::limits::METADATA_PUBLICATION_BUDGET_MS))
-/// earlier, the batch sends nothing, as a fold over its budget does. A
-/// result that stands without the batch keeps its value, as it does after
-/// an expired evidence check, and every other candidate fails with
+/// before that check, the batch sends nothing, as a fold over its budget
+/// does. A result that stands without the batch keeps its value, as it does
+/// after an expired evidence check, and every other candidate fails with
 /// `MetadataPublicationBudgetExceeded`, so the caller sends those commits
 /// again (format spec, "Clock and operation assumptions"). Every plan of the
-/// batch starts after its commit time, so the check also bounds the age of
-/// the content objects that a plan writes, which no root refers to until the
-/// put.
+/// batch starts after the batch's commit time, so the check also bounds the
+/// age of the content objects that a plan writes, which no root refers to
+/// until the put.
 ///
 /// A batch that returns, or is dropped, while it's still planning sends no
 /// put, so the session keeps its epoch.
@@ -550,7 +553,8 @@ mod tests {
     /// `MetadataPublicationBudgetExceeded` and sends no WAL put, and that
     /// the same batch exactly the budget after its commit time publishes
     /// with one WAL put and that commit time. The batch's clock starts
-    /// before the plan, as a batch's does when it waits for the engine.
+    /// before the plan, as the clock of a batch that waits for the engine
+    /// does.
     #[tokio::test]
     async fn a_batch_publishes_until_the_budget_after_its_commit_time() {
         use loonfs_test_support::clock::ManualClock;

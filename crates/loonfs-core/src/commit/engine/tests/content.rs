@@ -208,8 +208,9 @@ async fn content_reclaimed_during_view_load_cannot_be_published() {
         store.release();
     };
     let (result, ()) = futures::join!(publish, collect);
-    // The batch's commit time is more than the publication budget before
-    // its put, so the batch stops before its evidence check.
+    // The view load ends more than the publication budget after the batch's
+    // commit time, so the batch stops at its budget check, before it checks
+    // the content's evidence.
     assert_matches!(
         result.results[0],
         Err(CoreError::MetadataPublicationBudgetExceeded { .. }),
@@ -236,7 +237,9 @@ async fn publication_retry_does_not_refresh_expired_content_evidence() {
     assert_expired_content_stays_rejected_on_retry(2).await;
 }
 
-/// The longest that a batch may take from its commit time to its put.
+/// Checks that the batch's second plan still refuses the expired content
+/// when the view load ends exactly the publication budget after the batch's
+/// commit time, the latest time at which the batch still publishes.
 #[tokio::test]
 async fn publication_retry_at_the_budget_does_not_refresh_expired_content_evidence() {
     assert_expired_content_stays_rejected_on_retry(crate::limits::METADATA_PUBLICATION_BUDGET_MS)

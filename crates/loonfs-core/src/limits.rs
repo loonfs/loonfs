@@ -273,8 +273,9 @@ pub const PROVIDER_PUBLICATION_REQUEST_BOUND_MS: u64 =
 /// manifest it builds on, until the manifest put-if-absent is initiated. A
 /// publication that exceeds it aborts without publishing; its immutable outputs
 /// remain unreachable garbage-collection candidates. A commit batch has the
-/// same budget, from its commit time until its WAL put is initiated, and a
-/// batch that exceeds it puts nothing (see
+/// same budget, from its commit time (the `committed_at_ms` that every
+/// commit of the batch records, read when the batch starts) until its WAL
+/// put is initiated, and a batch that exceeds it puts nothing (see
 /// [`PUBLICATION_COMPLETION_BOUND_MS`]).
 pub const METADATA_PUBLICATION_BUDGET_MS: u64 = 15 * 60 * 1000;
 
