@@ -241,7 +241,8 @@ impl HttpState {
 /// held session has ended, because it found its namespace deleted or a put
 /// of it had an unknown outcome, the open drops the handle, waits for the
 /// old session's work to end, and opens the namespace again in a new
-/// session.
+/// session, unless the close of the old session finds that another writer
+/// fenced it. Then the open returns `writer_fenced`.
 pub trait WriterSessions: Send + Sync {
     /// Opens the namespace's writable handle. The open of a new session
     /// claims the namespace, and returns `namespace_not_found` or
@@ -261,12 +262,15 @@ pub trait WriterSessions: Send + Sync {
     /// cancels the compaction, waits for a running fold, and folds what is
     /// left of the tail, which the report's `tail_folded` records. A call
     /// that arrives during a close of the session joins it and returns its
-    /// report. An open that arrives during the close waits for it and then
-    /// opens a new session, which claims the namespace
-    /// back ([Writer topology and fencing](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#53-writer-topology-and-fencing)).
-    /// A session that another writer fenced isn't open, so the close
-    /// drops it and returns `None`, and the next open starts a new session,
-    /// which claims the namespace. A close is the one
+    /// report, even when the session is fenced. An open that arrives during
+    /// the close waits for it and then opens a new session, which claims the
+    /// namespace
+    /// back ([Writer topology and fencing](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#53-writer-topology-and-fencing)),
+    /// unless the close finds that another writer fenced the session. Then
+    /// the open returns `writer_fenced`. A call drops a fenced session in
+    /// every case. When no close of the fenced session runs, the call drops
+    /// the session at once and returns `None`. The next open starts a new
+    /// session, which claims the namespace. A close is the one
     /// call that lets a host write a namespace again after another writer
     /// took it. A session that its caller closed, or that
     /// found its namespace deleted, is ending, so the close closes it as an
@@ -315,7 +319,9 @@ pub trait WriterSessions: Send + Sync {
 /// and the session stays fenced in the host's table, so the host doesn't
 /// claim the namespace back (see [`Namespaces`]). A request with a put whose
 /// outcome is unknown returns `outcome_unknown`. That put ends the session,
-/// and the next request opens a new one, which claims.
+/// and the next request opens a new one, which claims, unless the close of
+/// the ended session finds that another writer fenced it. Then that request
+/// returns `writer_fenced`, and the table keeps the fenced session.
 pub(crate) async fn run_as_writer<T, E, F>(
     sessions: &Arc<dyn WriterSessions>,
     namespace_id: &NamespaceId,
@@ -392,15 +398,20 @@ impl HostState for () {
 /// session has ended, because it found its namespace deleted or a put of it
 /// had an unknown outcome, the open closes the handle, waits
 /// for the old session's work to end, and then starts a new session. When
-/// another writer fenced the session, the table keeps it, and every open
+/// another writer fenced the session, the table keeps the session, and
+/// every open
 /// returns its handle, whose calls as the writer return `writer_fenced`
 /// without a request to the store. The host doesn't claim the namespace back.
 /// A fenced session keeps no position, and it stays until an explicit close drops it
 /// (see [`WriterSessions::close`]) or the host stops. So when two hosts
 /// receive one namespace's writes, the host that claimed last writes it, and
 /// the other returns `writer_fenced` with that host's writer block.
-/// A close, once it begins, runs in its own task to its end and then
-/// removes the entry, even when every caller that waited for it is dropped.
+/// A close, once it begins, runs in its own task to its end, even when
+/// every caller that waited for it is dropped. An open that waited for a
+/// close that found the session fenced returns `writer_fenced`. The table
+/// keeps the fenced session, unless an explicit close started or joined the
+/// close, whether or not that close's caller still waits. Then the task
+/// drops the session, and a later request opens a new one.
 /// An open runs in its own task too, and requests for a namespace that the
 /// table has no entry for share one open, so no request opens a session
 /// over an entry that another request put in the table. A request that
@@ -425,7 +436,7 @@ pub struct HeldNamespace<S> {
     /// session is open.
     pub handle: Namespace<Writable>,
     last_opened_at_ms: u64,
-    closing: Option<NamespaceClose>,
+    close_status: CloseStatus,
     /// How many times the host was told that the grep index has work for its
     /// maintenance to build. The grep enable and disable routes raise the
     /// count, and a runtime whose writer sessions don't build never raises
@@ -440,6 +451,33 @@ pub struct HeldNamespace<S> {
 
 type NamespaceClose = Shared<BoxFuture<'static, loonfs::Result<CloseNamespaceReport>>>;
 
+/// Whether a close of a held session runs, and whether an explicit close
+/// (see [`WriterSessions::close`]) started or joined it.
+///
+/// [`Namespaces::begin_close`] starts a close, [`Namespaces::close_held`]
+/// marks it explicit, and the close's task reads the status when the close
+/// ends (see [`Namespaces::begin_close`]).
+enum CloseStatus {
+    /// No close runs. A fenced session that the table keeps has this status.
+    NotClosing,
+    /// A close runs, which an open or the scheduler started, and no
+    /// explicit close joined it.
+    Closing(NamespaceClose),
+    /// A close runs, and an explicit close started or joined it, whether or
+    /// not that close's caller still waits.
+    ClosingExplicitly(NamespaceClose),
+}
+
+impl CloseStatus {
+    /// Returns the close that runs, or `None` when no close runs.
+    fn running(&self) -> Option<&NamespaceClose> {
+        match self {
+            Self::NotClosing => None,
+            Self::Closing(close) | Self::ClosingExplicitly(close) => Some(close),
+        }
+    }
+}
+
 type NamespaceOpen = Shared<BoxFuture<'static, loonfs::Result<Namespace<Writable>>>>;
 
 /// A close or an open of a namespace's session that is under way, which an
@@ -453,12 +491,14 @@ enum Underway {
 
 impl<S> HeldNamespace<S> {
     /// Returns why the session admits no more work, or `None` while its
-    /// handle can be used. A close that the table began closes the session
-    /// when the close's task first runs, so the session counts as closed
-    /// from the moment the table has the close.
+    /// handle can be used. The session's own end comes first, so a fenced
+    /// session reports its fence even while a close runs. A close that the
+    /// table began closes the session when the close's task first runs, so
+    /// a session that hasn't ended counts as closed from the moment the
+    /// table has the close.
     pub(crate) fn session_end(&self) -> Option<SessionEnd> {
         let end = self.handle.session_status().end().cloned();
-        end.or_else(|| self.closing.as_ref().map(|_| SessionEnd::Closed))
+        end.or_else(|| self.close_status.running().map(|_| SessionEnd::Closed))
     }
 
     /// Returns when an open last returned the session's handle, on the
@@ -491,20 +531,31 @@ impl<S: HostState> Namespaces<S> {
     /// Starts the close of the session in `entry`, whose locked contents are
     /// `held`, or joins the close that's running.
     ///
-    /// The close runs in a task that removes the entry from the table when
-    /// the close ends, so a close runs to its end and leaves the table clean
-    /// even when every caller that waits for it is dropped. The task waits
-    /// for the session's work, which the runtime's drain also waits for,
-    /// and then removes the entry. A panic inside the close becomes
-    /// an error, so every waiter gets the error. A shared future that
-    /// panicked would panic again for every later open of the namespace.
+    /// The close runs in a task, so a close runs to its end and leaves the
+    /// table clean even when every caller that waits for it is dropped. The
+    /// task waits for the session's work, which the runtime's drain also
+    /// waits for, and then removes the entry. When the close finds that
+    /// another writer fenced the session and no explicit close started or
+    /// joined it, the task keeps the entry, as the table keeps a fenced
+    /// session until an explicit close. Whether the task keeps the entry or
+    /// removes it, an open that waited for a close that found a fence
+    /// returns `writer_fenced` with the fence in the close's report and
+    /// doesn't claim the namespace back. A kept entry has no
+    /// close running, so an explicit close that comes later drops it at
+    /// once. The task, not a caller, removes the entry, and only the entry
+    /// that the close began with, so a caller that leaves early or resumes
+    /// after a later open changes nothing in the table. The task logs the
+    /// removal of a fenced session after it unlocks the table. A panic
+    /// inside the close becomes an error, so
+    /// every waiter gets the error. A shared future that panicked would
+    /// panic again for every later open of the namespace.
     fn begin_close(
         &self,
         namespace_id: &NamespaceId,
         entry: &Arc<Mutex<HeldNamespace<S>>>,
         held: &mut HeldNamespace<S>,
     ) -> NamespaceClose {
-        if let Some(closing) = &held.closing {
+        if let Some(closing) = held.close_status.running() {
             return closing.clone();
         }
         let close = AssertUnwindSafe(held.handle.clone().close()).catch_unwind();
@@ -518,12 +569,29 @@ impl<S: HostState> Namespaces<S> {
                     loonfs_types::panic_message(payload.as_ref())
                 ))
             });
+            let fenced = matches!(&result, Ok(report) if report.fenced.is_some());
+            // The table is locked before the entry, as everywhere else.
             let mut handles = lock_table(&handles);
-            if handles
-                .get(&namespace_id)
-                .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), entry.as_ptr()))
-            {
+            let removes = match handles.get(&namespace_id) {
+                Some(current) if std::ptr::eq(Arc::as_ptr(current), entry.as_ptr()) => {
+                    let mut held = current
+                        .lock()
+                        .expect("a held namespace lock should not be poisoned");
+                    let keeps =
+                        fenced && !matches!(held.close_status, CloseStatus::ClosingExplicitly(_));
+                    if keeps {
+                        held.close_status = CloseStatus::NotClosing;
+                    }
+                    !keeps
+                }
+                _ => false,
+            };
+            if removes {
                 handles.remove(&namespace_id);
+            }
+            drop(handles);
+            if removes && fenced {
+                tracing::warn!(%namespace_id, "host closed a fenced writer session");
             }
             result
         });
@@ -537,7 +605,7 @@ impl<S: HostState> Namespaces<S> {
             })
             .boxed()
             .shared();
-        held.closing = Some(closing.clone());
+        held.close_status = CloseStatus::Closing(closing.clone());
         closing
     }
 
@@ -560,10 +628,13 @@ impl<S: HostState> Namespaces<S> {
     }
 
     /// Opens the namespace's session. The table's open session is returned
-    /// as it is, and a new session claims the namespace. An open
-    /// returns the handle of a fenced session as it is, waits for the
-    /// drain of a session that's ending, and joins an open of the namespace
-    /// that's under way (see [`Self::begin_open`]).
+    /// as it is, and a new session claims the namespace. An open returns the
+    /// handle of a fenced session as it is, waits for the drain of a session
+    /// that's ending, and joins an open of the namespace that's under way
+    /// (see [`Self::begin_open`]). It keeps no handle of a session whose
+    /// close it waits for. When that close finds the session fenced, the open
+    /// returns `writer_fenced` with the fence in the close's report, without
+    /// looking in the table again, so it doesn't claim the namespace back.
     async fn open_held(&self, namespace_id: &NamespaceId) -> loonfs::Result<Namespace<Writable>> {
         loop {
             let wait = {
@@ -593,8 +664,12 @@ impl<S: HostState> Namespaces<S> {
                 }
             };
             match wait {
+                // The open keeps no handle of the session that it waited
+                // for, so it returns the close's fence as `writer_fenced`.
                 Underway::Close(closing) => {
-                    closing.await?;
+                    if let Some(fence) = closing.await?.fenced {
+                        return Err(loonfs::CoreError::WriterFenced(fence).into());
+                    }
                 }
                 Underway::Open(opening) => return Ok(self.hold(namespace_id, opening.await?)),
             }
@@ -612,7 +687,7 @@ impl<S: HostState> Namespaces<S> {
             Arc::new(Mutex::new(HeldNamespace {
                 handle,
                 last_opened_at_ms: now_ms,
-                closing: None,
+                close_status: CloseStatus::NotClosing,
                 index_marks: 0,
                 host_state: S::new(),
             }))
@@ -683,7 +758,10 @@ impl<S: HostState> Namespaces<S> {
     /// nothing. The table is locked from the checks to the start of the
     /// close, so no open comes between them. A fenced session never closes
     /// here, because it stays in the table until an explicit close (see
-    /// [`WriterSessions::close`]).
+    /// [`WriterSessions::close`]). A running close keeps a clone of the
+    /// session's handle, so the handle check refuses a call during the drain.
+    /// A call that passes the checks while the close runs joins it (see
+    /// [`Self::begin_close`]).
     pub async fn close_if(
         &self,
         namespace_id: &NamespaceId,
@@ -712,9 +790,14 @@ impl<S: HostState> Namespaces<S> {
         closing.await.map(Some)
     }
 
-    /// Closes the held session without [`Self::close_if`]'s checks, and joins a
-    /// close that's running. An open of the namespace that's under way
-    /// claims the namespace, so the close waits for it and closes its
+    /// Closes the held session without [`Self::close_if`]'s checks, or joins
+    /// the close that's running, and returns the close's report. The call
+    /// looks for a running close before it looks at the session's fence, and
+    /// it marks the close explicit, so the close's task drops the session
+    /// even when the close finds the session fenced (see
+    /// [`Self::begin_close`]). A fenced session with no close running is
+    /// dropped at once, and the call returns `None`. An open of the
+    /// namespace that's under way claims the namespace, so the close waits for it and closes its
     /// session. So a host never claims a namespace after it answered a close
     /// of it, unless a later request opens the namespace. Once the runtime's
     /// shutdown has begun, the call returns `shutting_down`, and it starts
@@ -735,16 +818,22 @@ impl<S: HostState> Namespaces<S> {
                         let mut held = entry
                             .lock()
                             .expect("a held namespace lock should not be poisoned");
-                        if let Some(SessionEnd::Fenced(_)) = held.session_end() {
-                            // The session wrote nothing since its fence, so
-                            // the close has nothing to close, and it drops
-                            // the session.
-                            drop(held);
-                            handles.remove(namespace_id);
-                            tracing::warn!(%namespace_id, "host closed a fenced writer session");
-                            return Ok(None);
-                        }
-                        Underway::Close(self.begin_close(namespace_id, entry, &mut held))
+                        let closing = match held.close_status.running() {
+                            Some(closing) => closing.clone(),
+                            None if matches!(held.session_end(), Some(SessionEnd::Fenced(_))) => {
+                                // The session wrote nothing since its fence,
+                                // so the close has nothing to close, and it
+                                // drops the session.
+                                drop(held);
+                                handles.remove(namespace_id);
+                                drop(handles);
+                                tracing::warn!(%namespace_id, "host closed a fenced writer session");
+                                return Ok(None);
+                            }
+                            None => self.begin_close(namespace_id, entry, &mut held),
+                        };
+                        held.close_status = CloseStatus::ClosingExplicitly(closing.clone());
+                        Underway::Close(closing)
                     }
                     None => match lock_opens(&self.opening).get(namespace_id) {
                         Some(opening) => Underway::Open(opening.clone()),
@@ -868,6 +957,34 @@ mod tests {
         /// Returns the number of opens that are under way.
         pub(crate) fn opens_under_way(&self) -> usize {
             lock_opens(&self.opening).len()
+        }
+
+        /// Returns whether a close of the namespace's held session runs.
+        pub(crate) fn close_runs(&self, namespace_id: &NamespaceId) -> bool {
+            self.with_close_status(namespace_id, |status| status.running().is_some())
+        }
+
+        /// Returns whether an explicit close started or joined a close of
+        /// the namespace's held session that runs.
+        pub(crate) fn closes_explicitly(&self, namespace_id: &NamespaceId) -> bool {
+            self.with_close_status(namespace_id, |status| {
+                matches!(status, CloseStatus::ClosingExplicitly(_))
+            })
+        }
+
+        fn with_close_status(
+            &self,
+            namespace_id: &NamespaceId,
+            check: impl FnOnce(&CloseStatus) -> bool,
+        ) -> bool {
+            self.lock().get(namespace_id).is_some_and(|entry| {
+                check(
+                    &entry
+                        .lock()
+                        .expect("a held namespace lock should not be poisoned")
+                        .close_status,
+                )
+            })
         }
     }
 }

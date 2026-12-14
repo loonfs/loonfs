@@ -148,7 +148,7 @@ async fn a_fenced_session_keeps_its_fence_through_a_close_and_a_shutdown() {
         if shut_down {
             writer.shutdown().await.expect("shutdown");
         } else {
-            assert!(old.clone().close().await.fenced);
+            assert!(old.clone().close().await.fenced.is_some());
         }
         assert!(
             matches!(
@@ -215,7 +215,7 @@ async fn a_fenced_session_starts_no_fold_or_compaction() {
     assert_no_work(&replacement.session().publisher);
     let requests = store.counts();
     let report = old.clone().close().await;
-    assert!(report.fenced);
+    assert!(report.fenced.is_some());
     assert_no_work(publisher);
     assert_eq!(store.counts(), requests);
     assert_eq!(replacement.session_status(), NamespaceSessionStatus::Open);
