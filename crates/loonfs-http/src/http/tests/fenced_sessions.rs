@@ -567,9 +567,9 @@ async fn a_fence_found_while_an_ended_session_closes_keeps_the_session() {
 
 /// Checks that an explicit close that joins the close a request's open
 /// started drops the session when the close finds it fenced. The explicit
-/// close returns `not_open`, and the request that waited opens a new
-/// session, which claims the namespace, as a request during an explicit
-/// close does (see [`LateFence`] for the history).
+/// close returns `not_open`, and the request that waited for the close
+/// returns `writer_fenced`, so the host doesn't claim the namespace back
+/// (see [`LateFence`] for the history).
 #[tokio::test]
 async fn an_explicit_close_that_joins_an_open_s_close_drops_the_fenced_session() {
     let mut history = LateFence::start("joined-late-fence").await;
@@ -587,7 +587,8 @@ async fn an_explicit_close_that_joins_an_open_s_close_drops_the_fenced_session()
     .await
     .expect("the explicit close joins the close");
     let (status, bytes) = history.release().await;
-    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
+    assert_eq!(error_body(&bytes).code, ErrorCode::WriterFenced.as_str());
 
     let (status, bytes) = bounded(Duration::from_secs(10), close)
         .await
@@ -603,20 +604,59 @@ async fn an_explicit_close_that_joins_an_open_s_close_drops_the_fenced_session()
         winning_epoch,
         ..
     } = &history;
-    assert_eq!(writer_epoch(state, namespace_id).await, winning_epoch + 1);
-    assert_eq!(namespaces.held_ids(), std::slice::from_ref(namespace_id));
+    assert_eq!(writer_epoch(state, namespace_id).await, *winning_epoch);
+    assert!(namespaces.held_ids().is_empty());
+}
+
+/// Checks that an open that waited for a close which found the session
+/// fenced returns the fenced session's handle, even when an explicit close
+/// dropped the kept session before the open resumed, so the open doesn't
+/// claim the namespace back (see [`LateFence`] for the history).
+#[tokio::test]
+async fn an_open_that_waited_for_a_close_that_found_a_fence_returns_the_fenced_handle() {
+    let mut history = LateFence::start("waited-late-fence").await;
+    let sessions = Arc::clone(&history.state.namespaces);
+    let namespace_id = history.namespace_id.clone();
+    let mut waiting = Box::pin(sessions.open(&namespace_id));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    let (status, bytes) = history.release().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
+    assert_eq!(
+        history.namespaces.held_ids(),
+        std::slice::from_ref(&namespace_id),
+        "the close keeps the fenced session"
+    );
+
+    let close = format!("/v0/maintenance/namespaces/{namespace_id}/writer_session/close");
+    let (status, bytes) = send(&history.router, Method::POST, &close, String::new()).await;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    assert!(history.namespaces.held_ids().is_empty());
+    let handle = waiting.await.expect("the open that waited");
+    assert_eq!(
+        handle
+            .create_directory("/resumed")
+            .await
+            .expect_err("the session is fenced")
+            .code(),
+        ErrorCode::WriterFenced
+    );
+    assert_eq!(
+        writer_epoch(&history.state, &namespace_id).await,
+        history.winning_epoch
+    );
 }
 
 /// Checks that an explicit close whose own fold finds the session fenced
-/// drops the session, whether a second explicit close joined it or its
-/// caller was dropped. A joining caller returns the close's report, and a
-/// write after the close opens a new session that neither caller closes.
+/// drops the session, alone or with a second explicit close that joined
+/// it, and whether its callers wait or are dropped before the fold ends. A
+/// joining caller returns the close's report, and a write after the close
+/// opens a new session that no caller closes.
 ///
 /// The close's fold parks at its manifest put, and the other host claims
 /// the namespace, so the put loses to the claim.
 #[tokio::test]
 async fn an_explicit_close_drops_a_session_that_its_fold_finds_fenced() {
-    for caller_is_dropped in [false, true] {
+    for (joins, dropped) in [(true, false), (true, true), (false, false), (false, true)] {
         let directory = tempdir().expect("tempdir");
         let namespace_id = namespace_id("fenced-close");
         let store = Arc::new(BlockingStore::new(
@@ -645,20 +685,33 @@ async fn an_explicit_close_drops_a_session_that_its_fold_finds_fenced() {
         bounded(Duration::from_secs(10), store.wait_until_blocked())
             .await
             .expect("the close's fold reaches its manifest put");
-        let mut joining = Box::pin(state.namespaces.close(&namespace_id));
-        assert!(futures::poll!(joining.as_mut()).is_pending());
+        let joining = if joins {
+            let mut joining = Box::pin(state.namespaces.close(&namespace_id));
+            assert!(futures::poll!(joining.as_mut()).is_pending());
+            Some(joining)
+        } else {
+            None
+        };
         create_directory(&other_router, &namespace_id, "/winner").await;
         let winning_epoch = writer_epoch(&state, &namespace_id).await;
-        store.release();
-
-        let report = if caller_is_dropped {
+        let callers = if dropped {
             drop((first, joining));
-            wait_until_held(&namespaces, &[]).await;
             None
         } else {
-            let report = first.await.expect("the first close");
-            assert!(namespaces.held_ids().is_empty());
-            Some((report, joining))
+            Some((first, joining))
+        };
+        store.release();
+
+        let report = match callers {
+            None => {
+                wait_until_held(&namespaces, &[]).await;
+                None
+            }
+            Some((first, joining)) => {
+                let report = first.await.expect("the first close");
+                assert!(namespaces.held_ids().is_empty());
+                Some((report, joining))
+            }
         };
         assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
         create_directory(&router, &namespace_id, "/after").await;
@@ -673,7 +726,9 @@ async fn an_explicit_close_drops_a_session_that_its_fold_finds_fenced() {
                 fenced: true,
             };
             assert_eq!(report, Some(fenced));
-            assert_eq!(joining.await.expect("the joining close"), report);
+            if let Some(joining) = joining {
+                assert_eq!(joining.await.expect("the joining close"), report);
+            }
         }
         let held = namespaces.entry(&namespace_id).expect("the new session");
         assert!(Arc::ptr_eq(&held, &replacement), "no close replaced it");
@@ -686,7 +741,8 @@ async fn an_explicit_close_drops_a_session_that_its_fold_finds_fenced() {
 /// Checks that an explicit close that arrives while another explicit close
 /// drains a session that a newer writer fenced meanwhile joins that close
 /// and returns its report once the drain ends, instead of dropping the
-/// session at once.
+/// session at once, and that a write during the host's shutdown returns
+/// `writer_fenced`, not `shutting_down`, while the close runs.
 ///
 /// A retention window change parks at its manifest put and a commit parks
 /// at its WAL put. The first close waits for the commit. The other host
@@ -761,6 +817,13 @@ async fn an_explicit_close_during_the_drain_of_a_fenced_session_waits_for_the_dr
         futures::poll!(second.as_mut()).is_pending(),
         "the second close waits for the first close's drain"
     );
+    // Once shutdown begins, a write still returns the session's fence,
+    // which comes before the close that runs.
+    state.runtime.close_admission();
+    let uri = format!("/v0/namespaces/{namespace_id}/commits");
+    let (status, bytes) = send(&router, Method::POST, &uri, write("during-shutdown")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
+    assert_eq!(error_body(&bytes).code, ErrorCode::WriterFenced.as_str());
     store.release();
     let committed = bounded(Duration::from_secs(10), commit)
         .await
