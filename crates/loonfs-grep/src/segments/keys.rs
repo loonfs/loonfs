@@ -134,15 +134,14 @@ impl<S: ObjectStore + ?Sized> GrepSegments<'_, S> {
         lookups: &[KeyLookup],
         in_flight: usize,
     ) -> Result<Vec<FoundRow>> {
-        let positions: Vec<usize> = (0..segments.len()).collect();
         let mut found = Vec::new();
-        for batch in positions.chunks(in_flight) {
-            let blocks = future::try_join_all(
-                batch
-                    .iter()
-                    .map(|segment| self.key_blocks(*segment, &segments[*segment], lookups)),
-            )
-            .await?;
+        for (batch, batch_segments) in segments.chunks(in_flight).enumerate() {
+            let first = batch * in_flight;
+            let blocks =
+                future::try_join_all(batch_segments.iter().enumerate().map(
+                    |(offset, descriptor)| self.key_blocks(first + offset, descriptor, lookups),
+                ))
+                .await?;
             let mut reads = stream::iter(blocks.into_iter().flatten())
                 .map(|block| {
                     let descriptor = &segments[block.segment];
