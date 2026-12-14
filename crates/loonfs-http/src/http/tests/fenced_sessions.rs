@@ -1,10 +1,16 @@
 //! A request that a newer writer fenced, and the host's session after it.
 
 use super::fixtures::test_app_with_sessions;
-use super::namespaces::{create_directory, create_namespace, host, send, writer_epoch};
+use super::namespaces::{
+    create_directory, create_namespace, host, send, wait_until_held, writer_epoch,
+};
 use super::*;
 use axum::http::Method;
+use loonfs_objectstore::keys::wal_prefix;
 use loonfs_test_support::clock::bounded;
+use loonfs_test_support::stores::{
+    BlockingStore, FailStore, InjectedError, KeyPredicate, OperationSelector,
+};
 use std::time::Duration;
 
 /// Returns the namespace's head, read from the store.
@@ -369,4 +375,198 @@ async fn a_call_through_the_table_of_sessions_returns_writer_fenced() {
         Some(loonfs::SessionEnd::Fenced(_))
     ));
     assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
+}
+
+/// Checks that when a put with an unknown outcome ends a session, and the
+/// close that a request's open starts finds the session fenced, the table
+/// keeps the session, so the request and every later write return
+/// `writer_fenced` and the host doesn't claim the namespace back. An
+/// explicit close then drops the session and returns `not_open`.
+///
+/// A retention window change parks at its manifest put, and a commit's WAL
+/// put fails with a transport error, whose unknown outcome ends the
+/// session's writer epoch.
+/// The other host claims the namespace, and a request then reaches this
+/// host, whose open starts the close of the ended session. The close waits
+/// for the window change, whose put loses to the other host's claim.
+#[tokio::test]
+async fn a_fence_found_while_an_ended_session_closes_keeps_the_session() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("late-fence");
+    let store = Arc::new(FailStore::new(
+        BlockingStore::new(
+            LocalFsStore::with_key_prefix(directory.path(), Some("http-tests")).expect("store"),
+            KeyPredicate::manifest(&namespace_id),
+            OperationSelector::PutCreateIfAbsent,
+        ),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+        OperationSelector::PutCreateIfAbsent,
+        InjectedError::Transport("lost WAL acknowledgment".to_owned()),
+    ));
+    let (router, state, namespaces) = test_app_with_sessions(
+        test_options(directory.path(), "fenced-host"),
+        options_with_store(store.clone()),
+    )
+    .await
+    .expect("app");
+    let (other_router, _, _) = test_app_with_sessions(
+        test_options(directory.path(), "winning-host"),
+        TestAppOptions::default(),
+    )
+    .await
+    .expect("other host");
+    create_namespace(&state, &namespace_id).await;
+    create_directory(&router, &namespace_id, "/first").await;
+
+    let held = state.namespaces.open(&namespace_id).await.expect("open");
+    store.inner().block_next();
+    let changing = held.clone();
+    let change = tokio::spawn(async move {
+        let window = loonfs::RetentionWindow::new(2 * loonfs::GC_GRACE_WINDOW_MS)
+            .expect("a window longer than the grace window");
+        changing.set_retention_window(Some(window)).await
+    });
+    bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
+        .await
+        .expect("the window change reaches its manifest put");
+    store.fail_next(1);
+    let committing = held.clone();
+    let commit = tokio::spawn(async move { committing.create_directory("/lost").await });
+    bounded(Duration::from_secs(10), async {
+        while !matches!(
+            held.session_status().end(),
+            Some(loonfs::SessionEnd::OutcomeUnknown)
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the WAL put's unknown outcome ends the session");
+    drop(held);
+
+    create_directory(&other_router, &namespace_id, "/winner").await;
+    let winning_epoch = writer_epoch(&state, &namespace_id).await;
+    let uri = format!("/v0/namespaces/{namespace_id}/commits");
+    let write = |commit_id: &str| {
+        serde_json::json!({
+            "commit_id": commit_id,
+            "operations": [{"kind": "create_directory", "path": format!("/{commit_id}")}],
+        })
+        .to_string()
+    };
+    let request = tokio::spawn({
+        let (router, uri, body) = (router.clone(), uri.clone(), write("during-close"));
+        async move { send(&router, Method::POST, &uri, body).await }
+    });
+    bounded(Duration::from_secs(10), async {
+        while !namespaces.began_close(&namespace_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the request's open closes the ended session");
+    store.inner().release();
+    let changed = bounded(Duration::from_secs(10), change)
+        .await
+        .expect("the window change settles")
+        .expect("join the window change");
+    assert_eq!(
+        changed.expect_err("the put loses to the claim").code(),
+        ErrorCode::WriterFenced
+    );
+    let committed = bounded(Duration::from_secs(10), commit)
+        .await
+        .expect("the commit settles")
+        .expect("join the commit");
+    assert_eq!(
+        committed.expect_err("the WAL put fails").code(),
+        ErrorCode::OutcomeUnknown
+    );
+
+    let during = bounded(Duration::from_secs(10), request)
+        .await
+        .expect("the request settles")
+        .expect("join the request");
+    let (status, bytes) = send(&router, Method::POST, &uri, write("after-close")).await;
+    for (status, bytes) in [during, (status, bytes)] {
+        assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
+        assert_eq!(error_body(&bytes).code, ErrorCode::WriterFenced.as_str());
+    }
+    assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
+    create_directory(&other_router, &namespace_id, "/winner-again").await;
+    assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
+
+    let close = format!("/v0/maintenance/namespaces/{namespace_id}/writer_session/close");
+    let (status, bytes) = send(&router, Method::POST, &close, String::new()).await;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    let closed: serde_json::Value = serde_json::from_slice(&bytes).expect("close response");
+    assert_eq!(closed["outcome"], "not_open", "{closed}");
+    assert!(
+        namespaces.held_ids().is_empty(),
+        "the explicit close drops the session"
+    );
+}
+
+/// Checks that an explicit close whose own fold finds the session fenced
+/// drops the session, whether a second explicit close joined it or its
+/// caller was dropped. A joining caller returns the close's report, and a
+/// write after the close opens a new session that neither caller closes.
+///
+/// The close's fold parks at its manifest put, and the other host claims
+/// the namespace, so the put loses to the claim.
+#[tokio::test]
+async fn an_explicit_close_drops_a_session_that_its_fold_finds_fenced() {
+    for caller_is_dropped in [false, true] {
+        let directory = tempdir().expect("tempdir");
+        let namespace_id = namespace_id("fenced-close");
+        let store = Arc::new(BlockingStore::new(
+            LocalFsStore::with_key_prefix(directory.path(), Some("http-tests")).expect("store"),
+            KeyPredicate::manifest(&namespace_id),
+            OperationSelector::PutCreateIfAbsent,
+        ));
+        let (router, state, namespaces) = test_app_with_sessions(
+            test_options(directory.path(), "closing-host"),
+            options_with_store(store.clone()),
+        )
+        .await
+        .expect("app");
+        let (other_router, _, _) = test_app_with_sessions(
+            test_options(directory.path(), "winning-host"),
+            TestAppOptions::default(),
+        )
+        .await
+        .expect("other host");
+        create_namespace(&state, &namespace_id).await;
+        create_directory(&router, &namespace_id, "/first").await;
+
+        store.block_next();
+        let mut first = Box::pin(state.namespaces.close(&namespace_id));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        bounded(Duration::from_secs(10), store.wait_until_blocked())
+            .await
+            .expect("the close's fold reaches its manifest put");
+        let mut joining = Box::pin(state.namespaces.close(&namespace_id));
+        assert!(futures::poll!(joining.as_mut()).is_pending());
+        create_directory(&other_router, &namespace_id, "/winner").await;
+        let winning_epoch = writer_epoch(&state, &namespace_id).await;
+        store.release();
+
+        let report = if caller_is_dropped {
+            drop((first, joining));
+            wait_until_held(&namespaces, &[]).await;
+            None
+        } else {
+            let report = first.await.expect("the first close");
+            assert!(namespaces.held_ids().is_empty());
+            Some((report, joining))
+        };
+        assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
+        create_directory(&router, &namespace_id, "/after").await;
+        assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch + 1);
+        if let Some((report, joining)) = report {
+            assert_eq!(joining.await.expect("the joining close"), report);
+            let held = state.namespaces.open(&namespace_id).await.expect("open");
+            assert_eq!(held.session_status().end(), None, "the new session is open");
+        }
+    }
 }
