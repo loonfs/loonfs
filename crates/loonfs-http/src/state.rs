@@ -843,7 +843,8 @@ impl<S: HostState> Namespaces<S> {
                 Underway::Close(closing) => return closing.await.map(Some),
                 // An error of the open goes to the open's callers. When the
                 // open succeeded, its task put the session in the table, and
-                // the next turn of the loop closes that session.
+                // the next turn of the loop closes the session that the table
+                // has then.
                 Underway::Open(opening) => {
                     let _ = opening.await;
                 }
