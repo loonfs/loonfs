@@ -1151,3 +1151,95 @@ async fn a_confirmation_whose_session_ends_while_it_waits_publishes_nothing() {
     assert_eq!(manifest_puts, 0, "the window change publishes nothing");
     writer.shutdown().await.expect("shut down writer");
 }
+
+/// Checks the requests that a check of an extension's basis sends, in the
+/// writer's runtime, whose session has a fresh position, and in a read-only
+/// runtime with nothing cached. Each check finds the current manifest from
+/// the manifest boundary.
+#[tokio::test]
+async fn the_check_of_an_extensions_basis_sends_these_requests_in_order() {
+    let fixture = Fixture::new(|builder| builder).await;
+    let basis = fixture
+        .namespace
+        .load_extension_basis()
+        .await
+        .expect("the extension's basis");
+    fixture.reset_requests();
+    fixture
+        .namespace
+        .ensure_basis_current(&basis)
+        .await
+        .expect("the basis is current");
+    let fresh = loonfs_test_support::stores::request_lines(&fixture.store.take());
+
+    let cold = crate::LoonFs::builder_with_store(
+        fixture.store.clone() as SharedStore,
+        crate::Context::Service,
+    )
+    .read_only()
+    .build()
+    .await
+    .expect("build a reader")
+    .namespace(&fixture.namespace_id);
+    fixture.reset_requests();
+    cold.ensure_basis_current(&basis)
+        .await
+        .expect("the basis is current");
+    let cold = loonfs_test_support::stores::request_lines(&fixture.store.take());
+    // Finding the current manifest reads the boundary, lists the manifests
+    // above it, and reads the boundary again to confirm that no collection
+    // moved it. The writer's runtime has the manifest in its cache, so only
+    // the cold runtime reads the manifest.
+    assert_eq!(
+        fresh,
+        [
+            "get basis Boundary",
+            "list namespaces/basis/manifests/",
+            "get basis Boundary",
+        ]
+    );
+    assert_eq!(
+        cold,
+        [
+            "get basis Boundary",
+            "list namespaces/basis/manifests/",
+            "get basis MetadataManifest 00000000000000000003",
+            "get basis Boundary",
+        ]
+    );
+    fixture.shut_down().await;
+}
+
+/// Checks that a check of a basis from another namespace's manifest returns
+/// `invalid_request` without sending a request.
+#[tokio::test]
+async fn the_check_of_another_namespaces_basis_is_an_invalid_request() {
+    let fixture = Fixture::new(|builder| builder).await;
+    let basis = fixture
+        .namespace
+        .load_extension_basis()
+        .await
+        .expect("the extension's basis");
+    let other_id = NamespaceId::parse("other").expect("namespace id");
+    fixture
+        .writer
+        .create_namespace(&other_id)
+        .await
+        .expect("create the other namespace");
+    let other = fixture
+        .writer
+        .open_namespace(&other_id)
+        .await
+        .expect("open the other namespace");
+    fixture.reset_requests();
+    let error = other
+        .ensure_basis_current(&basis)
+        .await
+        .expect_err("the basis belongs to another namespace");
+    assert_matches!(error, Error::InvalidRequest { param: "basis", .. });
+    assert_eq!(
+        loonfs_test_support::stores::request_lines(&fixture.store.take()),
+        Vec::<String>::new()
+    );
+    fixture.shut_down().await;
+}

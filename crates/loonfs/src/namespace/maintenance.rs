@@ -454,6 +454,41 @@ impl<M: crate::Mode> Namespace<M> {
             .await
             .map_err(Error::from)
     }
+
+    /// Returns `manifest_replaced` when a newer manifest replaced the manifest
+    /// of `basis`, and `Ok` while that manifest is current.
+    ///
+    /// An extension calls this when it finds one of the basis's segments
+    /// missing from the store. A collection can delete the segments of a
+    /// replaced manifest, so the missing segment means a corrupt store only
+    /// while the basis's manifest is current. The check waits for a read
+    /// permit, as a read-only load of a basis does. For a basis that is a
+    /// manifest of another namespace, this returns `invalid_request` without
+    /// sending a request.
+    pub async fn ensure_basis_current(&self, basis: &ExtensionBasis) -> Result<()> {
+        let basis_namespace_id = &basis.manifest().namespace_id;
+        if *basis_namespace_id != self.namespace_id {
+            return Err(Error::InvalidRequest {
+                message: format!(
+                    "the basis is a manifest of namespace `{basis_namespace_id}`, not `{}`",
+                    self.namespace_id
+                ),
+                param: "basis",
+            });
+        }
+        trace::in_operation(
+            operation_span!(self.core, "ensure_basis_current", self.namespace_id),
+            async {
+                let _permit = self.core.read_permit().await;
+                self.core
+                    .namespace_store(&self.namespace_id)
+                    .ensure_manifest_current(basis.manifest().manifest_no)
+                    .await
+                    .map_err(Error::from)
+            },
+        )
+        .await
+    }
 }
 
 /// The floor that a retention advance reached, and when an advance toward

@@ -286,13 +286,9 @@ impl NamespaceReadView<'_> {
     /// Returns `result`, unless it's an index segment missing from the
     /// store and a newer manifest replaced the manifest that this view reads
     /// above. Then it returns `manifest_replaced`, so the query reads again
-    /// from a reloaded head. Under the current manifest the missing segment
-    /// stands as corruption.
+    /// from a reloaded head (see [`GrepError::classify_missing_segment`]).
     pub(crate) async fn classify_index_result<T>(&self, result: Result<T>) -> Result<T> {
-        if let Err(GrepError::IndexSegmentMissing { .. }) = &result {
-            self.view.ensure_manifest_current().await?;
-        }
-        result
+        GrepError::classify_missing_segment(result, || self.view.ensure_manifest_current()).await
     }
 
     /// Returns a view of this view's head at `seq`, which checks the

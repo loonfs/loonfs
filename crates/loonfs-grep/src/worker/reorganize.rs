@@ -33,8 +33,10 @@ use loonfs_types::{ExtensionSegmentId, RunNo};
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
 
 /// The size ratio within which a run joins a reorganization window.
@@ -64,7 +66,11 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
     /// A step that has runs to reorganize waits for a step permit before it reads
     /// index segments, and keeps it until it writes its output. A step with
     /// nothing to reorganize takes no permit. The step ends by publishing the
-    /// run's pending change when it's due.
+    /// run's pending change when it's due. A step that finds a segment of
+    /// the pending entry missing from the store returns `manifest_replaced`,
+    /// `index_corrupt`, or, for the run's own unpublished output,
+    /// [`GrepError::UnpublishedSegmentMissing`](crate::GrepError::UnpublishedSegmentMissing),
+    /// as [`GrepSteps`] describes.
     ///
     /// Each step translates the inputs' posting ordinals to the output run's
     /// ordinals, through one read of the input runs' value tables beside
@@ -79,6 +85,21 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
     /// reorganization when a commit since the filters' sequence brings back
     /// a value that it drops.
     pub async fn reorganize_step(
+        &mut self,
+        policy: GramIndexBuildPolicy,
+    ) -> Result<GrepReorganizeOutcome> {
+        // The step's future is boxed as a `Send` future. Without the box,
+        // the step's nested reads go deeper than the compiler's recursion
+        // limit when the compiler lays out a future that awaits the step
+        // (such as a builder's run) or checks that a host's index call is
+        // `Send`.
+        let step: Pin<Box<dyn Future<Output = Result<GrepReorganizeOutcome>> + Send + '_>> =
+            Box::pin(self.run_reorganize_step(policy));
+        let result = step.await;
+        self.classify_index_result(result).await
+    }
+
+    async fn run_reorganize_step(
         &mut self,
         policy: GramIndexBuildPolicy,
     ) -> Result<GrepReorganizeOutcome> {

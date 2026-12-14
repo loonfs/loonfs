@@ -10,7 +10,8 @@ use crate::entry::{
 };
 use crate::{GrepError, Result};
 use loonfs::engine::{ExtensionBasis, ExtensionBuild, InstallRefusal};
-use loonfs::{Build, InstallOutcome, Namespace, ReadOnly, Writable};
+use loonfs::{Build, CoreError, InstallOutcome, Namespace, ReadOnly, Writable};
+use loonfs_objectstore::keys::extension_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::NamespaceId;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -239,6 +240,19 @@ fn invalid_entry(basis: &ExtensionBasis, error: GrepEntryError) -> GrepError {
 /// the namespace, the install returns `writer_fenced`. A run that's dropped
 /// before it publishes leaves its segments to the collector.
 ///
+/// A step that finds a segment missing from the store ends one of three
+/// ways, depending on the manifest that the change builds on (the run's
+/// "basis"). If the basis's grep entry lists the segment and a newer
+/// manifest replaced the basis, the step returns `manifest_replaced`. If the
+/// basis's entry lists the segment and the basis is still current, the step
+/// returns `index_corrupt`. If the basis's entry doesn't list the segment,
+/// the segment is output that an earlier step of the run wrote and didn't
+/// publish, and the step returns [`GrepError::UnpublishedSegmentMissing`].
+/// After a `manifest_replaced` or a missing unpublished segment, the step
+/// drops the pending change, so the run's next step plans from the
+/// session's position. Any other error, including a `manifest_replaced` from
+/// another read, keeps the pending change.
+///
 /// A builder's run (see [`GrepWorker::build`]) plans from a read-only handle
 /// instead, publishes nothing, and returns its change as a build result.
 pub struct GrepSteps<'w, S> {
@@ -268,6 +282,15 @@ impl StepsNamespace {
         match self {
             Self::Writer(namespace) => Some(namespace),
             Self::Builder(_) => None,
+        }
+    }
+
+    /// Returns `manifest_replaced` when a newer manifest replaced the manifest
+    /// of `basis` (see [`Namespace::ensure_basis_current`]).
+    async fn ensure_basis_current(&self, basis: &ExtensionBasis) -> loonfs::Result<()> {
+        match self {
+            Self::Writer(namespace) => namespace.ensure_basis_current(basis).await,
+            Self::Builder(namespace) => namespace.ensure_basis_current(basis).await,
         }
     }
 }
@@ -332,7 +355,9 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
     }
 
     /// Returns the status of the entry that the run's steps left pending, or
-    /// `None` before the run's first step or after a refused install.
+    /// `None` before the run's first step, after a refused install, or after
+    /// a step that dropped the pending change because a segment that it read
+    /// was missing (see [`GrepSteps`]).
     pub fn pending_status(&self) -> Option<&GrepIndexStatus> {
         self.pending.as_ref()?.entry.as_ref().map(GrepEntry::status)
     }
@@ -371,6 +396,59 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
             .pending
             .as_mut()
             .expect("the run should have a pending change after loading one"))
+    }
+
+    /// Returns `result`, a step's result, unless it's an index segment
+    /// missing from the store. Then what this returns depends on whether the
+    /// grep entry of the run's basis lists the segment:
+    ///
+    /// - When the basis's entry lists the segment, this returns
+    ///   `manifest_replaced` if a newer manifest replaced the basis (see
+    ///   [`GrepError::classify_missing_segment`]), because a collection can
+    ///   delete the segments of a replaced manifest once a newer manifest,
+    ///   such as a disable's, doesn't list them. While the basis is current,
+    ///   this returns the missing segment's error, whose code is
+    ///   `index_corrupt`.
+    /// - When the basis's entry doesn't list the segment, the segment is
+    ///   output that the run's earlier steps wrote and didn't publish. No
+    ///   manifest lists such output, and a collection deletes it once it's
+    ///   older than the grace window. This returns
+    ///   [`GrepError::UnpublishedSegmentMissing`].
+    ///
+    /// After a `manifest_replaced` from the basis check or a missing
+    /// unpublished segment, this drops the pending change, as a refused
+    /// install does, so the run's next step loads a new basis instead of
+    /// reading the same missing segment. Any other error keeps the pending
+    /// change, so the run can still publish its earlier steps' work.
+    pub(super) async fn classify_index_result<T>(&mut self, result: Result<T>) -> Result<T> {
+        let (Err(GrepError::IndexSegmentMissing { object_key }), Some(pending)) =
+            (&result, &self.pending)
+        else {
+            return result;
+        };
+        let published = pending
+            .published()
+            .into_iter()
+            .flat_map(GrepEntry::segments)
+            .any(|segment| {
+                extension_segment_object_key(&grep_extension_name(), segment) == *object_key
+            });
+        if !published {
+            let object_key = object_key.clone();
+            self.pending = None;
+            return Err(GrepError::UnpublishedSegmentMissing { object_key });
+        }
+        let result = GrepError::classify_missing_segment(result, || {
+            self.namespace.ensure_basis_current(&pending.basis)
+        })
+        .await;
+        if let Err(GrepError::Runtime(loonfs::Error::Core(CoreError::ManifestReplaced {
+            ..
+        }))) = &result
+        {
+            self.pending = None;
+        }
+        result
     }
 
     /// Ends a step, publishing the pending change when `publish_interval_ms`
@@ -437,5 +515,76 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
                 Ok(GrepPublishOutcome::Refused(refusal))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GrepStepBudget;
+    use loonfs::{LoonFs, SharedObjectStore};
+    use loonfs_objectstore::local_fs_store::LocalFsStore;
+    use loonfs_types::ManifestNo;
+    use std::assert_matches;
+    use std::sync::Arc;
+
+    /// Checks that a step's `manifest_replaced` from a read other than a
+    /// segment lookup, such as a pinned listing of files, keeps the run's
+    /// pending change, so the run still publishes the backfill that an
+    /// earlier step started.
+    #[tokio::test]
+    async fn a_manifest_replaced_from_another_read_keeps_the_pending_change() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store: SharedObjectStore =
+            Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+        let writer = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("grep-unit-writer"))
+            .build()
+            .await
+            .expect("build the writer")
+            .with_actor(loonfs_test_support::test_actor());
+        let namespace_id = NamespaceId::parse("grep-unit-replaced").expect("namespace");
+        writer
+            .create_namespace(&namespace_id)
+            .await
+            .expect("create the namespace");
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open the namespace");
+        let reader = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
+            .read_only()
+            .build()
+            .await
+            .expect("build the reader");
+        let worker = GrepWorker::new(store, reader, GrepStepBudget::default());
+        let mut steps = worker.steps(&namespace, u64::MAX);
+        let captured_seq = steps.start_backfill().await.expect("start a backfill");
+
+        let replaced = GrepError::from(CoreError::ManifestReplaced {
+            namespace_id: namespace_id.clone(),
+            replaced_manifest_no: ManifestNo(1),
+            current_manifest_no: ManifestNo(2),
+        });
+        let result = steps
+            .classify_index_result::<GrepBuildOutcome>(Err(replaced))
+            .await;
+        assert_matches!(
+            result,
+            Err(GrepError::Runtime(loonfs::Error::Core(
+                CoreError::ManifestReplaced { .. }
+            )))
+        );
+        assert_matches!(
+            steps.publish().await.expect("publish"),
+            GrepPublishOutcome::Published
+        );
+        assert_eq!(
+            worker.lifecycle(&namespace_id).await.expect("lifecycle"),
+            GrepIndexStatus::Backfilling {
+                captured_seq,
+                cursor_inode_id: None,
+            }
+        );
     }
 }

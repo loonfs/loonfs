@@ -1,19 +1,27 @@
 //! Tests a query whose cached head includes a manifest that a compaction or
 //! a reorganization replaced, after a collection removed that manifest's
 //! segments, and a query whose current manifest lists a missing segment.
+//! Also tests build and reorganize steps that find a segment missing from
+//! the store, where the segment is listed by a basis that a disable
+//! replaced, listed by a current basis, or written by the step's own run and
+//! not published.
 
 use crate::common::{
     control, drive_worker_to_current, page_request, request, writable_namespace, GrepHost,
 };
-use loonfs::{LoonFs, NamespaceId, SharedObjectStore};
+use crate::content_index::ContentFixture;
+use loonfs::{CoreError, LoonFs, NamespaceId, SharedObjectStore};
 use loonfs_grep::entry::grep_extension_name;
-use loonfs_grep::{GramIndexBuildPolicy, GrepError, NamespaceReads};
+use loonfs_grep::{
+    GramIndexBuildPolicy, GrepBuildOutcome, GrepError, GrepReorganizeOutcome, NamespaceReads,
+};
 use loonfs_objectstore::keys::extension_segment_object_key;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::ObjectStore;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::nonzero_usize;
 use loonfs_types::ErrorCode;
+use std::assert_matches;
 use std::sync::Arc;
 
 /// Checks that an eventual query runs again from
@@ -257,4 +265,232 @@ async fn a_query_whose_current_manifest_lists_a_missing_index_segment_is_corrupt
         keys.contains(object_key),
         "the error names a deleted segment: {object_key}"
     );
+}
+
+/// Returns a namespace whose `files` files share one content value, with
+/// grep enabled. `/file-0.txt` is written before grep is enabled, and each
+/// later file is a copy of it that a run of its own builds, so the index has
+/// one run for each file.
+async fn indexed_fixture(name: &str, files: usize) -> ContentFixture {
+    let fixture = ContentFixture::new(name).await;
+    fixture.put("/file-0.txt", b"a shared needle\n").await;
+    fixture
+        .host
+        .enable_grep_index(&fixture.namespace_id)
+        .await
+        .expect("enable grep");
+    for index in 1..files {
+        let copy = fixture
+            .copy("/file-0.txt", &format!("/file-{index}.txt"))
+            .await;
+        fixture
+            .host
+            .catch_up_grep_index(&fixture.namespace_id, copy.committed_seq)
+            .await
+            .expect("build the copy");
+    }
+    fixture
+}
+
+/// Collects the fixture's namespace one grace window later, which deletes
+/// the index segments that the current manifest doesn't list, and checks
+/// that the collection deleted at least one.
+async fn collect_index_segments(fixture: &ContentFixture) {
+    let gc = loonfs::test_support::maintenance_past_the_grace_window(fixture.store.clone())
+        .await
+        .gc(&fixture.namespace_id)
+        .await
+        .expect("collect");
+    assert!(gc.deleted.extension_segments > 0, "{gc:?}");
+}
+
+/// Checks that a build step whose run started from a manifest that a disable
+/// replaced, and whose index segments a collection then deleted, returns
+/// `manifest_replaced` and not `index_corrupt`, and that the run's next step
+/// plans from the session's position, where grep is disabled.
+///
+/// The run's first step loads the run's basis and finds the index up to
+/// date. The run keeps that basis until it publishes, so its next step reads
+/// the segments that the basis lists.
+#[tokio::test]
+async fn a_build_step_whose_basis_a_disable_replaced_returns_manifest_replaced() {
+    let fixture = indexed_fixture("grep-step-replaced-basis", 1).await;
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, u64::MAX).await;
+    let first = steps
+        .build_step(GramIndexBuildPolicy::default())
+        .await
+        .expect("the first step loads the basis");
+    assert_matches!(first, GrepBuildOutcome::UpToDate { .. });
+    fixture
+        .host
+        .disable_grep_index(&fixture.namespace_id)
+        .await
+        .expect("disable grep");
+    collect_index_segments(&fixture).await;
+
+    // The copy has the indexed file's content value, so the step looks up a
+    // value that the deleted segments list.
+    fixture.copy("/file-0.txt", "/copy.txt").await;
+    let error = steps
+        .build_step(GramIndexBuildPolicy::default())
+        .await
+        .expect_err("the step reads a deleted segment of a replaced basis");
+    assert_matches!(
+        error,
+        GrepError::Runtime(loonfs::Error::Core(CoreError::ManifestReplaced { .. }))
+    );
+    let next = steps
+        .build_step(GramIndexBuildPolicy::default())
+        .await
+        .expect("the next step plans from the session's position");
+    assert_matches!(next, GrepBuildOutcome::NotEnabled);
+}
+
+/// Checks that a reorganize step whose run started from a manifest that a
+/// disable replaced, and whose index segments a collection then deleted,
+/// returns `manifest_replaced` and not `index_corrupt`.
+///
+/// The index has two runs, and the run's first step loads the basis with
+/// the default policy, under which no reorganization is due. The second
+/// step's policy sets `max_runs` to one, so a reorganization is due and the
+/// step reads the runs that the basis lists.
+#[tokio::test]
+async fn a_reorganize_step_whose_basis_a_disable_replaced_returns_manifest_replaced() {
+    let fixture = indexed_fixture("grep-reorganize-replaced-basis", 2).await;
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, u64::MAX).await;
+    let first = steps
+        .reorganize_step(GramIndexBuildPolicy::default())
+        .await
+        .expect("the first step loads the basis");
+    assert_matches!(first, GrepReorganizeOutcome::NotNeeded { runs: 2 });
+    fixture
+        .host
+        .disable_grep_index(&fixture.namespace_id)
+        .await
+        .expect("disable grep");
+    collect_index_segments(&fixture).await;
+
+    let policy = GramIndexBuildPolicy {
+        max_runs: nonzero_usize(1),
+        ..GramIndexBuildPolicy::default()
+    };
+    let error = steps
+        .reorganize_step(policy)
+        .await
+        .expect_err("the step reads a deleted segment of a replaced basis");
+    assert_matches!(
+        error,
+        GrepError::Runtime(loonfs::Error::Core(CoreError::ManifestReplaced { .. }))
+    );
+}
+
+/// Checks that a build step whose basis is the current manifest, and whose
+/// entry lists a missing index segment, returns `index_corrupt`.
+#[tokio::test]
+async fn a_build_step_whose_current_basis_lists_a_missing_index_segment_is_corrupt() {
+    let fixture = indexed_fixture("grep-step-missing-segment", 1).await;
+    let keys = current_index_segment_keys(&fixture.store, &fixture.namespace_id).await;
+    assert!(!keys.is_empty(), "the index lists a segment");
+    for key in &keys {
+        fixture.store.delete(key).await.expect("delete the segment");
+    }
+
+    fixture.copy("/file-0.txt", "/copy.txt").await;
+    let error = fixture
+        .host
+        .steps_of(&fixture.namespace_id, 0)
+        .await
+        .build_step(GramIndexBuildPolicy::default())
+        .await
+        .expect_err("the current manifest lists a missing segment");
+    assert_eq!(error.code(), ErrorCode::IndexCorrupt);
+    assert_matches!(error, GrepError::IndexSegmentMissing { .. });
+}
+
+/// Checks that a build step that finds a segment missing from the store,
+/// which an earlier step of its run wrote and didn't publish, returns
+/// `UnpublishedSegmentMissing` and not `index_corrupt`, and that the run's
+/// next step indexes from a new basis.
+///
+/// Two files share one content value, and each step indexes one file, so
+/// the second step looks up the value in the first step's segment, which a
+/// collection deletes because no manifest lists it.
+#[tokio::test]
+async fn a_build_step_whose_unpublished_segment_is_missing_returns_unpublished_segment_missing() {
+    let fixture = ContentFixture::new("grep-step-collected-output").await;
+    fixture.put("/one.txt", b"a shared needle\n").await;
+    fixture.copy("/one.txt", "/two.txt").await;
+    fixture
+        .host
+        .enable_of(&fixture.namespace_id)
+        .await
+        .expect("enable grep");
+    let policy = GramIndexBuildPolicy {
+        max_files_per_step: nonzero_usize(1),
+        ..GramIndexBuildPolicy::default()
+    };
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, u64::MAX).await;
+    let first = steps.build_step(policy).await.expect("the first step");
+    assert_matches!(
+        first,
+        GrepBuildOutcome::Indexed {
+            segments_written: 1,
+            ..
+        }
+    );
+    collect_index_segments(&fixture).await;
+
+    let error = steps
+        .build_step(policy)
+        .await
+        .expect_err("the second step finds its run's output missing");
+    assert_matches!(error, GrepError::UnpublishedSegmentMissing { .. });
+    let next = steps.build_step(policy).await.expect("the next step");
+    assert_matches!(next, GrepBuildOutcome::Indexed { .. });
+}
+
+/// Checks that a step whose pending entry lists both segments of its basis
+/// and segments that its run wrote classifies a missing segment by whether
+/// the basis's entry lists it: a missing segment that the run wrote is
+/// `UnpublishedSegmentMissing`, and a missing segment of a current basis is
+/// `IndexSegmentMissing`, whose code is `index_corrupt`.
+///
+/// Each run's first step indexes a file of a new value, so its pending entry
+/// lists that unpublished segment beside the published one. Its second step
+/// looks up a copy's value, which only one of the two segments lists.
+#[tokio::test]
+async fn a_step_classifies_a_missing_segment_by_whether_the_basis_lists_it() {
+    let fixture = indexed_fixture("grep-step-mixed-segments", 1).await;
+    let published = current_index_segment_keys(&fixture.store, &fixture.namespace_id).await;
+    let policy = GramIndexBuildPolicy::default();
+
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, u64::MAX).await;
+    fixture.put("/new.txt", b"an unpublished haystack\n").await;
+    steps.build_step(policy).await.expect("index the new file");
+    collect_index_segments(&fixture).await;
+    fixture.copy("/new.txt", "/new-copy.txt").await;
+    let error = steps
+        .build_step(policy)
+        .await
+        .expect_err("the run's own segment is missing");
+    assert_matches!(error, GrepError::UnpublishedSegmentMissing { .. });
+    drop(steps);
+
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, u64::MAX).await;
+    fixture
+        .put("/other.txt", b"another unpublished haystack\n")
+        .await;
+    steps
+        .build_step(policy)
+        .await
+        .expect("index the other file");
+    for key in &published {
+        fixture.store.delete(key).await.expect("delete the segment");
+    }
+    fixture.copy("/file-0.txt", "/old-copy.txt").await;
+    let error = steps
+        .build_step(policy)
+        .await
+        .expect_err("the basis's segment is missing");
+    assert_matches!(error, GrepError::IndexSegmentMissing { .. });
 }
