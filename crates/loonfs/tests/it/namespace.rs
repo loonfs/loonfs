@@ -271,7 +271,7 @@ async fn close_drains_admitted_commits_folds_them_and_refuses_later_work_from_ev
                 drained_commits: 2,
                 tail_folded: true,
             }),
-            fenced: false,
+            fenced: None,
         }
     );
     let stored = stored_state(&store, &namespace_id).await;
@@ -318,7 +318,7 @@ async fn a_close_whose_fold_fails_ends_the_session_and_reports_the_tail_unfolded
                 drained_commits: 0,
                 tail_folded: false,
             }),
-            fenced: false,
+            fenced: None,
         }
     );
     assert_eq!(failing.attempts(), 1, "the fold puts its manifest once");
@@ -454,19 +454,21 @@ async fn a_close_or_a_shutdown_with_nothing_to_fold_sends_no_store_request() {
                     .await
                     .expect("the close ends");
                 assert_eq!(
-                    report,
-                    CloseNamespaceReport {
-                        closed: Some(ClosedSession {
-                            drained_commits: 0,
-                            tail_folded: matches!(
-                                case,
-                                NothingToFold::Opened
-                                    | NothingToFold::FoldedTail
-                                    | NothingToFold::FencesOnly
-                            ),
-                        }),
-                        fenced: matches!(case, NothingToFold::Fenced),
-                    },
+                    report.closed,
+                    Some(ClosedSession {
+                        drained_commits: 0,
+                        tail_folded: matches!(
+                            case,
+                            NothingToFold::Opened
+                                | NothingToFold::FoldedTail
+                                | NothingToFold::FencesOnly
+                        ),
+                    }),
+                    "{case:?}"
+                );
+                assert_eq!(
+                    report.fenced.is_some(),
+                    matches!(case, NothingToFold::Fenced),
                     "{case:?}"
                 );
             }
@@ -535,7 +537,7 @@ async fn an_open_a_second_close_and_shutdown_wait_for_the_closes_fold() {
                     drained_commits: 0,
                     tail_folded: true,
                 }),
-                fenced: false,
+                fenced: None,
             }
         );
         let second = bounded(Duration::from_secs(10), second)
@@ -545,7 +547,7 @@ async fn an_open_a_second_close_and_shutdown_wait_for_the_closes_fold() {
             second,
             CloseNamespaceReport {
                 closed: None,
-                fenced: false,
+                fenced: None,
             }
         );
         let opened = bounded(Duration::from_secs(10), opening)
@@ -632,7 +634,7 @@ async fn a_close_during_shutdown_joins_shutdowns_close_of_the_session() {
                 drained_commits: 0,
                 tail_folded: true,
             }),
-            fenced: false,
+            fenced: None,
         }
     );
     let manifest_puts: Vec<String> = request_lines(&recording.take())
@@ -728,7 +730,7 @@ async fn a_close_whose_fold_finds_the_epoch_lost_claims_nothing() {
                 drained_commits: 0,
                 tail_folded: false,
             }),
-            fenced: false,
+            fenced: None,
         }
     );
     let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(&namespace_id);
@@ -791,15 +793,14 @@ async fn a_close_after_an_unseen_displacement_loses_its_fold_and_claims_nothing(
         .await
         .expect("the close ends");
     assert_eq!(
-        report,
-        CloseNamespaceReport {
-            closed: Some(ClosedSession {
-                drained_commits: 0,
-                tail_folded: false,
-            }),
-            fenced: true,
-        }
+        report.closed,
+        Some(ClosedSession {
+            drained_commits: 0,
+            tail_folded: false,
+        })
     );
+    let fence = report.fenced.expect("the close finds the fence");
+    assert_eq!(fence.active_epoch.0, newer_epoch);
     let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(&namespace_id);
     let wal = loonfs_objectstore::keys::wal_prefix(&namespace_id);
     let puts: Vec<String> = recording
@@ -891,7 +892,7 @@ async fn fencing_lasts_until_close_and_a_reopened_handle_takes_a_new_epoch() {
         Some(SessionEnd::Fenced(_))
     ));
     let report = handle_a.close().await;
-    assert!(report.fenced);
+    assert!(report.fenced.is_some());
 
     let reopened_a = writer_a
         .open_namespace(&namespace_id)
