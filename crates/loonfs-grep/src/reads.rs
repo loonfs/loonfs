@@ -116,8 +116,10 @@ impl NamespaceReads {
         Ok(NamespaceReadView { reads: self, view })
     }
 
+    /// Returns the namespace's metadata at the head that a `strong` read
+    /// confirms.
     pub async fn head(&self) -> Result<NamespaceMetadata> {
-        Ok(self.namespace.load_metadata().await?)
+        Ok(self.namespace.strong().metadata().await?)
     }
 
     /// Lists the files at `seq`, in ascending inode-id order, through a
@@ -163,7 +165,10 @@ impl NamespaceReads {
             .await
         {
             Ok(page) => Ok(page),
-            Err(error) => self.list_fork_gap_after(after_seq, limit, error).await,
+            // Boxed, because without the box, a crate that awaits the page
+            // fails to compile with "queries overflow the depth limit!"
+            // while the compiler computes the layout of the caller's future.
+            Err(error) => Box::pin(self.list_fork_gap_after(after_seq, limit, error)).await,
         }
     }
 
@@ -212,7 +217,7 @@ impl NamespaceReads {
         ) {
             return Err(error.into());
         }
-        let metadata = self.namespace.load_metadata().await?;
+        let metadata = self.namespace.strong().metadata().await?;
         let Some(basis) = metadata
             .fork_basis
             .filter(|basis| after_seq < basis.fork_point_seq)

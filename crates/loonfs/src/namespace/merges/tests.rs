@@ -309,7 +309,8 @@ async fn a_merge_candidate_commits_through_commit_candidate() {
     assert_eq!(budget.stats().admitted_merge_bytes, 0);
     let head_seq = family
         .main
-        .load_metadata()
+        .strong()
+        .metadata()
         .await
         .expect("metadata")
         .head_seq;
@@ -403,7 +404,8 @@ async fn a_merge_keeps_its_reservation_from_its_plan() {
     let full = budget.stats();
     let head = family
         .main
-        .load_metadata()
+        .strong()
+        .metadata()
         .await
         .expect("metadata")
         .head_seq;
@@ -414,7 +416,7 @@ async fn a_merge_keeps_its_reservation_from_its_plan() {
         .expect_err("the allowance is full");
     assert_eq!(error.code(), ErrorCode::ServerBusy);
     assert_eq!(budget.stats(), full);
-    let metadata = family.main.load_metadata().await.expect("metadata");
+    let metadata = family.main.strong().metadata().await.expect("metadata");
     assert_eq!(metadata.head_seq, head, "the refused merge commits nothing");
     drop(others);
     family
@@ -472,7 +474,8 @@ async fn a_merge_whose_plan_memory_doesnt_fit_beside_other_reservations_is_busy(
     let full = budget.stats();
     let head = family
         .main
-        .load_metadata()
+        .strong()
+        .metadata()
         .await
         .expect("metadata")
         .head_seq;
@@ -483,7 +486,7 @@ async fn a_merge_whose_plan_memory_doesnt_fit_beside_other_reservations_is_busy(
         .expect_err("the plan's memory doesn't fit");
     assert_eq!(error.code(), ErrorCode::ServerBusy);
     assert_eq!(budget.stats(), full);
-    let metadata = family.main.load_metadata().await.expect("metadata");
+    let metadata = family.main.strong().metadata().await.expect("metadata");
     assert_eq!(metadata.head_seq, head, "the refused merge commits nothing");
     drop(others);
 }
@@ -565,7 +568,8 @@ async fn a_merge_leaves_the_snapshot_its_plan_took_on_the_fork_to_expire() {
     let manifests = family.manifest_nos().await;
     let fork_head = family
         .fork
-        .load_metadata()
+        .strong()
+        .metadata()
         .await
         .expect("metadata")
         .head_seq;
@@ -636,7 +640,8 @@ async fn a_retry_of_a_merge_in_flight_commits_the_merge_once() {
         .expect("the retry");
     let head = family
         .main
-        .load_metadata()
+        .strong()
+        .metadata()
         .await
         .expect("metadata")
         .head_seq;
@@ -647,7 +652,7 @@ async fn a_retry_of_a_merge_in_flight_commits_the_merge_once() {
         .expect("the first plan's commit")
         .into_commit();
     assert_eq!(merged, retried);
-    let metadata = family.main.load_metadata().await.expect("metadata");
+    let metadata = family.main.strong().metadata().await.expect("metadata");
     assert_eq!(metadata.head_seq, head, "the merge is applied once");
 }
 
