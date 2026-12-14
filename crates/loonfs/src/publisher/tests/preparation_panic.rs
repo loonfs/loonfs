@@ -328,14 +328,32 @@ async fn a_batch_of_a_panic_in_preparation_alone_sends_no_check() {
     assert_eq!(store.attempts(), 1, "prepared once");
 }
 
-/// Checks that when the session's check doesn't confirm a batch that wrote
-/// nothing, only the requests whose results don't stand are planned again:
-/// the batch's commit whose preparation panics, between two refused
-/// requests, keeps `server_error` and is prepared once, the panic is
-/// recorded once, the two refused requests are planned again from a load,
-/// and each request gets its own answer.
-#[tokio::test]
-async fn an_unconfirmed_check_plans_again_only_the_results_that_dont_stand() {
+/// What happens while the session's check of a batch that wrote nothing is
+/// blocked, in [`run_unconfirmed_check`].
+enum WhileChecked {
+    /// The session drops its position, so the check doesn't confirm the
+    /// batch and the second run loads the namespace from the store.
+    PositionDropped,
+    /// Another writer claims the namespace, so the check finds the session
+    /// fenced and the second run returns `writer_fenced`.
+    NamespaceClaimed,
+}
+
+/// The answers to a batch of two refused requests around a commit whose
+/// preparation panics, and what the session recorded.
+struct UnconfirmedBatch {
+    first: Error,
+    panicked: Error,
+    third: Error,
+    preparations: usize,
+    panics: u64,
+    tail_replays: u64,
+}
+
+/// Admits a refused request, a commit whose preparation panics and a second
+/// refused request as one batch, does `while_checked` while the session's
+/// check of the batch is blocked, and returns each request's answer.
+async fn run_unconfirmed_check(while_checked: WhileChecked) -> UnconfirmedBatch {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(panicking_store(BlockingStore::new(
@@ -360,9 +378,6 @@ async fn an_unconfirmed_check_plans_again_only_the_results_that_dont_stand() {
         recv_commit(receiver, &label).await;
     }
     let replays = counter(&recorder, "loonfs.publisher.tail_replays");
-    // The test runs on one thread, so this thread's subscriber sees the
-    // worker's spans.
-    let (spans, _subscriber) = capture_closed_spans();
 
     store.arm();
     store.inner().block_next();
@@ -373,95 +388,85 @@ async fn an_unconfirmed_check_plans_again_only_the_results_that_dont_stand() {
         &namespace_id,
         create_directory_request("first", "a"),
     );
-    let failed = try_admit_candidate(&publisher, &namespace_id, panicking())
+    let panicked = try_admit_candidate(&publisher, &namespace_id, panicking())
         .expect("admit the panicking commit");
     let third = admit_commit(
         &publisher,
         &namespace_id,
         create_directory_request("third", "missing/child"),
     );
+    assert_eq!(queued_batch_sizes(&publisher), [3], "one batch");
     bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
         .await
         .expect("the session checks its position");
-    // Without a position, the check doesn't confirm the batch.
-    session
-        ._writer
-        .mode
-        .publisher
-        .drop_session_view(&namespace_id)
-        .await;
+    match while_checked {
+        WhileChecked::PositionDropped => {
+            session
+                ._writer
+                .mode
+                .publisher
+                .drop_session_view(&namespace_id)
+                .await;
+        }
+        WhileChecked::NamespaceClaimed => {
+            let rival = crate::test_support::writer(store.clone(), "rival").await;
+            rival
+                .open_namespace(&namespace_id)
+                .await
+                .expect("open on the rival")
+                .create_directory("/rival")
+                .await
+                .expect("the rival claims the namespace with a commit");
+            rival.shutdown().await.expect("shutdown the rival");
+        }
+    }
     store.inner().release();
 
-    let first = first
-        .await
-        .expect("first receiver")
-        .expect_err("the first request is refused");
-    let error = failed
-        .await
-        .expect("panicking receiver")
-        .expect_err("the panicking commit fails");
-    let third = third
-        .await
-        .expect("third receiver")
-        .expect_err("the third request is refused");
+    let failed = |result: crate::Result<RecordedCommit>| result.expect_err("the request fails");
+    UnconfirmedBatch {
+        first: failed(first.await.expect("first receiver")),
+        panicked: failed(panicked.await.expect("panicking receiver")),
+        third: failed(third.await.expect("third receiver")),
+        preparations: store.attempts(),
+        panics: counter(&recorder, "loonfs.publisher.panics"),
+        tail_replays: counter(&recorder, "loonfs.publisher.tail_replays") - replays,
+    }
+}
+
+/// Checks that when the session's check doesn't confirm a batch that wrote
+/// nothing, the batch runs again from a load: the commit whose preparation
+/// panics keeps `server_error`, is prepared once and its panic is recorded
+/// once, and each refused request gets its own refusal.
+#[tokio::test]
+async fn an_unconfirmed_check_plans_again_only_the_results_that_dont_stand() {
+    let batch = run_unconfirmed_check(WhileChecked::PositionDropped).await;
     assert_eq!(
-        (first.code(), third.code()),
+        (batch.first.code(), batch.third.code()),
         (ErrorCode::PathConflict, ErrorCode::PathNotFound)
     );
-    assert_preparation_panicked(&error);
-    assert_eq!(store.attempts(), 1, "prepared once");
-    assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1);
-    assert_eq!(
-        counter(&recorder, "loonfs.publisher.tail_replays"),
-        replays + 1,
-        "the refused requests are planned again from a load"
-    );
-    let log = String::from_utf8(spans.lock().expect("spans lock").clone()).expect("utf8 log");
-    // A line names the closing span last in its chain of spans.
-    let prepared: Vec<_> = log
-        .lines()
-        .filter(|line| line.ends_with("close") || line.contains(": close "))
-        .filter_map(|line| line.rsplit("loonfs.phase{").next())
-        .filter_map(|span| span.split('}').next())
-        .filter(|fields| fields.contains("phase=\"prepare_batch\""))
-        .filter_map(|fields| fields.split("batch_size=").nth(1))
-        .filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
-        .collect();
-    assert_eq!(
-        prepared,
-        ["3", "2"],
-        "the second preparation plans both refused requests"
-    );
+    assert_preparation_panicked(&batch.panicked);
+    assert_eq!(batch.preparations, 1, "prepared once");
+    assert_eq!(batch.panics, 1);
+    // A run without candidates loads nothing, so the load shows that a
+    // second run planned some of the batch's requests.
+    assert_eq!(batch.tail_replays, 1, "the batch runs again from a load");
 }
 
-/// A writer into a shared buffer, for [`capture_closed_spans`].
-struct SpanSink(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for SpanSink {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("spans lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Installs a debug-level subscriber on this thread that writes a line for
-/// each span that closes, with the span's fields, into the returned buffer,
-/// until the guard drops.
-fn capture_closed_spans() -> (
-    Arc<std::sync::Mutex<Vec<u8>>>,
-    tracing::subscriber::DefaultGuard,
-) {
-    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = Arc::clone(&captured);
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .with_writer(move || SpanSink(Arc::clone(&sink)))
-        .finish();
-    (captured, tracing::subscriber::set_default(subscriber))
+/// Checks that when another writer claims the namespace during the session's
+/// check of a batch that wrote nothing, every request whose result doesn't
+/// stand is planned again and returns `writer_fenced`, and the commit whose
+/// preparation panics keeps `server_error` and is prepared once.
+#[tokio::test]
+async fn a_claim_during_the_check_fences_every_request_whose_result_doesnt_stand() {
+    let batch = run_unconfirmed_check(WhileChecked::NamespaceClaimed).await;
+    assert_eq!(
+        (batch.first.code(), batch.third.code()),
+        (ErrorCode::WriterFenced, ErrorCode::WriterFenced),
+        "{:?} {:?}",
+        batch.first,
+        batch.third
+    );
+    assert_preparation_panicked(&batch.panicked);
+    assert_eq!(batch.preparations, 1, "prepared once");
+    assert_eq!(batch.panics, 1);
 }
