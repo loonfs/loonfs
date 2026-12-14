@@ -2499,7 +2499,7 @@ Two helper families let build steps skip already-examined content and let querie
 
 ### D.5 Pruning the index
 
-A reorganization into the base level (level 1), which is a reorganization whose window includes the largest run, drops postings, `texts` rows, and `content_revisions` rows for content values and revisions that the namespace no longer retains. Its first step records `pruning` with two sequences: `filter_seq` (the current head) and `retention_floor_seq` (the namespace's retention floor at that time, at or below `filter_seq`).
+A reorganization into the base level (level 1), which is a reorganization whose window includes the largest run, drops postings, `texts` rows, and `content_revisions` rows for content values and revisions that the namespace no longer retains. Its first step records `pruning` with two sequences: `filter_seq` (the current head) and `retention_floor_seq` (the cutoff that pruning applies, at or below `filter_seq`). The cutoff is the retention floor that the step read just before it captured `filter_seq`, so it can be below the floor of the manifest at `filter_seq`, which only keeps more.
 
 The reorganization keeps every file revision at or below `filter_seq` that's above `retention_floor_seq`, plus each file's newest revision at or below `retention_floor_seq` (including deleted files). Applying the floor rule excludes revisions already replaced at or below the floor even if core `file_revisions` compaction hasn't dropped them yet.
 

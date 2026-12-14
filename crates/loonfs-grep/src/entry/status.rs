@@ -144,8 +144,10 @@ pub struct GrepPruning {
     /// The sequence that the filters describe, the head when the first step
     /// built them.
     pub filter_seq: CommitSeq,
-    /// The retention floor when the first step built the filters, at or
-    /// below `filter_seq`.
+    /// The cutoff that the filters apply: the retention floor that the first
+    /// step read before it captured `filter_seq`, at or below `filter_seq`.
+    /// It can be below the floor of the manifest at `filter_seq`, which only
+    /// keeps more revisions.
     pub retention_floor_seq: CommitSeq,
 }
 
