@@ -11,6 +11,7 @@ mod entry_format;
 mod golden_formats;
 mod grams_index;
 mod grep_forks;
+mod grep_page_permits;
 mod grep_publication;
 mod grep_reorganize;
 mod grep_service_differential;
