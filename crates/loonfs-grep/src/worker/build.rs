@@ -46,7 +46,8 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
         let step: Pin<Box<dyn Future<Output = Result<GrepBuildOutcome>> + Send + '_>> =
             Box::pin(self.run_build_step(policy));
         let result = step.await;
-        self.classify_index_result(result).await
+        self.classify_index_result(result, GrepBuildOutcome::Refused)
+            .await
     }
 
     async fn run_build_step(&mut self, policy: GramIndexBuildPolicy) -> Result<GrepBuildOutcome> {

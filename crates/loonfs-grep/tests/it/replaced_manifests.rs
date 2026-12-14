@@ -1,16 +1,15 @@
 //! Tests a query whose cached head includes a manifest that a compaction or
 //! a reorganization replaced, after a collection removed that manifest's
 //! segments, and a query whose current manifest lists a missing segment, and
-//! build and reorganize steps whose basis has one of those two histories.
+//! build and reorganize steps whose basis has one of those two histories or
+//! whose own unpublished segment a collection deleted.
 
 use crate::common::{
     control, drive_worker_to_current, page_request, request, writable_namespace, GrepHost,
 };
-use loonfs::publish::{CommitCandidate, CommitIntent, FilesystemOperation, PreparedContent};
-use loonfs::{
-    CommitId, CoreError, DestinationBehavior, LoonFs, Namespace, NamespaceId, SharedObjectStore,
-    Writable,
-};
+use crate::content_index::ContentFixture;
+use loonfs::engine::InstallRefusal;
+use loonfs::{CoreError, LoonFs, NamespaceId, SharedObjectStore};
 use loonfs_grep::entry::grep_extension_name;
 use loonfs_grep::{
     GramIndexBuildPolicy, GrepBuildOutcome, GrepError, GrepReorganizeOutcome, NamespaceReads,
@@ -20,7 +19,7 @@ use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::ObjectStore;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::nonzero_usize;
-use loonfs_types::{AbsolutePath, CommitSeq, ErrorCode, FileContent};
+use loonfs_types::ErrorCode;
 use std::assert_matches;
 use std::sync::Arc;
 
@@ -267,85 +266,41 @@ async fn a_query_whose_current_manifest_lists_a_missing_index_segment_is_corrupt
     );
 }
 
-/// A namespace whose files share one uploaded content value, with grep
-/// enabled and built through every file, for the tests of a run of index
-/// steps.
-struct IndexedNamespace {
-    _directory: tempfile::TempDir,
-    store: SharedObjectStore,
-    namespace_id: NamespaceId,
-    writer: LoonFs<Writable>,
-    namespace: Namespace<Writable>,
-    content: PreparedContent,
-    host: GrepHost,
+/// Returns a namespace whose `files` files share one content value, with
+/// grep enabled. `/file-0.txt` is written before grep is enabled, and each
+/// later file is a copy of it that a run of its own builds, so the index has
+/// one run for each file.
+async fn indexed_fixture(name: &str, files: usize) -> ContentFixture {
+    let fixture = ContentFixture::new(name).await;
+    fixture.put("/file-0.txt", b"a shared needle\n").await;
+    fixture
+        .host
+        .enable_grep_index(&fixture.namespace_id)
+        .await
+        .expect("enable grep");
+    for index in 1..files {
+        let copy = fixture
+            .copy("/file-0.txt", &format!("/file-{index}.txt"))
+            .await;
+        fixture
+            .host
+            .catch_up_grep_index(&fixture.namespace_id, copy.committed_seq)
+            .await
+            .expect("build the copy");
+    }
+    fixture
 }
 
-impl IndexedNamespace {
-    /// Commits `/file-0.txt` and enables grep, and then commits each later
-    /// file and builds it with a run of its own, so the index has one run
-    /// for each of the `files` files.
-    async fn new(name: &str, files: usize) -> Self {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let store: SharedObjectStore =
-            Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-        let namespace_id = NamespaceId::parse(name).expect("namespace");
-        let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
-        let content = namespace
-            .prepare_content(&uploaded_text())
-            .await
-            .expect("prepare the content");
-        let host = GrepHost::new(&store).await;
-        let indexed = Self {
-            _directory: directory,
-            store,
-            namespace_id,
-            writer,
-            namespace,
-            content,
-            host,
-        };
-        for index in 0..files {
-            let head_seq = indexed.put(&format!("/file-{index}.txt")).await;
-            if index == 0 {
-                indexed
-                    .host
-                    .enable_grep_index(&indexed.namespace_id)
-                    .await
-                    .expect("enable grep");
-            } else {
-                indexed
-                    .host
-                    .catch_up_grep_index(&indexed.namespace_id, head_seq)
-                    .await
-                    .expect("build the file");
-            }
-        }
-        indexed
-    }
-
-    /// Commits a file at `path` with the namespace's one content value, and
-    /// returns the commit's sequence.
-    async fn put(&self, path: &str) -> CommitSeq {
-        let committed_seq = put_prepared(&self.namespace, path, &self.content).await;
-        self.writer.drain().await.expect("drain");
-        committed_seq
-    }
-
-    /// Disables grep through the namespace's writer session, and collects
-    /// the namespace one grace window later, which deletes the index
-    /// segments that the disable stopped listing.
-    async fn disable_and_collect(&self) {
-        self.host
-            .disable_grep_index(&self.namespace_id)
-            .await
-            .expect("disable grep");
-        let gc = loonfs::test_support::maintenance_past_the_grace_window(self.store.clone())
-            .await
-            .gc(&self.namespace_id)
-            .await
-            .expect("collect");
-        assert!(gc.deleted.extension_segments > 0, "{gc:?}");
-    }
+/// Collects the fixture's namespace one grace window later, which deletes
+/// the index segments that no manifest lists, and checks that it deleted
+/// one.
+async fn collect_index_segments(fixture: &ContentFixture) {
+    let gc = loonfs::test_support::maintenance_past_the_grace_window(fixture.store.clone())
+        .await
+        .gc(&fixture.namespace_id)
+        .await
+        .expect("collect");
+    assert!(gc.deleted.extension_segments > 0, "{gc:?}");
 }
 
 /// Checks that a build step whose run started from a manifest that a disable
@@ -358,18 +313,23 @@ impl IndexedNamespace {
 /// the segments that the basis lists.
 #[tokio::test]
 async fn a_build_step_whose_basis_a_disable_replaced_returns_manifest_replaced() {
-    let indexed = IndexedNamespace::new("grep-step-replaced-basis", 1).await;
-    let mut steps = indexed.host.steps_of(&indexed.namespace_id, u64::MAX).await;
+    let fixture = indexed_fixture("grep-step-replaced-basis", 1).await;
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, u64::MAX).await;
     let first = steps
         .build_step(GramIndexBuildPolicy::default())
         .await
         .expect("the first step loads the basis");
     assert_matches!(first, GrepBuildOutcome::UpToDate { .. });
-    indexed.disable_and_collect().await;
+    fixture
+        .host
+        .disable_grep_index(&fixture.namespace_id)
+        .await
+        .expect("disable grep");
+    collect_index_segments(&fixture).await;
 
-    // The new file has the indexed file's content value, so the step looks
-    // up a value that the deleted segments list.
-    indexed.put("/copy.txt").await;
+    // The copy has the indexed file's content value, so the step looks up a
+    // value that the deleted segments list.
+    fixture.copy("/file-0.txt", "/copy.txt").await;
     let error = steps
         .build_step(GramIndexBuildPolicy::default())
         .await
@@ -395,14 +355,19 @@ async fn a_build_step_whose_basis_a_disable_replaced_returns_manifest_replaced()
 /// step reads the runs that the basis lists.
 #[tokio::test]
 async fn a_reorganize_step_whose_basis_a_disable_replaced_returns_manifest_replaced() {
-    let indexed = IndexedNamespace::new("grep-reorganize-replaced-basis", 2).await;
-    let mut steps = indexed.host.steps_of(&indexed.namespace_id, u64::MAX).await;
+    let fixture = indexed_fixture("grep-reorganize-replaced-basis", 2).await;
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, u64::MAX).await;
     let first = steps
         .reorganize_step(GramIndexBuildPolicy::default())
         .await
         .expect("the first step loads the basis");
     assert_matches!(first, GrepReorganizeOutcome::NotNeeded { runs: 2 });
-    indexed.disable_and_collect().await;
+    fixture
+        .host
+        .disable_grep_index(&fixture.namespace_id)
+        .await
+        .expect("disable grep");
+    collect_index_segments(&fixture).await;
 
     let policy = GramIndexBuildPolicy {
         max_runs: nonzero_usize(1),
@@ -422,17 +387,17 @@ async fn a_reorganize_step_whose_basis_a_disable_replaced_returns_manifest_repla
 /// entry lists a missing index segment, returns `index_corrupt`.
 #[tokio::test]
 async fn a_build_step_whose_current_basis_lists_a_missing_index_segment_is_corrupt() {
-    let indexed = IndexedNamespace::new("grep-step-missing-segment", 1).await;
-    let keys = current_index_segment_keys(&indexed.store, &indexed.namespace_id).await;
+    let fixture = indexed_fixture("grep-step-missing-segment", 1).await;
+    let keys = current_index_segment_keys(&fixture.store, &fixture.namespace_id).await;
     assert!(!keys.is_empty(), "the index lists a segment");
     for key in &keys {
-        indexed.store.delete(key).await.expect("delete the segment");
+        fixture.store.delete(key).await.expect("delete the segment");
     }
 
-    indexed.put("/copy.txt").await;
-    let error = indexed
+    fixture.copy("/file-0.txt", "/copy.txt").await;
+    let error = fixture
         .host
-        .steps_of(&indexed.namespace_id, 0)
+        .steps_of(&fixture.namespace_id, 0)
         .await
         .build_step(GramIndexBuildPolicy::default())
         .await
@@ -441,36 +406,46 @@ async fn a_build_step_whose_current_basis_lists_a_missing_index_segment_is_corru
     assert_matches!(error, GrepError::IndexSegmentMissing { .. });
 }
 
-/// Returns text over the size up to which a file's bytes are stored inline
-/// in the WAL, so the content is uploaded and keeps one content ID in every
-/// file that it's committed to.
-fn uploaded_text() -> Vec<u8> {
-    b"needle ".repeat(16 * 1024)
-}
-
-/// Commits a file at `path` that refers to the uploaded `content`, so every
-/// file committed with the same `content` has one content value.
-async fn put_prepared(
-    namespace: &Namespace<Writable>,
-    path: &str,
-    content: &PreparedContent,
-) -> CommitSeq {
-    let operation = FilesystemOperation::PutFile {
-        path: AbsolutePath::parse(path).expect("path"),
-        content: FileContent::Ref(content.content_ref().clone()),
-        behavior: DestinationBehavior::NoReplace,
-        expected_inode_id: None,
-        expected_revision_no: None,
-    };
-    let intent = CommitIntent::single(
-        CommitId::generate(),
-        loonfs_test_support::test_actor(),
-        None,
-        operation,
-    );
-    namespace
-        .commit_candidate(CommitCandidate::prepared(intent, vec![content.clone()]))
+/// Checks that a build step that finds a segment that an earlier step of its
+/// run wrote, and that a collection deleted before the run published it,
+/// returns the install's `output_missing` refusal and not `index_corrupt`,
+/// and that the run's next step indexes from a new basis.
+///
+/// Two files share one content value, and each step indexes one file, so
+/// the second step looks up the value in the first step's segment.
+#[tokio::test]
+async fn a_build_step_whose_unpublished_segment_was_collected_is_refused() {
+    let fixture = ContentFixture::new("grep-step-collected-output").await;
+    fixture.put("/one.txt", b"a shared needle\n").await;
+    fixture.copy("/one.txt", "/two.txt").await;
+    fixture
+        .host
+        .enable_of(&fixture.namespace_id)
         .await
-        .expect(path)
-        .committed_seq
+        .expect("enable grep");
+    let policy = GramIndexBuildPolicy {
+        max_files_per_step: nonzero_usize(1),
+        ..GramIndexBuildPolicy::default()
+    };
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, u64::MAX).await;
+    let first = steps.build_step(policy).await.expect("the first step");
+    assert_matches!(
+        first,
+        GrepBuildOutcome::Indexed {
+            segments_written: 1,
+            ..
+        }
+    );
+    collect_index_segments(&fixture).await;
+
+    let second = steps
+        .build_step(policy)
+        .await
+        .expect("the second step finds its run's output missing");
+    assert_matches!(
+        second,
+        GrepBuildOutcome::Refused(InstallRefusal::OutputMissing { .. })
+    );
+    let next = steps.build_step(policy).await.expect("the next step");
+    assert_matches!(next, GrepBuildOutcome::Indexed { .. });
 }

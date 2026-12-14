@@ -93,7 +93,8 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
         let step: Pin<Box<dyn Future<Output = Result<GrepReorganizeOutcome>> + Send + '_>> =
             Box::pin(self.run_reorganize_step(policy));
         let result = step.await;
-        self.classify_index_result(result).await
+        self.classify_index_result(result, GrepReorganizeOutcome::Refused)
+            .await
     }
 
     async fn run_reorganize_step(

@@ -461,7 +461,8 @@ impl<M: crate::Mode> Namespace<M> {
     /// An extension calls this when it finds one of the basis's segments
     /// missing from the store. A collection can delete the segments of a
     /// replaced manifest, so the missing segment means a corrupt store only
-    /// while the basis's manifest is current.
+    /// while the basis's manifest is current. The check waits for a read
+    /// permit, as a read-only load of a basis does.
     ///
     /// # Panics
     ///
@@ -472,11 +473,18 @@ impl<M: crate::Mode> Namespace<M> {
             self.namespace_id,
             "an extension checks the basis of its own namespace"
         );
-        self.core
-            .namespace_store(&self.namespace_id)
-            .ensure_manifest_current(basis.manifest().manifest_no)
-            .await
-            .map_err(Error::from)
+        trace::in_operation(
+            operation_span!(self.core, "ensure_basis_current", self.namespace_id),
+            async {
+                let _permit = self.core.read_permit().await;
+                self.core
+                    .namespace_store(&self.namespace_id)
+                    .ensure_manifest_current(basis.manifest().manifest_no)
+                    .await
+                    .map_err(Error::from)
+            },
+        )
+        .await
     }
 }
 
