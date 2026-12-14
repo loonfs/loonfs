@@ -752,17 +752,18 @@ async fn a_copy_of_an_empty_file_is_a_put_until_a_fold() {
     }
 }
 
-/// Checks that a streamed upload waiting for its caller's bytes doesn't keep
-/// a commit from writing content. With one permit for the engine's content
-/// writes and an upload stopped in the middle of its body, a copy whose
-/// commit writes a span object still commits.
+/// Checks that an upload waiting for its caller's body takes no permit of
+/// the engine's content writes. With one permit in each pool and an upload
+/// waiting for the second part of its body, a copy whose commit writes a
+/// span object still commits.
 #[tokio::test]
 async fn a_commit_writes_content_while_an_upload_waits_for_its_caller() {
     use futures::StreamExt;
 
     let mut namespace = Namespace::new().await;
+    let one = || crate::Permits::new(std::num::NonZeroUsize::MIN, None);
     let components = crate::namespace::store::NamespaceStore {
-        content_writes: Arc::new(crate::Permits::new(std::num::NonZeroUsize::MIN, None)),
+        write_permits: Arc::new(crate::WritePermits::new(one(), one())),
         ..crate::test_support::namespace_store(
             Arc::clone(&namespace.store),
             &namespace.namespace_id(),
@@ -782,23 +783,35 @@ async fn a_commit_writes_content_while_an_upload_waits_for_its_caller() {
     namespace.fold().await;
     namespace.append("append", "/f", b"!").await;
 
-    let uploads = NamespaceEngine::writer(components, WriterId::parse("uploader").expect("writer"));
+    let uploads = NamespaceEngine::writer(
+        components.clone(),
+        WriterId::parse("uploader").expect("writer"),
+    );
     let context =
         crate::test_support::manifest_context(&namespace.store, &namespace.namespace_id()).await;
-    let (first_part_sent, first_part_taken) = tokio::sync::oneshot::channel();
-    let body = futures::stream::once(async move {
-        first_part_sent
-            .send(())
-            .expect("the test waits for the first part");
-        Ok(Bytes::from_static(b"the first part"))
-    })
-    .chain(futures::stream::pending())
-    .boxed();
+    let (second_part_awaited, second_part_polled) = tokio::sync::oneshot::channel();
+    let body = futures::stream::once(async { Ok(Bytes::from_static(b"the first part")) })
+        .chain(futures::stream::once(async move {
+            second_part_awaited
+                .send(())
+                .expect("the test waits for the second part");
+            std::future::pending().await
+        }))
+        .boxed();
     let mut upload = std::pin::pin!(uploads.stage_owned_stream(&context, body));
     tokio::select! {
-        taken = first_part_taken => taken.expect("the upload takes its first part"),
+        polled = second_part_polled => polled.expect("the upload waits for its second part"),
         _ = &mut upload => panic!("the upload finished without the rest of its body"),
     }
+    let permits = &components.write_permits;
+    assert_eq!(
+        (
+            permits.upload_writes().counts().running,
+            permits.content_writes().counts().running
+        ),
+        (1, 0),
+        "the waiting upload has an upload write permit and no content write permit"
+    );
 
     let written = loonfs_test_support::clock::bounded(
         std::time::Duration::from_secs(30),

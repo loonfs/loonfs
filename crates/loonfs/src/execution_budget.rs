@@ -2,7 +2,7 @@
 
 use crate::metrics::{MetricsRecorder, NoopMetricsRecorder};
 pub(crate) use loonfs_core::BudgetPermit;
-use loonfs_core::Permits;
+use loonfs_core::{Permits, WritePermits};
 use metrics::{AdmissionInstruments, ExecutionBudgetInstruments};
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -84,8 +84,7 @@ struct ExecutionBudgetInner {
     compactions: Arc<Permits>,
     collections: Permits,
     max_compaction_input_bytes: NonZeroUsize,
-    content_writes: Arc<Permits>,
-    upload_writes: Arc<Permits>,
+    write_permits: Arc<WritePermits>,
 }
 
 impl fmt::Debug for ExecutionBudget {
@@ -133,8 +132,8 @@ impl ExecutionBudget {
         let folds = self.inner.folds.counts();
         let compactions = self.inner.compactions.counts();
         let collections = self.inner.collections.counts();
-        let content_writes = self.inner.content_writes.counts();
-        let upload_writes = self.inner.upload_writes.counts();
+        let content_writes = self.inner.write_permits.content_writes().counts();
+        let upload_writes = self.inner.write_permits.upload_writes().counts();
         ExecutionBudgetStats {
             admitted_requests: admitted.requests,
             admitted_bytes: admitted.bytes,
@@ -157,12 +156,8 @@ impl ExecutionBudget {
         }
     }
 
-    pub(crate) fn content_writes(&self) -> Arc<Permits> {
-        Arc::clone(&self.inner.content_writes)
-    }
-
-    pub(crate) fn upload_writes(&self) -> Arc<Permits> {
-        Arc::clone(&self.inner.upload_writes)
+    pub(crate) fn write_permits(&self) -> Arc<WritePermits> {
+        Arc::clone(&self.inner.write_permits)
     }
 
     /// Charges one admitted publication request to the totals. A request
@@ -391,8 +386,8 @@ impl ExecutionBudgetBuilder {
     /// Sets the maximum number of the engine's own content object writes
     /// run at once. Folds, validation, merges, and direct downloads take a
     /// permit for each content object they write, until the write finishes.
-    /// An upload takes its permit from
-    /// [`Self::max_concurrent_upload_writes`] instead. Defaults to
+    /// Uploads aren't counted by this limit, so a caller that set it to bound
+    /// uploads also sets [`Self::max_concurrent_upload_writes`]. Defaults to
     /// [`DEFAULT_MAX_CONCURRENT_CONTENT_WRITES`].
     pub fn max_concurrent_content_writes(mut self, limit: NonZeroUsize) -> Self {
         self.max_concurrent_content_writes = limit;
@@ -402,10 +397,10 @@ impl ExecutionBudgetBuilder {
     /// Sets the maximum number of uploads that write their content at once.
     /// Staging a caller's bytes, for an embedded caller or into a proxied
     /// upload session, takes a permit until the write finishes, and a
-    /// streamed upload keeps its permit while the caller sends the body.
-    /// These permits are separate from
-    /// [`Self::max_concurrent_content_writes`], so slow callers never keep a
-    /// fold or a commit waiting for a content write. Defaults to
+    /// streamed upload keeps its permit while it waits for the caller's
+    /// body. These permits are separate from
+    /// [`Self::max_concurrent_content_writes`], so an upload that waits for
+    /// its caller's body takes no content write permit. Defaults to
     /// [`DEFAULT_MAX_CONCURRENT_UPLOAD_WRITES`].
     pub fn max_concurrent_upload_writes(mut self, limit: NonZeroUsize) -> Self {
         self.max_concurrent_upload_writes = limit;
@@ -455,13 +450,9 @@ impl ExecutionBudgetBuilder {
                 )),
                 collections: Permits::new(self.max_concurrent_collections, Some(collections)),
                 max_compaction_input_bytes: self.max_compaction_input_bytes,
-                content_writes: Arc::new(Permits::new(
-                    self.max_concurrent_content_writes,
-                    Some(content_writes),
-                )),
-                upload_writes: Arc::new(Permits::new(
-                    self.max_concurrent_upload_writes,
-                    Some(upload_writes),
+                write_permits: Arc::new(WritePermits::new(
+                    Permits::new(self.max_concurrent_content_writes, Some(content_writes)),
+                    Permits::new(self.max_concurrent_upload_writes, Some(upload_writes)),
                 )),
             }),
         }

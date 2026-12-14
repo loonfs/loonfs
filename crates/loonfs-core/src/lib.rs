@@ -9,7 +9,8 @@
 //! # Example
 //!
 //! A [`NamespaceStore`] contains one namespace's object store with the caches,
-//! clocks, content write permits, and run policy its operations use. Commits
+//! clocks, content and upload write permits, and run policy its operations
+//! use. Commits
 //! are published as candidate batches through
 //! [`publish::NamespaceCommitEngine`]; day-to-day reads and writes should go
 //! through the `loonfs` crate's `LoonFs` runtime and `Namespace` handles,
@@ -29,6 +30,7 @@
 //! use loonfs_core::time::SystemWallClock;
 //! use loonfs_core::{
 //!     CreateNamespaceOptions, MetadataRunPolicy, NamespaceEngine, NamespaceStore, Permits,
+//!     WritePermits,
 //! };
 //! use loonfs_objectstore::local_fs_store::LocalFsStore;
 //! use loonfs_types::StdMonotonicTimer;
@@ -52,13 +54,9 @@
 //!     )),
 //!     Arc::new(SystemWallClock),
 //!     Arc::new(StdMonotonicTimer::default()),
-//!     Arc::new(Permits::new(
-//!         NonZeroUsize::new(32).expect("a nonzero limit"),
-//!         None,
-//!     )),
-//!     Arc::new(Permits::new(
-//!         NonZeroUsize::new(32).expect("a nonzero limit"),
-//!         None,
+//!     Arc::new(WritePermits::new(
+//!         Permits::new(NonZeroUsize::new(32).expect("a nonzero limit"), None),
+//!         Permits::new(NonZeroUsize::new(32).expect("a nonzero limit"), None),
 //!     )),
 //!     MetadataRunPolicy::default(),
 //!     DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,
@@ -256,7 +254,9 @@ pub use path::read::{
     CurrentFile, CurrentFileState, DirectDownloadByInodeTarget, DirectDownloadTarget, FileBytes,
     FileRevisionsPage, ObjectRange, RetainedRevisionsPage, RetainedRevisionsPageCursor,
 };
-pub use permits::{BudgetPermit, OwnedBudgetPermit, PermitCounts, PermitObserver, Permits};
+pub use permits::{
+    BudgetPermit, OwnedBudgetPermit, PermitCounts, PermitObserver, Permits, WritePermits,
+};
 pub use phase::Phase;
 pub use pool_store::PoolStore;
 pub use segment::{MetadataFamilyGroup, MetadataRunPolicy};

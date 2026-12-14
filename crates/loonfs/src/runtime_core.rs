@@ -375,8 +375,7 @@ impl RuntimeCore {
             Arc::clone(&self.inner.object_cache),
             Arc::clone(&self.inner.wall_clock),
             Arc::clone(&self.inner.timer),
-            self.inner.execution_budget.content_writes(),
-            self.inner.execution_budget.upload_writes(),
+            self.inner.execution_budget.write_permits(),
             self.inner.run_policy,
             self.inner
                 .config
@@ -400,8 +399,7 @@ impl RuntimeCore {
             Arc::clone(&self.inner.object_cache),
             Arc::clone(&self.inner.wall_clock),
             Arc::clone(&self.inner.timer),
-            self.inner.execution_budget.content_writes(),
-            self.inner.execution_budget.upload_writes(),
+            self.inner.execution_budget.write_permits(),
             self.inner.run_policy,
             self.inner
                 .config

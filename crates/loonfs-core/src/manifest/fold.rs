@@ -88,7 +88,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 let layouts = &layouts;
                 async move {
                     let Some(layout) = fold_chain_content(
-                        ContentWrites::new(&self.store, &self.content_writes, head),
+                        ContentWrites::new(&self.store, self.write_permits.content_writes(), head),
                         &view,
                         &content,
                         pieces,
