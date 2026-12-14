@@ -18,8 +18,7 @@ use crate::namespace::read_anchor::project_anchor_tail;
 use crate::namespace::store::NamespaceStore;
 use crate::pool_store::PoolStore;
 use crate::time::{Observation, OperationClock};
-use futures::stream::FuturesOrdered;
-use futures::{StreamExt, TryStreamExt};
+use futures::{future, TryStreamExt};
 use loonfs_objectstore::keys::{metadata_segment_object_key, pool_members_prefix};
 use loonfs_objectstore::layout::{parse_object_key, DurableObjectFamily};
 use loonfs_objectstore::ObjectStore;
@@ -176,9 +175,12 @@ impl PoolRoots {
         Ok(roots)
     }
 
-    /// Lists the pool's member list once, and reads the roots of up to
-    /// [`POOL_MEMBER_READS_IN_FLIGHT`] listed members at once as the listing
-    /// yields their entries.
+    /// Lists the pool's member list once, and reads the roots of the listed
+    /// members in batches of [`POOL_MEMBER_READS_IN_FLIGHT`]. A batch's reads
+    /// all finish before the listing is read further, because a member read
+    /// that nothing polls while the listing waits for its next page can keep
+    /// something that the listing needs, such as the store client's
+    /// credentials while that read refreshes them.
     ///
     /// The collection reads each member once, and charges each root to its
     /// budget as the root arrives, whichever member's read it arrives from.
@@ -201,10 +203,10 @@ impl PoolRoots {
             content_ids: &mut self.content_ids,
             layout_segments: &mut self.layout_segments,
         });
-        let mut in_flight = FuturesOrdered::new();
         let mut listing_done = false;
-        loop {
-            while !listing_done && in_flight.len() < POOL_MEMBER_READS_IN_FLIGHT {
+        while !listing_done {
+            let mut batch = Vec::with_capacity(POOL_MEMBER_READS_IN_FLIGHT);
+            while batch.len() < POOL_MEMBER_READS_IN_FLIGHT {
                 let Some(entry) = entries
                     .try_next()
                     .await
@@ -232,37 +234,38 @@ impl PoolRoots {
                 let member = pool.member(member_id.clone());
                 let pool_id = pool.pool_id.clone();
                 let roots = &roots;
-                in_flight.push_back(async move {
+                batch.push(async move {
                     let result = load_member_roots(&member, &pool_id, now_ms, roots).await;
                     (member_id, result)
                 });
             }
-            let Some((member_id, result)) = in_flight.next().await else {
-                break;
-            };
-            match result {
-                Ok(Some(status)) => self.members.insert(member_id, status)?,
-                Ok(None) => {}
-                Err(error @ CoreError::LiveSetExceedsCollectionMemory { .. }) => return Err(error),
-                // Another process can collect a member while this collection
-                // reads it, so an object that the read needs can be gone.
-                Err(error) => {
-                    tracing::warn!(
-                        pool_id = %pool.pool_id,
-                        namespace_id = %member_id,
-                        error = %error,
-                        "a pool member's roots couldn't be read; skipping the pool's content sweep"
-                    );
-                    self.member_read.outcome = MemberReadOutcome::UnreadableMember;
+            for (member_id, result) in future::join_all(batch).await {
+                match result {
+                    Ok(Some(status)) => self.members.insert(member_id, status)?,
+                    Ok(None) => {}
+                    Err(error @ CoreError::LiveSetExceedsCollectionMemory { .. }) => {
+                        return Err(error)
+                    }
+                    // Another process can collect a member while this collection
+                    // reads it, so an object that the read needs can be gone.
+                    Err(error) => {
+                        tracing::warn!(
+                            pool_id = %pool.pool_id,
+                            namespace_id = %member_id,
+                            error = %error,
+                            "a pool member's roots couldn't be read; skipping the pool's content sweep"
+                        );
+                        self.member_read.outcome = MemberReadOutcome::UnreadableMember;
+                        return Ok(());
+                    }
+                }
+                self.member_read.members_read += 1;
+                // A member read that ends after the budget is as late as one that
+                // starts after it.
+                if clock.elapsed_ms() > POOL_ROOTS_READ_BUDGET_MS {
+                    self.member_read.outcome = MemberReadOutcome::BudgetExceeded;
                     return Ok(());
                 }
-            }
-            self.member_read.members_read += 1;
-            // A member read that ends after the budget is as late as one that
-            // starts after it.
-            if clock.elapsed_ms() > POOL_ROOTS_READ_BUDGET_MS {
-                self.member_read.outcome = MemberReadOutcome::BudgetExceeded;
-                return Ok(());
             }
         }
         Ok(())

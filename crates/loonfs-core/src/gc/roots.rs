@@ -8,8 +8,8 @@ use crate::limits::GC_GRACE_WINDOW_MS;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::store::NamespaceStore;
 use crate::snapshot::record::snapshot_record_key_ids;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::stream::{self, BoxStream, TryChunksError};
+use futures::{future, StreamExt, TryStreamExt};
 use loonfs_objectstore::keys::{metadata_manifest_object, snapshot_prefix};
 use loonfs_objectstore::layout::{parse_object_key, DurableObjectFamily};
 use loonfs_objectstore::{ListedObject, ObjectStore};
@@ -175,9 +175,10 @@ impl<'a, S: ObjectStore> NamespaceRoots<'a, S> {
     }
 
     /// Lists the namespace's snapshots and loads the manifest that each
-    /// snapshot keeps, with up to `STORE_READS_IN_FLIGHT` snapshots read at
-    /// once, in listing order. The manifest number is part of the snapshot
-    /// key, so the listing reads no snapshot record to find it.
+    /// snapshot keeps, in batches of `STORE_READS_IN_FLIGHT` listed snapshots,
+    /// and returns the snapshots in listing order. The manifest number is part
+    /// of the snapshot key, so the listing reads no snapshot record to find
+    /// it.
     ///
     /// The first listed snapshot of a manifest number other than the newest
     /// manifest's loads that manifest, and later snapshots of the same
@@ -187,6 +188,13 @@ impl<'a, S: ObjectStore> NamespaceRoots<'a, S> {
     /// snapshot whose manifest is missing is checked on its own (see
     /// [`Self::missing_manifest`]). Such a snapshot protects nothing, or the
     /// stream ends with a corruption error.
+    ///
+    /// A batch's manifest loads all finish before the stream reads the record
+    /// of a snapshot whose manifest is missing, and before it returns the
+    /// batch's first snapshot. A load that nothing polls can keep something
+    /// that another read needs, such as the store client's credentials while
+    /// that load refreshes them, so the stream never keeps a started load
+    /// while the stream or its caller awaits another read.
     pub(super) fn snapshots(&self) -> BoxStream<'_, Result<ListedSnapshotKey>> {
         let namespace = self.namespace;
         let prefix = snapshot_prefix(&namespace.namespace_id);
@@ -214,9 +222,14 @@ impl<'a, S: ObjectStore> NamespaceRoots<'a, S> {
                     Ok((entry, Some((snapshot_id, loaded))))
                 }
             })
-            // `try_buffered` keeps listing order, so a snapshot that reuses an
-            // earlier snapshot's load arrives after that load's result.
-            .try_buffered(STORE_READS_IN_FLIGHT)
+            // A batch keeps listing order, so a snapshot that reuses an earlier
+            // snapshot's load arrives after that load's result.
+            .try_chunks(STORE_READS_IN_FLIGHT)
+            .map_err(|TryChunksError(_, error)| error)
+            .and_then(|loads| async move {
+                Ok::<_, CoreError>(stream::iter(future::join_all(loads).await))
+            })
+            .try_flatten()
             .and_then(move |(entry, listed)| {
                 let listed = listed.map(|(snapshot_id, loaded)| {
                     let manifest_no = snapshot_id.manifest_no();

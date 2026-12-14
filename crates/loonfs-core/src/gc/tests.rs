@@ -51,6 +51,7 @@ mod initializing;
 mod listings;
 mod many_snapshots;
 mod member_entries;
+mod one_read_at_a_time;
 mod pool_content;
 mod pool_members;
 mod pool_uploads;

@@ -140,8 +140,8 @@ impl LiveSet {
     ///
     /// The collection protects each loaded manifest as the listing returns
     /// it, and drops the loaded manifest before the record read, so the
-    /// listing's window of `STORE_READS_IN_FLIGHT` reads bounds the number of
-    /// loaded manifests in memory.
+    /// listing's batch of `STORE_READS_IN_FLIGHT` snapshots bounds the number
+    /// of loaded manifests in memory.
     async fn load_snapshots<S: ObjectStore>(
         &mut self,
         roots: &NamespaceRoots<'_, S>,

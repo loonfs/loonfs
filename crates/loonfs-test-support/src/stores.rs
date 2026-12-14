@@ -14,6 +14,7 @@ mod memory_store;
 mod metadata_map_store;
 mod namespace_overlap_store;
 mod newer_manifest_store;
+mod one_read_at_a_time_store;
 mod operation;
 mod panic_store;
 mod recording_store;
@@ -40,6 +41,7 @@ pub use namespace_overlap_store::{
 pub use newer_manifest_store::{
     publish_next_manifest, NewerManifestInterceptor, NewerManifestStore,
 };
+pub use one_read_at_a_time_store::{OneReadAtATimeStore, KEYS_PER_PAGE};
 pub use operation::{
     request_lines, sort_head_runs, write_keys, OperationContext, OperationKind, OperationSelector,
     RecordedOperation,

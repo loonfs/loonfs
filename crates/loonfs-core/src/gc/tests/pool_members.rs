@@ -17,7 +17,7 @@ use loonfs_objectstore::keys::{
     upload_session,
 };
 use loonfs_test_support::clock::ManualClock;
-use loonfs_test_support::stores::RecordedOperation;
+use loonfs_test_support::stores::{OneReadAtATimeStore, RecordedOperation, KEYS_PER_PAGE};
 use loonfs_types::format::control::UploadSessionPayload;
 use loonfs_types::format::manifest::{ContentLayoutRecord, MetadataRowFamily};
 use loonfs_types::{
@@ -1148,4 +1148,55 @@ async fn a_collection_reads_more_members_than_it_keeps_in_flight() {
     );
     assert_eq!(report.deleted.content_objects, 0);
     assert!(exists(&store, &unreferenced).await);
+}
+
+/// Checks that a pool's collection finishes when its store runs one read at
+/// a time, and its member list takes more than one listing request.
+///
+/// The member reads wait for the store's slot behind one another. When a
+/// member read finishes, the slot goes to another member's read, so a
+/// collection that requested the member list's next page while it left the
+/// other member reads unpolled would never get the slot. The entries of
+/// namespaces without a manifest make the member list longer than a page.
+#[tokio::test]
+async fn a_collection_lists_members_while_it_reads_earlier_members() {
+    let directory = tempdir().expect("directory");
+    let inner = LocalFsStore::new(directory.path()).expect("store");
+    let names = (0..POOL_MEMBER_READS_IN_FLIGHT + 2)
+        .map(|index| format!("member-{index}"))
+        .collect::<Vec<_>>();
+    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let (pool_id, members) = pool(&inner, &names).await;
+    let mut referenced = Vec::new();
+    for (member, number) in members.iter().zip(1..) {
+        let content_id = numbered_content_id(number);
+        referenced.push(plant(&inner, &pool_id, &content_id).await);
+        publish_layout(&inner, member, &content_id).await;
+    }
+    let stale = (0..KEYS_PER_PAGE)
+        .map(|index| NamespaceId::parse(format!("pending-{index}")).expect("namespace"))
+        .collect::<Vec<_>>();
+    for namespace_id in &stale {
+        crate::test_support::write_member_entry(&inner, &pool_id, namespace_id).await;
+    }
+    let unreferenced = plant(&inner, &pool_id, &ContentId::generate()).await;
+    let aged = aged_context(&inner, &members).await;
+    let store = OneReadAtATimeStore::new(&inner);
+
+    let report = loonfs_test_support::clock::bounded(
+        std::time::Duration::from_secs(20),
+        crate::test_support::pool_store(&store, &pool_id).gc(None, &aged.clock()),
+    )
+    .await
+    .expect("the collection finishes")
+    .expect("pool collection");
+    assert_eq!(report.skipped, []);
+    assert_eq!(report.deleted.content_objects, 1);
+    assert!(!exists(&inner, &unreferenced).await);
+    for key in &referenced {
+        assert!(exists(&inner, key).await, "`{key}`");
+    }
+    for namespace_id in &stale {
+        assert!(!exists(&inner, &pool_member(&pool_id, namespace_id)).await);
+    }
 }
