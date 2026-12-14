@@ -197,7 +197,8 @@ impl Namespace<Writable> {
     /// of its position means that another process claimed the namespace,
     /// and the check returns `writer_fenced`. When a manifest that another
     /// writer published is in the way of the put, the call returns
-    /// `writer_fenced` too. A close, a fence or the runtime's shutdown ends
+    /// `writer_fenced` too. Once the namespace is retired, both return
+    /// `namespace_deleted` instead. A close, a fence or the runtime's shutdown ends
     /// the output HEADs and the wait for the lane at once, and the call
     /// returns the session's refusal (`writer_session_closed`,
     /// `writer_fenced` or `shutting_down`), as it does when the session is
