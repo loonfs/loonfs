@@ -176,11 +176,11 @@ impl PoolRoots {
     }
 
     /// Lists the pool's member list once, and reads the roots of the listed
-    /// members in batches of [`POOL_MEMBER_READS_IN_FLIGHT`]. A batch's reads
-    /// all finish before the listing is read further, because a member read
-    /// that nothing polls while the listing waits for its next page can keep
-    /// something that the listing needs, such as the store client's
-    /// credentials while that read refreshes them.
+    /// members in batches of at most [`POOL_MEMBER_READS_IN_FLIGHT`]. A
+    /// batch's reads all finish before the listing is read further, because
+    /// a member read that nothing polls while the listing waits for its next
+    /// page can keep something that the listing needs, such as the store
+    /// client's credentials while that read refreshes them.
     ///
     /// The collection reads each member once, and charges each root to its
     /// budget as the root arrives, whichever member's read it arrives from.

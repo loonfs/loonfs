@@ -1159,7 +1159,7 @@ async fn a_collection_reads_more_members_than_it_keeps_in_flight() {
 /// other member reads unpolled would never get the slot. The entries of
 /// namespaces without a manifest make the member list longer than a page.
 #[tokio::test]
-async fn a_collection_lists_members_while_it_reads_earlier_members() {
+async fn a_collection_finishes_a_batch_of_member_reads_before_it_lists_more_members() {
     let directory = tempdir().expect("directory");
     let inner = LocalFsStore::new(directory.path()).expect("store");
     let names = (0..POOL_MEMBER_READS_IN_FLIGHT + 2)

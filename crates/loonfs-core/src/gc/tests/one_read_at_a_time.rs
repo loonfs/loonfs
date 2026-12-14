@@ -1,6 +1,6 @@
-//! Collections through a store that runs one read at a time, which never
-//! finish if a collection awaits a read while a read that it started waits
-//! unpolled.
+//! Tests of collections through a store that runs one read at a time. Such
+//! a collection never finishes if it awaits one read while another read that
+//! it started waits unpolled.
 
 use super::*;
 use loonfs_objectstore::keys::snapshot_record;
@@ -17,7 +17,7 @@ use std::time::Duration;
 /// read the first snapshot's record while it left the second load unpolled
 /// would never get the slot.
 #[tokio::test]
-async fn a_collection_reads_a_snapshot_record_while_it_loads_a_later_snapshots_manifest() {
+async fn a_collection_finishes_its_manifest_loads_before_it_reads_a_snapshot_record() {
     let directory = tempdir().expect("directory");
     let inner = LocalFsStore::new(directory.path()).expect("store");
     let namespace_id = NamespaceId::parse("missing-then-loaded").expect("namespace");
@@ -68,19 +68,19 @@ async fn a_collection_reads_a_snapshot_record_while_it_loads_a_later_snapshots_m
 }
 
 /// Checks that a collection finishes when its store runs one read at a time,
-/// and its window of snapshot record reads fills while it loads a later
-/// snapshot's manifest.
+/// and its window of snapshot record reads is full while a later snapshot's
+/// manifest is still to be loaded.
 ///
-/// The first `STORE_READS_IN_FLIGHT - 1` listed snapshots keep one manifest,
-/// so only the first of them loads it, and the next two snapshots each keep
-/// a manifest of their own. The first two manifest loads start together, and
-/// the record reads of the earlier snapshots start after the third load is
-/// waiting for the slot, so the slot goes to the third load when the second
-/// load finishes, and the second snapshot of its own manifest fills the
-/// window of record reads. A collection that stopped polling the third load
-/// while that window was full would never get the slot for a record read.
+/// The first `STORE_READS_IN_FLIGHT - 1` listed snapshots are snapshots of
+/// one manifest, so only the first of them loads it, and the next two
+/// snapshots are each a snapshot of a different manifest. The first batch of
+/// `STORE_READS_IN_FLIGHT` snapshots loads two manifests and then fills the
+/// window of record reads, and the last snapshot's manifest is loaded in the
+/// next batch. If the collection started that load while the window was
+/// full, the store's slot could go to the load, which nothing would poll, so
+/// no record read would ever get the slot.
 #[tokio::test]
-async fn a_collection_loads_a_snapshots_manifest_while_its_window_of_record_reads_is_full() {
+async fn a_collection_loads_no_manifest_while_its_window_of_record_reads_is_full() {
     let directory = tempdir().expect("directory");
     let inner = LocalFsStore::new(directory.path()).expect("store");
     let namespace_id = NamespaceId::parse("full-window").expect("namespace");

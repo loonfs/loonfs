@@ -13,16 +13,17 @@ use tokio::sync::Semaphore;
 pub const KEYS_PER_PAGE: usize = 32;
 
 /// Forwards every operation to `inner`, and runs each GET and each listing
-/// request through one slot of a fair semaphore.
+/// request through the single slot of a fair semaphore.
 ///
 /// A listing makes one request for each page of [`KEYS_PER_PAGE`] keys. A
 /// GET or a listing request keeps the slot from the moment it gets the slot
 /// until it finishes or its caller drops it. When a request finishes, the
 /// semaphore hands the slot to the request that has waited longest, whether
 /// or not anything polls that request. So a caller that awaits one request
-/// while a request that it started waits unpolled never finishes, the way a
-/// provider request can wait behind a started request that keeps the store
-/// client's credential refresh.
+/// while another request that it started waits unpolled can wait forever. A
+/// store client can hang the same way when a started request that nothing
+/// polls is refreshing the client's credentials, and other requests wait for
+/// that refresh.
 #[derive(Debug)]
 pub struct OneReadAtATimeStore<S> {
     inner: S,
@@ -39,7 +40,8 @@ impl<S> OneReadAtATimeStore<S> {
     }
 }
 
-/// Waits for the slot, keeps it across one wait, and returns it.
+/// Waits for the slot, yields once to the runtime while it has the slot, and
+/// returns the slot.
 async fn take_slot(slot: &Semaphore) -> tokio::sync::SemaphorePermit<'_> {
     let permit = slot.acquire().await.expect("the slot is never closed");
     tokio::task::yield_now().await;
