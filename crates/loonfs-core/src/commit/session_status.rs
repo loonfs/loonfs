@@ -209,7 +209,8 @@ impl LockedWriterSessionStatus<'_> {
 
     /// Ends the session with `ended`, a fence, a deleted namespace or an
     /// ended epoch, after it drops the namespace's cached head, so every task
-    /// that sees the end reads the namespace from the store.
+    /// that sees the end finds no head cached before the end. (A later read
+    /// can cache a new one.)
     fn end(&mut self, ended: WriterSessionStatus) {
         self.drop_cached_head();
         self.set(ended);
