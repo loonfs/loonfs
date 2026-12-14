@@ -224,15 +224,10 @@ impl RuntimeCore {
                 self.inner.instruments.read_head(ReadHeadSource::Eventual);
                 return build(head.basis(), None);
             }
-            let source = match self.inner.head_and_wal_tail_cache.get_head(namespace_id) {
-                Some(_) => ReadHeadSource::Refreshed,
-                None => ReadHeadSource::Loaded,
-            };
             if let Some(head) = self
                 .load_head_without_position(namespace_id, max_staleness_ms)
                 .await?
             {
-                self.inner.instruments.read_head(source);
                 return build(head.basis(), None);
             }
         }
@@ -267,9 +262,17 @@ impl RuntimeCore {
         if positioned {
             return Ok(None);
         }
-        self.load_namespace_head_cached(namespace_id, max_staleness_ms)
-            .await
-            .map(Some)
+        // The source is read once the read has the gate, because a turn that
+        // the read waited for can drop the cached head.
+        let source = match self.inner.head_and_wal_tail_cache.get_head(namespace_id) {
+            Some(_) => ReadHeadSource::Refreshed,
+            None => ReadHeadSource::Loaded,
+        };
+        let head = self
+            .load_namespace_head_cached(namespace_id, max_staleness_ms)
+            .await?;
+        self.inner.instruments.read_head(source);
+        Ok(Some(head))
     }
 
     /// Returns the namespace's head gate, which orders the reads that load
