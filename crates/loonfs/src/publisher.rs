@@ -552,11 +552,11 @@ impl NamespacePublisher {
     /// only for its look at the slot and its load, and nothing that runs
     /// under the engine reads a namespace through the read cache. Under the
     /// engine a turn waits for the store, short synchronous locks, a
-    /// content-write permit, the SSD cache's read permits, and another task's
-    /// segment-block load. No holder of those waits for the gate or for a
-    /// caller: an upload, which waits for its caller's body, takes its permit
-    /// from the upload pool (see [`WritePermits`](loonfs_core::WritePermits)).
-    /// So no wait under the gate closes a cycle.
+    /// content-write permit and the SSD cache's read permits, none of whose
+    /// holders waits for a caller, because an upload takes its permit from
+    /// the upload pool (see [`WritePermits`](loonfs_core::WritePermits)). A
+    /// turn can also join another task's load of a manifest, a segment block
+    /// or a head, and such a load finishes only while its owner polls it.
     pub(super) async fn lock_engine(&self) -> LockedEngine<'_> {
         let gate = self.head_gate.write().await;
         let status = self.lane.session_status().lock();
