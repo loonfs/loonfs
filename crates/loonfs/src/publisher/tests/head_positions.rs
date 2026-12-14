@@ -285,7 +285,7 @@ async fn a_turn_that_stores_a_position_drops_an_older_cached_head() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let publisher = namespace.session().publisher.clone();
     let cache = writer.core.head_and_wal_tail_cache();
-    assert!(publisher.read_position.clear(), "the slot had a position");
+    assert!(publisher.read_position.end_as_cached_head(), "the slot had a position");
     let older = cache.get_head(&namespace_id).expect("the position's head");
     let committed = namespace
         .commit_candidate(CommitCandidate::new(create_directory_request(
@@ -344,7 +344,7 @@ async fn a_turn_that_finds_the_slot_empty_loads_the_position_again() {
     ));
     let (writer, namespace) = published_namespace(store.clone() as SharedStore).await;
     let publisher = namespace.session().publisher.clone();
-    assert!(publisher.read_position.clear(), "the slot had a position");
+    assert!(publisher.read_position.end_as_cached_head(), "the slot had a position");
     assert!(
         publisher.engine.lock().await.writer_position().is_some(),
         "the engine keeps its copy"

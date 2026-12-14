@@ -123,10 +123,7 @@ impl NamespacePublisher {
         if self.confirms(second.basis).await? {
             return Ok(second.value);
         }
-        Err(CoreError::StoreContention {
-            object_key: format!("{} writer position", self.namespace_id),
-        }
-        .into())
+        Err(crate::runtime_core::position_contention(&self.namespace_id).into())
     }
 
     /// Returns whether a unit's value with `basis` can be returned: a value

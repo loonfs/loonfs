@@ -91,8 +91,9 @@ pub(crate) enum CheckedPosition {
 pub(crate) struct ReadPositionSlot {
     /// The session's namespace.
     namespace_id: NamespaceId,
-    /// The runtime's read cache, where [`Self::clear`] installs the position
-    /// as the namespace's cached head, with the position's tail.
+    /// The runtime's read cache, where [`Self::end_as_cached_head`] installs
+    /// the position as the namespace's cached head, and where the tail of
+    /// every position that leaves the slot goes.
     head_and_wal_tail_cache: Arc<HeadAndWalTailCache>,
     /// The session's status, with the newest manifest that the session's
     /// runtime published.
@@ -227,10 +228,9 @@ impl ReadPositionSlot {
         }
     }
 
-    /// Puts the tail of `removed`, a position that can't follow the
-    /// session's newest published manifest, into the read cache, and drops
-    /// the namespace's cached head, as the engine's release does when it
-    /// finds no position to store.
+    /// Puts the tail of `removed`, a position that the slot discarded, into
+    /// the read cache, and drops the namespace's cached head (see
+    /// [`Self::discard`]).
     fn hand_over_removed(&self, removed: &WriterPosition) {
         self.insert_tail(removed);
         self.head_and_wal_tail_cache
@@ -285,8 +285,11 @@ impl ReadPositionSlot {
         Some(Arc::new(position))
     }
 
-    /// Stores a position that [`Self::prepare`] returned. Only
-    /// [`Self::clear`] removes a position.
+    /// Stores a position that [`Self::prepare`] returned. A position leaves
+    /// the slot at a healthy end of the session (see
+    /// [`Self::end_as_cached_head`]), when it's discarded (see
+    /// [`Self::discard`]), and when it can't follow the session's newest
+    /// published manifest (see [`Self::current`] and [`Self::follow_stored`]).
     pub(crate) fn store(&self, position: Arc<WriterPosition>) {
         *self.lock() = Some(position);
     }
@@ -296,9 +299,9 @@ impl ReadPositionSlot {
         self.lock().is_none()
     }
 
-    /// Removes the position, so reads take the namespace's cached head until
-    /// the engine's next release stores one again, and returns whether the
-    /// slot had a position.
+    /// Removes the position at a healthy end of the session, when the
+    /// session leaves the table, so reads take the namespace's cached head,
+    /// and returns whether the slot had a position.
     ///
     /// The position becomes the namespace's cached head first, with both
     /// checks at the position's last successor check, because that check
@@ -319,12 +322,10 @@ impl ReadPositionSlot {
     /// from that head takes the tail without replaying the WAL. A tail under
     /// its key is never wrong (see
     /// [`RuntimeCore::invalidate_namespace_read_cache`]), so the slot hands
-    /// the tail over at every end of a position. After another writer's
-    /// claim, the caller then drops the cached head, and the tail stays
-    /// unused unless a later load finds the same head. A position that can't
-    /// move onto the session's newest published manifest never becomes the
-    /// cached head, because [`Self::current`] removes it first.
-    pub(crate) fn clear(&self) -> bool {
+    /// the tail over at every end of a position. A position that can't move
+    /// onto the session's newest published manifest never becomes the cached
+    /// head, because [`Self::current`] removes it first.
+    pub(crate) fn end_as_cached_head(&self) -> bool {
         let start = self.head_and_wal_tail_cache.start_head(&self.namespace_id);
         let Some(position) = self.current() else {
             return false;
@@ -338,6 +339,21 @@ impl ReadPositionSlot {
         true
     }
 
+    /// Removes the position that the engine no longer has, after a change
+    /// that the engine can't follow or a panic, and installs nothing: the
+    /// position's tail goes into the read cache and the namespace's cached
+    /// head is dropped, so the next read loads the namespace by discovery.
+    ///
+    /// A discarded position is never the cached head, because the change
+    /// that discarded it, such as another writer's claim, can make it older
+    /// than the namespace's head.
+    pub(crate) fn discard(&self) {
+        let removed = self.lock().take();
+        if let Some(removed) = removed {
+            self.hand_over_removed(&removed);
+        }
+    }
+
     /// Records `check`, a check that found its manifest the newest, on the
     /// position that the slot has now (see [`Held::merge`]).
     fn record_check<M: HeldManifestForm>(&self, check: &Held<M>) {
@@ -349,6 +365,18 @@ impl ReadPositionSlot {
             return;
         }
         self.replace(&current, Some(Arc::new(updated)));
+    }
+}
+
+/// Returns the error of work that settled on no confirmed writer position of
+/// the namespace in all the attempts it allows: a read that settled on no
+/// head in any of its rounds (see `RuntimeCore::with_current_head`), or a
+/// unit of the session whose position two runs didn't confirm (see
+/// `NamespacePublisher::run_confirmed`). The code is `store_contention`,
+/// which the caller can send again.
+pub(crate) fn position_contention(namespace_id: &NamespaceId) -> CoreError {
+    CoreError::StoreContention {
+        object_key: format!("{namespace_id} writer position"),
     }
 }
 

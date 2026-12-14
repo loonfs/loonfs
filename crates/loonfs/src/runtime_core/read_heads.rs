@@ -9,7 +9,7 @@
 //! cached head keeps the namespace's head gate shared, so the load waits for
 //! a turn of the writer session in flight and the turn waits for the load.
 
-use super::{CheckedPosition, RuntimeCore};
+use super::{position_contention, CheckedPosition, RuntimeCore};
 use crate::metrics::ReadHeadSource;
 use crate::pinned_read::PinnedRead;
 use crate::trace::phase_span;
@@ -232,7 +232,7 @@ impl RuntimeCore {
                 return build(head.basis(), None);
             }
         }
-        Err(position_contention(namespace_id))
+        Err(position_contention(namespace_id).into())
     }
 
     /// Loads or refreshes the namespace's cached head as
@@ -247,9 +247,8 @@ impl RuntimeCore {
     /// position appears while the load is in flight, and a read that waited
     /// for such a turn finds its position and starts from it. The look at the
     /// slot is [`ReadPositionSlot::current`](super::ReadPositionSlot::current),
-    /// which never waits, because a check of the position can wait for the
-    /// session's engine, and a turn that has the engine can wait for the
-    /// gate. The read releases the gate once the load has installed its head,
+    /// which never waits, because a check of the position can settle it,
+    /// which waits for the gate exclusively. The read releases the gate once the load has installed its head,
     /// before it reads from the head. A read-only runtime has no sessions and
     /// no gate.
     async fn load_head_without_position(
@@ -450,7 +449,8 @@ impl RuntimeCore {
     /// replaced or recreated, a fence adds no rows, and a read inserts only
     /// a tail it read from the store or extended with WAL objects it read. The tail
     /// that a writer session's position ends with (see
-    /// [`ReadPositionSlot::clear`]) is the tail of a head that the session
+    /// [`ReadPositionSlot::end_as_cached_head`] and
+    /// [`ReadPositionSlot::discard`]) is the tail of a head that the session
     /// wrote. A tail whose key the confirmed head no longer uses is never
     /// wrong, only unused, and recency evicts it.
     pub(crate) fn invalidate_namespace_read_cache(&self, namespace_id: &NamespaceId) {
@@ -459,15 +459,6 @@ impl RuntimeCore {
             .head_and_wal_tail_cache
             .invalidate_head(namespace_id);
     }
-}
-
-/// Returns the error of a read that settled on no head in any of its rounds:
-/// `store_contention`, which the caller can send again.
-fn position_contention(namespace_id: &NamespaceId) -> Error {
-    CoreError::StoreContention {
-        object_key: format!("{namespace_id} writer position"),
-    }
-    .into()
 }
 
 /// Returns the head that a load observed at `observed` read, with the

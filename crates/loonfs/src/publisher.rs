@@ -99,8 +99,8 @@ struct PublisherContext {
 /// namespace's writer session.
 ///
 /// The session's locks are taken in one order: the namespace's fold lock,
-/// then the publication lane, then the engine, which is the commit queue,
-/// then the namespace's head gate (see [`Self::lock_engine`]). No task takes
+/// then the publication lane, then the namespace's head gate, then the
+/// engine, which is the commit queue (see [`Self::lock_engine`]). No task takes
 /// the lane while it has the engine, so an acquisition, which keeps the lane
 /// and the engine, can't wait for an item of the lane that waits for the
 /// engine.
@@ -180,9 +180,9 @@ struct LockedEngine<'a> {
     publisher: &'a NamespacePublisher,
     /// `None` only while `drop` runs.
     guard: Option<tokio::sync::MutexGuard<'a, NamespaceCommitEngine<SharedObjectStore>>>,
-    /// The namespace's head gate, kept exclusively for the whole turn.
-    /// Fields drop after `drop` runs, so the gate is released after the
-    /// release of the engine has stored the position.
+    /// The namespace's head gate, kept exclusively for the whole turn and
+    /// taken before the engine. Fields drop after `drop` runs, so the gate is
+    /// released after the release of the engine has stored the position.
     _gate: tokio::sync::RwLockWriteGuard<'a, ()>,
 }
 
@@ -451,7 +451,7 @@ impl NamespacePublisher {
         }
         // Reads stop finding the session once it's removed, so its position
         // ends here and becomes the namespace's cached head.
-        self.read_position.clear();
+        self.read_position.end_as_cached_head();
         registry.sessions.remove(&self.namespace_id);
         drop(registry);
         shared.sessions_open.add(-1);
@@ -515,13 +515,14 @@ impl NamespacePublisher {
         )
     }
 
-    /// Waits for the session's engine, and keeps it until the caller drops
-    /// the guard, whose drop stores the engine's position for reads (see
+    /// Waits for the namespace's head gate exclusively and then for the
+    /// session's engine, and keeps both until the caller drops the guard,
+    /// whose drop stores the engine's position for reads (see
     /// [`Self::release_engine`]). Every task that locks the engine goes
-    /// through this guard.
+    /// through this guard, except the synchronous `try_lock` of
+    /// [`Self::follow_published`].
     ///
-    /// The call then waits for the namespace's head gate exclusively, and
-    /// the guard keeps the gate until its release has stored the position,
+    /// The guard keeps the gate until its release has stored the position,
     /// so every turn (an open's claim, a commit unit, a load of the writer
     /// position, a settle, a retention advance and a deletion) has the gate
     /// before its first store request. A read loads the namespace's head
@@ -537,22 +538,32 @@ impl NamespacePublisher {
     /// position that enters an empty slot was always loaded inside the turn
     /// that stores it, after every read's load that came before.
     ///
-    /// The gate is the last lock of the session's order, after the fold
-    /// lock, the permits, the lane and the engine. A task that keeps the
-    /// gate never waits for anything that a task waiting for the gate can
-    /// keep: a read permit (each read keeps one while it waits for the
-    /// gate), a publication permit, a fold permit, the lane or the engine.
-    /// Under the engine it waits for the store, short synchronous locks, and
-    /// the waits that planning and a fold have in any case: a content-write
-    /// permit, the SSD cache's read permits and another task's segment-block
-    /// load. The tasks that keep those wait only for the store or the disk
-    /// and never for the gate, so no wait under the gate closes a cycle. A
-    /// read keeps the gate only for its look at the slot and its load, and
-    /// nothing that runs under the engine reads a namespace through the
-    /// read cache.
+    /// The gate comes before the engine in the session's order: the fold
+    /// lock, the permits, the lane, the gate, the engine. Every turn takes
+    /// the gate first, so a turn that has the gate finds the engine free, or
+    /// held for a moment by `follow_published`, and a call cancelled while
+    /// it waits for the gate holds nothing. (With the engine first, such a
+    /// cancellation unlocked the engine without its release, which skips the
+    /// follow of the newest published manifest that another task's failed
+    /// `try_lock` left to the release.)
+    ///
+    /// A task that keeps the gate doesn't wait for a read permit (each read
+    /// keeps one while it waits for the gate), a publication permit, a fold
+    /// permit or the lane. A read keeps the gate only for its look at the
+    /// slot and its load, and nothing that runs under the engine reads a
+    /// namespace through the read cache. Under the engine a turn waits for
+    /// the store, short synchronous locks, and the waits that planning and a
+    /// fold have in any case: the SSD cache's read permits, another task's
+    /// segment-block load, and a content-write permit. A streamed upload
+    /// (`upload_content_stream`, `stage_owned_stream`) keeps its
+    /// content-write permit while the caller's body streams, so a turn under
+    /// the gate can wait for a caller's stream. A caller's stream that waits
+    /// for a write through the same runtime can deadlock, and so can one that
+    /// waits for a read that needs a load while the session reloads its
+    /// position.
     pub(super) async fn lock_engine(&self) -> LockedEngine<'_> {
-        let mut guard = self.engine.lock().await;
         let gate = self.head_gate.write().await;
+        let mut guard = self.engine.lock().await;
         if self.read_position.is_empty() {
             guard.invalidate_projection();
         }
@@ -641,11 +652,12 @@ impl NamespacePublisher {
     /// drops the namespace's cached head first, because the cached head can
     /// be older than the position, such as a head cached before the open's
     /// claim. While a position is visible nothing installs a cached head:
-    /// reads don't load (see [`HeadPositions::head_gate`]), and the end of a
-    /// position installs the position itself as it removes it (see
-    /// [`ReadPositionSlot::clear`]). So when the position goes away, such as
-    /// at a fence, a read that finds no position finds no head older than
-    /// the position either.
+    /// reads don't load (see [`HeadPositions::head_gate`]), a healthy end of
+    /// the session installs the position itself as it removes it (see
+    /// [`ReadPositionSlot::end_as_cached_head`]), and a discard installs
+    /// nothing (see [`ReadPositionSlot::discard`]). So when the position goes
+    /// away, such as at a fence, a read that finds no position finds no head
+    /// older than the position either.
     pub(super) fn release_engine(
         &self,
         mut engine: tokio::sync::MutexGuard<'_, NamespaceCommitEngine<SharedObjectStore>>,
@@ -669,17 +681,13 @@ impl NamespacePublisher {
             None => {
                 // When the slot had a position, the engine found a change it
                 // can't follow, such as another writer's claim, so the position
-                // that just became the cached head may be out of date. (A put
-                // of either queue that ends while the session has no epoch
-                // drops the cached head itself before its caller hears the
-                // outcome, whether or not the slot had a position, see
-                // `SessionEpoch` in core, and so does every commit batch that
-                // wrote a sequence, see `publish_once`.)
-                if self.read_position.clear() {
-                    self.context
-                        .runtime_core
-                        .invalidate_namespace_read_cache(&self.namespace_id);
-                }
+                // may be out of date, and the slot discards it. (A put of
+                // either queue that ends while the session has no epoch drops
+                // the cached head itself before its caller hears the outcome,
+                // whether or not the slot had a position, see `SessionEpoch`
+                // in core, and so does every commit batch that wrote a
+                // sequence, see `publish_once`.)
+                self.read_position.discard();
             }
         }
         // The engine is unlocked with the session's status locked, after
@@ -748,7 +756,10 @@ impl NamespacePublisher {
     /// unlock of the engine. So either the record comes before the release's
     /// move, which then follows the manifest, or the release comes before
     /// this attempt, which then finds the engine free, or locked by a later
-    /// task, whose release comes after the record.
+    /// task, whose release comes after the record. A task has the engine
+    /// only inside [`Self::lock_engine`]'s guard, which the call builds right
+    /// after it locks the engine, with no wait in between, so every task that
+    /// had the engine runs the release.
     ///
     /// The engine's `try_lock` here doesn't take the namespace's head gate,
     /// because a follow never puts a position into an empty slot: it moves
@@ -786,7 +797,7 @@ impl NamespacePublisher {
     /// puts without the engine locked, which is a fold or a compaction.
     fn drop_view_after_panic(&self, engine: &mut NamespaceCommitEngine<SharedObjectStore>) {
         engine.invalidate_projection();
-        self.read_position.clear();
+        self.read_position.discard();
         self.context
             .runtime_core
             .invalidate_namespace_read_cache(&self.namespace_id);
