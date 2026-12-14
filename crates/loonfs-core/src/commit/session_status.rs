@@ -453,12 +453,14 @@ mod tests {
     }
 
     /// Checks that each end of a session (a fence, a deleted namespace, a
-    /// recorded tombstone and an unknown outcome) has dropped the
-    /// namespace's cached head by the time the status shows the end, and
-    /// that a read's load that started before the end installs nothing
-    /// after it.
+    /// recorded tombstone and an unknown outcome) sets the ended status and
+    /// leaves no cached head when it returns, and that an insert of a head
+    /// that started before the end installs nothing after it. That the drop
+    /// comes before the status shows the end, under the status's lock, is
+    /// the code's order in `LockedWriterSessionStatus::end`; a test can't
+    /// stop the end between the two without a hook in the cache.
     #[test]
-    fn every_end_of_the_session_drops_the_cached_head_first() {
+    fn each_end_of_the_session_leaves_no_cached_head_and_refuses_an_earlier_insert() {
         let checked = Observation::now(Arc::new(ManualClock::new(1_000)));
         let namespace_id = loonfs_test_support::ids::namespace_id("demo");
         let manifest = |status| {
@@ -491,15 +493,30 @@ mod tests {
             deleted_at_ms: 2_000,
         });
         type EndSession<'a> = &'a dyn Fn(&SharedWriterSessionStatus);
-        let ends: [(&str, EndSession<'_>); 4] = [
-            ("a fence", &|status| status.record_session_error(&fence)),
-            ("a deleted namespace", &|status| {
-                status.record_session_error(&deleted)
-            }),
-            ("a tombstone", &|status| status.record(&tombstone)),
-            ("an unknown outcome", &|status| status.settle_put(false)),
+        type Ended = fn(&WriterSessionStatus) -> bool;
+        let ends: [(&str, EndSession<'_>, Ended); 4] = [
+            (
+                "a fence",
+                &|status| status.record_session_error(&fence),
+                |status| matches!(status, WriterSessionStatus::Fenced(_)),
+            ),
+            (
+                "a deleted namespace",
+                &|status| status.record_session_error(&deleted),
+                |status| matches!(status, WriterSessionStatus::NamespaceGone),
+            ),
+            (
+                "a tombstone",
+                &|status| status.record(&tombstone),
+                |status| matches!(status, WriterSessionStatus::NamespaceGone),
+            ),
+            (
+                "an unknown outcome",
+                &|status| status.settle_put(false),
+                |status| matches!(status, WriterSessionStatus::EpochEnded),
+            ),
         ];
-        for (end, end_session) in ends {
+        for (end, end_session, ended) in ends {
             let heads = Arc::new(HeadAndWalTailCache::unshared(1 << 20));
             let status = SharedWriterSessionStatus::new(Arc::clone(&heads), namespace_id.clone());
             status.lock().acquire(
@@ -513,22 +530,23 @@ mod tests {
             heads
                 .start_head(&namespace_id)
                 .install(head(1, 1, &checked));
-            let load = heads.start_head(&namespace_id);
+            assert!(
+                heads.get_head(&namespace_id).is_some(),
+                "the head is cached before {end}"
+            );
+            let insert = heads.start_head(&namespace_id);
 
             end_session(&status);
 
-            assert!(
-                !matches!(*status.lock(), WriterSessionStatus::Acquired { .. }),
-                "{end} ends the session"
-            );
+            assert!(ended(&status.lock()), "the status shows {end}");
             assert!(
                 heads.get_head(&namespace_id).is_none(),
-                "{end} drops the cached head before the end shows"
+                "{end} drops the cached head"
             );
-            load.install(head(2, 1, &checked));
+            insert.install(head(2, 1, &checked));
             assert!(
                 heads.get_head(&namespace_id).is_none(),
-                "a load that started before {end} installs nothing after it"
+                "an insert that started before {end} installs nothing after it"
             );
         }
     }
