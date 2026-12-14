@@ -339,7 +339,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         );
         Ok(PublishMetadataView {
             acquired_writer,
-            content_write_permits: &self.content_writes,
+            content_write_permits: self.write_permits.content_writes(),
             inline_content_threshold_bytes: self.inline_content_threshold_bytes,
             tail_discovered,
             manifest_segments,

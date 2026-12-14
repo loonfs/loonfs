@@ -22,6 +22,12 @@ pub fn content_writes() -> crate::Permits {
     )
 }
 
+/// 32 content write permits and 32 upload write permits with no observer,
+/// for a test whose write limits don't matter.
+pub fn write_permits() -> crate::WritePermits {
+    crate::WritePermits::new(content_writes(), content_writes())
+}
+
 /// Returns `payload` encoded as a manifest that a check at `checked` found
 /// the newest, with no boundary kept, for a test that moves a head onto a
 /// manifest that it builds in memory.
@@ -333,7 +339,8 @@ use std::sync::Arc;
 /// clocks, write permits, and run policy don't matter.
 ///
 /// The components are caches that keep nothing, the system clocks, 32
-/// content write permits, and the default run policy.
+/// content write permits, 32 upload write permits, and the default run
+/// policy.
 pub fn namespace_store<S>(store: S, namespace_id: &NamespaceId) -> NamespaceStore<S> {
     NamespaceStore::new(
         store,
@@ -343,7 +350,7 @@ pub fn namespace_store<S>(store: S, namespace_id: &NamespaceId) -> NamespaceStor
         Arc::new(crate::cache::ObjectCache::unshared(0, 0)),
         Arc::new(crate::time::SystemWallClock),
         std_timer(),
-        Arc::new(content_writes()),
+        Arc::new(write_permits()),
         MetadataRunPolicy::default(),
         crate::limits::DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,
         crate::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,
@@ -361,7 +368,7 @@ pub fn pool_store<S>(store: S, pool_id: &PoolId) -> crate::PoolStore<S> {
         Arc::new(crate::cache::ObjectCache::unshared(0, 0)),
         Arc::new(crate::time::SystemWallClock),
         std_timer(),
-        Arc::new(content_writes()),
+        Arc::new(write_permits()),
         MetadataRunPolicy::default(),
         crate::limits::DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,
         crate::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,

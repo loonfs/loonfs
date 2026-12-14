@@ -364,8 +364,8 @@ impl RuntimeCore {
     }
 
     /// Returns `namespace_id`'s components: this core's store, caches,
-    /// clocks, content write permits, run policy, inline tail limit, and inline
-    /// threshold.
+    /// clocks, content and upload write permits, run policy, inline tail
+    /// limit, and inline threshold.
     pub(crate) fn namespace_store(
         &self,
         namespace_id: &NamespaceId,
@@ -378,7 +378,7 @@ impl RuntimeCore {
             Arc::clone(&self.inner.object_cache),
             Arc::clone(&self.inner.wall_clock),
             Arc::clone(&self.inner.timer),
-            self.inner.execution_budget.content_writes(),
+            self.inner.execution_budget.write_permits(),
             self.inner.run_policy,
             self.inner
                 .config
@@ -392,7 +392,7 @@ impl RuntimeCore {
     }
 
     /// Returns `pool_id`'s components: this core's store, caches, clocks,
-    /// content write permits, run policy, and inline tail limit.
+    /// content and upload write permits, run policy, and inline tail limit.
     pub(crate) fn pool_store(&self, pool_id: &PoolId) -> PoolStore<SharedObjectStore> {
         PoolStore::new(
             Arc::clone(&self.inner.store),
@@ -402,7 +402,7 @@ impl RuntimeCore {
             Arc::clone(&self.inner.object_cache),
             Arc::clone(&self.inner.wall_clock),
             Arc::clone(&self.inner.timer),
-            self.inner.execution_budget.content_writes(),
+            self.inner.execution_budget.write_permits(),
             self.inner.run_policy,
             self.inner
                 .config

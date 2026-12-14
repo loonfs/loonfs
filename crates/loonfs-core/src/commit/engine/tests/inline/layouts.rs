@@ -1401,10 +1401,13 @@ async fn two_chains_in_one_fold_share_one_write_permit() {
     );
     blocked.inner().block_next();
     store.reset();
-    let permits = Arc::new(crate::Permits::new(std::num::NonZeroUsize::MIN, None));
+    let permits = Arc::new(crate::WritePermits::new(
+        crate::Permits::new(std::num::NonZeroUsize::MIN, None),
+        crate::test_support::content_writes(),
+    ));
     let deadline = OperationClock::start(0, Arc::new(StdMonotonicTimer::default()));
     let namespace = crate::NamespaceStore {
-        content_writes: Arc::clone(&permits),
+        write_permits: Arc::clone(&permits),
         ..crate::test_support::namespace_store(&blocked, &namespace_id).folding_to_objects()
     };
     let position = engine.writer_position().expect("the session's position");
@@ -1415,13 +1418,16 @@ async fn two_chains_in_one_fold_share_one_write_permit() {
         _ = &mut fold => panic!("fold finished before the content write"),
     }
     assert!(futures::poll!(&mut fold).is_pending());
-    assert_eq!(permits.counts().running, 1);
+    assert_eq!(permits.content_writes().counts().running, 1);
     assert_eq!(blocked.puts().total, 1);
     blocked.inner().release();
     fold.await.expect("both chains finish");
     assert_eq!(blocked.puts().peak_in_flight, 1);
     assert_eq!(blocked.puts().total, 2);
-    assert_eq!(permits.counts(), crate::PermitCounts::default());
+    assert_eq!(
+        permits.content_writes().counts(),
+        crate::PermitCounts::default()
+    );
     assert_eq!(
         content_operations(&store)
             .iter()

@@ -699,8 +699,19 @@ async fn one_namespace_id_in_two_stores_is_charged_separately() {
 
 #[tokio::test]
 async fn content_write_permits_default_to_32_and_count_what_holds_and_waits() {
-    let budget = ExecutionBudget::default();
-    let permits = budget.content_writes();
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    let budget = ExecutionBudget::builder()
+        .metrics_recorder(recorder.clone())
+        .build();
+    let write_permits = budget.write_permits();
+    let permits = write_permits.content_writes();
+    let content_write_gauges = || {
+        [
+            "loonfs.execution_budget.content_writes_running",
+            "loonfs.execution_budget.content_writes_waiting",
+        ]
+        .map(|name| gauge(&recorder.snapshot(), name, &[]))
+    };
     let held = futures::future::join_all(
         (0..crate::DEFAULT_MAX_CONCURRENT_CONTENT_WRITES.get()).map(|_| permits.acquire()),
     )
@@ -715,19 +726,26 @@ async fn content_write_permits_default_to_32_and_count_what_holds_and_waits() {
             ..ExecutionBudgetStats::default()
         }
     );
+    assert_eq!(content_write_gauges(), [32, 1]);
     drop(held);
     drop(waiting.await);
     assert_eq!(budget.stats(), ExecutionBudgetStats::default());
+    assert_eq!(content_write_gauges(), [0, 0]);
 }
 
+/// Checks that every kind of upload takes an upload write permit from the
+/// budget, whichever runtime that shares the budget stages it, and no content
+/// write permit or publication admission. One embedded upload keeps the one
+/// permit while its put is parked, and an embedded stream and a proxied upload
+/// of each form, from a second runtime, wait for it.
 #[tokio::test]
-async fn content_staging_holds_the_shared_write_permit_without_publication_admission() {
+async fn content_staging_holds_an_upload_write_permit_without_publication_admission() {
     use bytes::Bytes;
     use futures::{stream, StreamExt};
     use loonfs_test_support::stores::ConcurrencyWatchStore;
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let budget = ExecutionBudget::builder()
-        .max_concurrent_content_writes(NonZeroUsize::MIN)
+        .max_concurrent_upload_writes(NonZeroUsize::MIN)
         .metrics_recorder(recorder.clone())
         .build();
     let root = tempdir().expect("directory");
@@ -759,12 +777,21 @@ async fn content_staging_holds_the_shared_write_permit_without_publication_admis
         .await
         .expect("namespace");
     let namespace = runtime.open_namespace(&namespace_id).await.expect("open");
+    let proxied = sharing(&budget).await;
+    let proxied_namespace = proxied.namespace("proxied").await;
+    let bytes_upload = proxied_namespace.create_upload().await.expect("upload");
+    let stream_upload = proxied_namespace.create_upload().await.expect("upload");
     store.inner().block_next();
     let mut writes = std::pin::pin!(async {
         tokio::join!(
             namespace.prepare_content(b"first"),
             namespace
-                .prepare_content_stream(stream::iter([Ok(Bytes::from_static(b"second"))]).boxed())
+                .prepare_content_stream(stream::iter([Ok(Bytes::from_static(b"second"))]).boxed()),
+            proxied_namespace.put_upload_content(&bytes_upload.upload_id, b"third"),
+            proxied_namespace.put_upload_content_stream(
+                &stream_upload.upload_id,
+                stream::iter([Ok(Bytes::from_static(b"fourth"))]).boxed()
+            ),
         )
     });
     tokio::select! {
@@ -772,45 +799,47 @@ async fn content_staging_holds_the_shared_write_permit_without_publication_admis
         _ = &mut writes => panic!("staging finished before writing"),
     }
     bounded(Duration::from_secs(10), async {
-        while budget.stats().content_writes_waiting == 0 {
+        while budget.stats().upload_writes_waiting < 3 {
             assert!(futures::poll!(&mut writes).is_pending());
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the second staging write waits for the permit");
-    let content_write_gauges = || {
+    .expect("the other uploads wait for the permit");
+    let upload_write_gauges = || {
         [
-            "loonfs.execution_budget.content_writes_running",
-            "loonfs.execution_budget.content_writes_waiting",
+            "loonfs.execution_budget.upload_writes_running",
+            "loonfs.execution_budget.upload_writes_waiting",
         ]
         .map(|name| gauge(&recorder.snapshot(), name, &[]))
     };
-    let stats = budget.stats();
     assert_eq!(
-        stats,
+        budget.stats(),
         ExecutionBudgetStats {
-            content_writes_running: 1,
-            content_writes_waiting: 1,
+            upload_writes_running: 1,
+            upload_writes_waiting: 3,
             ..ExecutionBudgetStats::default()
         },
-        "staging holds a content write permit and no publication admission"
+        "staging holds an upload write permit, no content write permit, and no publication admission"
     );
-    assert_eq!(content_write_gauges(), [1, 1]);
+    assert_eq!(upload_write_gauges(), [1, 3]);
     assert_eq!(store.puts().total, 1);
     store.inner().release();
-    let (first, second) = writes.await;
+    let (first, second, third, fourth) = writes.await;
     first.expect("buffered staging");
     second.expect("streamed staging");
+    third.expect("buffered proxied upload");
+    fourth.expect("streamed proxied upload");
     assert_eq!(store.puts().total, 2);
     assert_eq!(store.puts().peak_in_flight, 1);
     let stats = budget.stats();
     assert_eq!(
-        (stats.content_writes_running, stats.content_writes_waiting),
+        (stats.upload_writes_running, stats.upload_writes_waiting),
         (0, 0)
     );
-    assert_eq!(content_write_gauges(), [0, 0]);
+    assert_eq!(upload_write_gauges(), [0, 0]);
     runtime.shutdown().await.expect("shutdown");
+    proxied.runtime.shutdown().await.expect("shutdown");
 }
 
 /// Checks that an explicit garbage collection takes a collection permit:
