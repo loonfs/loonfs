@@ -1,5 +1,6 @@
-//! A store that runs one read at a time, for tests that show a caller never
-//! keeps a started read without polling it.
+//! A store that runs its GETs and listing pages one at a time, and passes
+//! every other operation (HEAD requests included) straight through, for
+//! tests that show a caller never keeps a started read without polling it.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -31,7 +32,7 @@ pub struct OneReadAtATimeStore<S> {
 }
 
 impl<S> OneReadAtATimeStore<S> {
-    /// Runs the reads of `inner` one at a time.
+    /// Runs the GETs and listing pages of `inner` one at a time.
     pub fn new(inner: S) -> Self {
         Self {
             inner,

@@ -3,7 +3,6 @@
 //! it started waits unpolled.
 
 use super::*;
-use loonfs_objectstore::keys::snapshot_record;
 use loonfs_test_support::clock::bounded;
 use loonfs_test_support::stores::OneReadAtATimeStore;
 use std::time::Duration;
@@ -61,9 +60,9 @@ async fn a_collection_finishes_its_manifest_loads_before_it_reads_a_snapshot_rec
     // verified, and the collection deletes it once it's older than the grace
     // window.
     assert_eq!(report.deleted_snapshots_by_owner.user, 1);
-    assert!(!exists(&inner, &snapshot_record(&namespace_id, missing)).await);
+    assert!(!snapshot_record_exists(&inner, &namespace_id, missing).await);
     for kept in &snapshots[1..] {
-        assert!(exists(&inner, &snapshot_record(&namespace_id, kept)).await);
+        assert!(snapshot_record_exists(&inner, &namespace_id, kept).await);
     }
 }
 
@@ -137,10 +136,6 @@ async fn a_collection_loads_no_manifest_while_its_window_of_record_reads_is_full
     .expect("collection");
     assert_eq!(report.deleted_snapshots_by_owner.user, 0);
     for kept in &snapshots {
-        assert!(exists(&inner, &snapshot_record(&namespace_id, kept)).await);
+        assert!(snapshot_record_exists(&inner, &namespace_id, kept).await);
     }
-}
-
-async fn exists<S: ObjectStore>(store: &S, key: &str) -> bool {
-    store.head(key).await.expect("head").is_some()
 }
