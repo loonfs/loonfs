@@ -10,6 +10,7 @@ use super::{
 use crate::codec::{is_indexable_text_content, ContentValue, MAX_INDEX_GRAMS_FILE_BYTES};
 use crate::reads::effective_batch_size;
 use crate::Result;
+use futures::future;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use loonfs::{CurrentFile, CurrentFileState};
 use loonfs_objectstore::ObjectStore;
@@ -375,7 +376,7 @@ pub(super) async fn walk_page<S: ObjectStore>(
             .try_buffered(GREP_CONTENT_READS_IN_FLIGHT)
             .boxed();
         while let Some((group, content)) = reads.try_next().await? {
-            if matches.record(&group, content)? {
+            if matches.record(&group, content) {
                 return Ok(matches.page());
             }
         }
@@ -485,11 +486,13 @@ impl PageCandidates {
             };
             values.push(value);
         }
-        self.loaded = stream::iter(values)
-            .map(|value| ValueFiles::load(plan, value))
-            .buffered(GREP_READS_IN_FLIGHT)
-            .collect()
-            .await;
+        self.loaded = future::join_all(
+            values
+                .into_iter()
+                .map(|value| ValueFiles::load(plan, value)),
+        )
+        .await
+        .into();
         Ok(())
     }
 
@@ -614,7 +617,7 @@ impl<'plan, 'reads, S: ObjectStore> PageMatches<'plan, 'reads, S> {
 
     /// Records the matches in one group's content for each of its files, and
     /// returns whether the page filled before the group's last match.
-    fn record(&mut self, group: &ValueGroup, content: GroupContent) -> Result<bool> {
+    fn record(&mut self, group: &ValueGroup, content: GroupContent) -> bool {
         let last = &group
             .files
             .last()
@@ -625,7 +628,7 @@ impl<'plan, 'reads, S: ObjectStore> PageMatches<'plan, 'reads, S> {
                 self.advance(GrepResume::AfterFile {
                     position: last.clone(),
                 });
-                return Ok(false);
+                return false;
             }
             GroupContent::Fetched(content) => content,
         };
@@ -633,7 +636,7 @@ impl<'plan, 'reads, S: ObjectStore> PageMatches<'plan, 'reads, S> {
             self.advance(GrepResume::AfterFile {
                 position: last.clone(),
             });
-            return Ok(false);
+            return false;
         }
         let found = line_matches(&content, &self.plan.pattern);
         for file in &group.files {
@@ -647,7 +650,7 @@ impl<'plan, 'reads, S: ObjectStore> PageMatches<'plan, 'reads, S> {
                 }
                 if self.matches.len() == self.limit {
                     self.truncate();
-                    return Ok(true);
+                    return true;
                 }
                 self.advance(GrepResume::InFile {
                     position: file.position.clone(),
@@ -667,7 +670,7 @@ impl<'plan, 'reads, S: ObjectStore> PageMatches<'plan, 'reads, S> {
                 position: file.position.clone(),
             });
         }
-        Ok(false)
+        false
     }
 
     fn advance(&mut self, position: GrepResume) {
