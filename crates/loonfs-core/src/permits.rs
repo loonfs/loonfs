@@ -1,5 +1,6 @@
-//! Permits for one kind of work, and the counts of the work that has them
-//! or waits for them, and the two kinds of content object writes.
+//! Permits for one kind of work, the counts of the work that has them or
+//! waits for them, and the two pools of permits that content object writes
+//! take.
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -33,10 +34,11 @@ pub struct PermitCounts {
 /// own writes and one for uploads.
 ///
 /// The engine's own writes are a fold's, validation's, a merge's, and a
-/// direct download's. An upload's write stages a caller's bytes, and a
-/// streamed upload keeps its permit while it waits for the caller's body,
-/// so it never takes a permit of the engine's writes. Each pool is built
-/// from [`Permits`] that this value owns, so one pool can't serve as both.
+/// direct download's. An upload's write stages a caller's bytes. Uploads
+/// have a pool of their own because a streamed upload keeps its permit while
+/// it waits for the caller's body, and with one shared pool, uploads waiting
+/// for slow callers could leave the engine's writes waiting for them. This
+/// value owns both [`Permits`], so one pool can't be passed as both.
 #[derive(Debug)]
 pub struct WritePermits {
     content_writes: Permits,

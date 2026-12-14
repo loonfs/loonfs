@@ -888,7 +888,7 @@ Each candidate is written via one put-if-absent assembly to a fresh random [span
 
 Validation and merges build their candidate extents by the same rules, except that they never combine shared base extents. When their reference needs no pending pieces, the candidate is the bytes of the inline extent cut to the reference. A direct download builds its candidate in the same way, and it combines no extent ([Content verification](#45-content-verification)).
 
-Folds, validation, merges, and direct downloads take one permit of `max_concurrent_content_writes` (default 32) for each content object they write, and `STORE_WRITES_IN_FLIGHT` caps concurrency per fold or merge. Staging a caller's upload, embedded or proxied, takes its permit from `max_concurrent_upload_writes` (default 32) instead. Each limit bounds how many writes of its kind run at once. A streamed upload keeps its permit while it waits for the caller's body, so with one shared limit, uploads waiting for slow callers could take every permit and leave a commit that writes content waiting for them.
+Folds, validation, merges, and direct downloads take one permit of `max_concurrent_content_writes` (default 32) for each content object they write, and `STORE_WRITES_IN_FLIGHT` caps concurrency per fold or merge. Staging a caller's upload, embedded or proxied, takes its permit from `max_concurrent_upload_writes` (default 32) instead. Each limit bounds how many writes of its kind run at once. A streamed upload keeps its permit while it waits for the caller's body, so with one shared limit, uploads waiting for slow callers could take every permit and leave a fold or a commit that writes content waiting for them.
 
 ### 7.3 Recovery material and maintenance policy
 

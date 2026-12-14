@@ -386,9 +386,8 @@ impl ExecutionBudgetBuilder {
     /// Sets the maximum number of the engine's own content object writes
     /// run at once. Folds, validation, merges, and direct downloads take a
     /// permit for each content object they write, until the write finishes.
-    /// Uploads aren't counted by this limit, so a caller that set it to bound
-    /// uploads also sets [`Self::max_concurrent_upload_writes`]. Defaults to
-    /// [`DEFAULT_MAX_CONCURRENT_CONTENT_WRITES`].
+    /// Uploads take their permits from [`Self::max_concurrent_upload_writes`]
+    /// instead. Defaults to [`DEFAULT_MAX_CONCURRENT_CONTENT_WRITES`].
     pub fn max_concurrent_content_writes(mut self, limit: NonZeroUsize) -> Self {
         self.max_concurrent_content_writes = limit;
         self
