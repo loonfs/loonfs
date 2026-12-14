@@ -469,9 +469,10 @@ const _: () = assert!(MAX_TAIL_COMMIT_AGE_MS == 42_300_000);
 /// within the publication completion bound of its commit time. A revision
 /// that the commit replaces therefore stays referenced for at least the grace
 /// window minus that bound after the replacement is visible. A view at most
-/// the revalidation bound old, and a direct transfer URL it issued, read
-/// content that was referenced when the view was checked, so the
-/// revalidation bound and the URL's lifetime fit in what is left.
+/// the revalidation bound old, and a direct transfer URL that the view
+/// issued, read content that was referenced when the view was checked, so
+/// the revalidation bound and the URL's lifetime must fit in the grace
+/// window minus the completion bound.
 ///
 /// 25 min completion bound + 20 min revalidation + 15 min URL = 60 min, at
 /// most the 24 h grace window.

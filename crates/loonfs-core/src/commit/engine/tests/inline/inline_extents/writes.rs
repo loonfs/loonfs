@@ -819,7 +819,8 @@ async fn a_batch_planned_longer_ago_than_the_budget_fails_and_succeeds_when_sent
 /// evidence of staged content expires during the first plan, so the batch
 /// plans again. Each plan writes a span object for a fork's append to an
 /// inherited file whose layout is an inline extent, and the store moves the
-/// clock 10 minutes at each content write, so the batch writes two.
+/// clock 10 minutes at each content write. So the second plan ends 20
+/// minutes after the commit time and 10 minutes after that plan started.
 #[tokio::test]
 async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
     use crate::path::write::CommitIntent;

@@ -122,11 +122,12 @@ pub(crate) struct PublicationClock<'a> {
 /// before that check, the batch sends no WAL put, as a fold over its budget
 /// sends no manifest put. A result that stands without the batch keeps its
 /// value, as it does after an expired evidence check: a receipt, a refusal
-/// that admission makes before it plans the candidate, and a refusal planned
-/// before the batch's first accepted candidate. Every other candidate,
-/// including a refusal planned against a view that includes an accepted
-/// candidate, fails with `MetadataPublicationBudgetExceeded`, so the caller
-/// sends those commits again (format spec, "Clock and operation assumptions"). Every plan of the
+/// that admission makes before it plans the candidate, the error of a panic
+/// in the candidate's preparation, and a refusal planned before the batch's
+/// first accepted candidate. Every other candidate, including a refusal
+/// planned against a view that includes an accepted candidate, fails with
+/// `MetadataPublicationBudgetExceeded`, so the caller sends those commits
+/// again (format spec, "Clock and operation assumptions"). Every plan of the
 /// batch starts after the batch's commit time, so the check also bounds the
 /// age of the content objects that a plan writes, which no root refers to
 /// until the put.
@@ -631,13 +632,13 @@ mod tests {
         }
     }
 
-    /// Checks which refusals keep their result when a batch stops at its
-    /// budget check, by the order of the batch. B creates a directory under
-    /// a parent that doesn't exist, which fails whatever A, which creates
-    /// `/a`, does. Before any accepted commit, the batch plans against
-    /// durable state only, so B first keeps `PathNotFound`. After A is
-    /// accepted, B's refusal was planned against a view that includes A,
-    /// so it is treated as depending on the batch and fails with
+    /// Checks, with the two commits in each order, which refusal keeps its
+    /// result when a batch stops at its budget check. B creates
+    /// `/missing/b`, whose parent doesn't exist, so B is refused whatever A
+    /// (which creates `/a`) does. Before any accepted commit, the batch plans
+    /// against durable state only, so when B comes first it keeps
+    /// `PathNotFound`. When A comes first, B's refusal was planned against a
+    /// view that includes A, so it depends on the batch and fails with
     /// `MetadataPublicationBudgetExceeded`, as A does.
     #[tokio::test]
     async fn a_refusal_after_an_accepted_commit_fails_when_the_batch_stops() {
