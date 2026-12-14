@@ -7,7 +7,7 @@ use super::candidates::{
 };
 use super::engine::{CommitCandidate, RecordedCommit};
 use super::publish_view::PublishMetadataView;
-use super::session_epoch::SessionEpoch;
+use super::session_status::SharedWriterSessionStatus;
 use super::unit_report::stands_without_confirmation;
 use super::wal_payload_from_commit_plan;
 use crate::error::{CoreError, Result};
@@ -45,7 +45,7 @@ pub(crate) enum PublishViewEffect {
     /// account for, such as a WAL put that failed or whose outcome is
     /// unknown, so that projection must be dropped. A put whose outcome is
     /// unknown also ended the session's epoch (see
-    /// [`SessionEpoch::send_put`]).
+    /// [`SharedWriterSessionStatus::send_put`]).
     Invalidated,
     Advanced {
         body: WalObjectBody,
@@ -97,7 +97,8 @@ pub(crate) struct PublicationClock<'a> {
 }
 
 /// Plans `candidates` against `view`, and publishes the accepted ones in one
-/// WAL object, which it sends through `epoch` (see [`SessionEpoch::send_put`]).
+/// WAL object, which it sends as `session`'s writer (see
+/// [`SharedWriterSessionStatus::send_put`]).
 ///
 /// Content evidence ages while the batch plans, so the batch checks the
 /// evidence of every accepted candidate again right before the put. When a
@@ -118,7 +119,7 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
     candidates: &[CommitCandidate],
     view: &PublishMetadataView<'_, S>,
     clock: PublicationClock<'_>,
-    epoch: &SessionEpoch<'_>,
+    session: &SharedWriterSessionStatus,
 ) -> PublishBatchReport {
     // The publisher puts a merge in a batch of its own, so the WAL object's
     // size bound applies to the merge alone, and no other commit shares a
@@ -163,7 +164,9 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
             }
             continue;
         }
-        let published = epoch.send_put(publish_wal_object(view.store(), &wal)).await;
+        let published = session
+            .send_put(publish_wal_object(view.store(), &wal))
+            .await;
         if let Err(error) = published {
             let mut report = abort_batch(slots, &error);
             report.effect = PublishViewEffect::Invalidated;
@@ -488,10 +491,7 @@ mod tests {
                 batch: &batch,
                 attempt,
             },
-            &SessionEpoch::new(
-                &crate::publish::SharedWriterSessionStatus::default(),
-                &namespace,
-            ),
+            &crate::test_support::session_status(),
         )
         .await;
 
@@ -557,10 +557,7 @@ mod tests {
                 batch: &batch,
                 attempt: batch.observe(),
             },
-            &SessionEpoch::new(
-                &crate::publish::SharedWriterSessionStatus::default(),
-                &namespace,
-            ),
+            &crate::test_support::session_status(),
         )
         .await;
 

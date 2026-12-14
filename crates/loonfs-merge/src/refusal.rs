@@ -17,10 +17,11 @@ pub(crate) enum Refusal {
 
 /// Returns whether sending the request again can get past `error`. That's
 /// the case when the request's outcome isn't known (an `outcome_unknown`
-/// error), when the server published nothing because it lost its race or
-/// ran out of its publication budget on every attempt (a `store_contention`
-/// error), when another writer took the namespace from the server (a
-/// `writer_fenced` error, whose fenced request wrote nothing),
+/// error), when the server used every attempt it allows or its publication
+/// budget, after which the same request with the same commit ID is safe to
+/// send again (a `store_contention` error), when another writer took the
+/// namespace from the server (a `writer_fenced` error, whose fenced request
+/// wrote nothing),
 /// or when the client would retry the error for a request that's safe to
 /// send twice (see [`ClientError::retryable_without_operator_action`]).
 pub(crate) fn sends_again(error: &ClientError) -> bool {

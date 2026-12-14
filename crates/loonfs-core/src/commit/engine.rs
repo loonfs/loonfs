@@ -204,7 +204,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// the store, and the session acquires its writer epoch on its first
     /// publish.
     pub fn new(namespace: NamespaceStore<S>, writer_id: WriterId) -> Self {
-        let lane = PublicationLane::new();
+        let lane = PublicationLane::new(&namespace);
         Self {
             namespace,
             writer_id,

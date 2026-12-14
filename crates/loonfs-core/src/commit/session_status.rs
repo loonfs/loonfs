@@ -7,10 +7,13 @@
 use super::engine::WriterSessionStatus;
 use super::publication_lane::PublicationLane;
 use super::publish_view::WriterPosition;
-use crate::error::CoreError;
+use crate::error::{CoreError, Result};
 use crate::namespace::control::LoadedManifest;
+use crate::namespace::head_cache::HeadAndWalTailCache;
 use crate::namespace::held::Held;
 use crate::namespace::writer_epoch::AcquiredWriter;
+use loonfs_types::NamespaceId;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// One writer session's status with its newest published manifest, which
@@ -27,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// a manifest that isn't this session's (see [`PublicationLane`]). A put of
 /// either of the session's queues whose outcome is unknown ends the epoch,
 /// and the manifest goes with it (see
-/// [`SessionEpoch::send_put`](super::session_epoch::SessionEpoch::send_put)).
+/// [`SharedWriterSessionStatus::send_put`]).
 ///
 /// The engine's position still changes only on the engine's turn: the
 /// session's runtime brings the two copies of the position (the engine's and
@@ -45,12 +48,27 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// mutex is poisoned. The runtime contains a panic in a unit of work and
 /// keeps running, and it keeps the guard across its own code, so a panic
 /// there poisons the mutex. A put's end runs while its task unwinds, too
-/// (see [`SessionEpoch`](super::session_epoch::SessionEpoch)), and a second
+/// (see [`SharedWriterSessionStatus::send_put`]), and a second
 /// panic there would abort the process. Each change under the mutex is one
 /// assignment of the status, so a poisoned mutex still has a status that
 /// was set whole.
-#[derive(Debug, Clone, Default)]
-pub struct SharedWriterSessionStatus(Arc<Mutex<WriterSessionStatus>>);
+///
+/// Every end of the session (a fence, a deleted namespace, or an epoch that
+/// an unknown outcome ended) drops the runtime's cached head of the
+/// namespace under the lock, before the status records the end (see
+/// [`LockedWriterSessionStatus::end`]). So no task sees the session ended
+/// while a head that a read cached before the end is still in the cache.
+#[derive(Debug, Clone)]
+pub struct SharedWriterSessionStatus(Arc<SessionStatusState>);
+
+#[derive(Debug)]
+struct SessionStatusState {
+    status: Mutex<WriterSessionStatus>,
+    /// The runtime's cached heads. The session drops its namespace's head
+    /// from them at each end of the session.
+    heads: Arc<HeadAndWalTailCache>,
+    namespace_id: NamespaceId,
+}
 
 /// Where [`SharedWriterSessionStatus::follow`] leaves a position.
 #[derive(Debug)]
@@ -70,6 +88,16 @@ pub enum FollowOutcome {
 }
 
 impl SharedWriterSessionStatus {
+    /// Returns the status of a new session of `namespace_id`, which hasn't
+    /// acquired its epoch, in a runtime whose cached heads are `heads`.
+    pub(crate) fn new(heads: Arc<HeadAndWalTailCache>, namespace_id: NamespaceId) -> Self {
+        Self(Arc::new(SessionStatusState {
+            status: Mutex::new(WriterSessionStatus::default()),
+            heads,
+            namespace_id,
+        }))
+    }
+
     /// Locks the session's status. While the caller has the lock, no
     /// publication records a manifest and the epoch neither starts nor ends,
     /// so a caller that brings a position up to the recorded manifest and
@@ -80,7 +108,7 @@ impl SharedWriterSessionStatus {
             shared: self,
             // Dropping a replaced position and handing a dropped one's tail
             // to the read cache happen after the unlock.
-            status: self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            status: self.0.status.lock().unwrap_or_else(PoisonError::into_inner),
         }
     }
 
@@ -118,33 +146,75 @@ impl SharedWriterSessionStatus {
         let mut session = self.lock();
         match error {
             CoreError::WriterFenced(fence) => {
-                session.set(WriterSessionStatus::Fenced(fence.clone()));
+                session.end(WriterSessionStatus::Fenced(fence.clone()));
             }
             CoreError::NamespaceDeleted { .. }
                 if !matches!(*session, WriterSessionStatus::Fenced(_)) =>
             {
-                session.set(WriterSessionStatus::NamespaceGone);
+                session.end(WriterSessionStatus::NamespaceGone);
             }
             _ => {}
         }
     }
 
+    /// Sends `put` as the session's writer and returns its result. Every put
+    /// that the session makes as the namespace's writer goes through here: a
+    /// commit's WAL put, and every manifest put of an item of its publication
+    /// lane (format spec, "Failed and unknown outcomes"). An acquisition's
+    /// puts and the publications that initialize a namespace don't.
+    ///
+    /// The session keeps its epoch across the put. A put whose result is
+    /// `outcome_unknown` (see
+    /// [`CoreError::is_outcome_unknown`](crate::error::CoreError::is_outcome_unknown)),
+    /// or whose future is dropped or panics while the put is in flight, ends
+    /// the epoch at once, and the session with it. The session has no
+    /// position from then on and starts no unit, and a new session claims a
+    /// new epoch and writes a fence. A put whose outcome the session learns
+    /// changes nothing, so a known outcome never restores an epoch that an
+    /// unknown outcome of a put in the other queue ended (see
+    /// [`Self::settle_put`]).
+    pub(crate) async fn send_put<T>(&self, put: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut in_flight = PutInFlight {
+            session: self,
+            known: false,
+        };
+        let result = put.await;
+        in_flight.known = !result.as_ref().is_err_and(CoreError::is_outcome_unknown);
+        result
+    }
+
     /// Settles a put of the session at its end: a put whose outcome isn't
     /// `known` ends the session's writer epoch, and with it the session,
-    /// which starts no unit after that (see
-    /// [`SessionEpoch::send_put`](super::session_epoch::SessionEpoch::send_put)).
+    /// which starts no unit after that (see [`Self::send_put`]).
     /// A fenced session, or one whose namespace is gone, keeps its status.
-    /// Returns whether the session still has its epoch.
+    ///
+    /// A put that ends while the session has no epoch drops the cached head
+    /// too, because the session has no position to record the put in, and a
+    /// read since the session's end may have cached a head below the put.
     ///
     /// The status is the one that the put was sent under, or that an
     /// earlier unknown outcome left, because a session acquires its epoch
     /// once, before its first put.
-    pub(crate) fn settle_put(&self, known: bool) -> bool {
+    fn settle_put(&self, known: bool) {
         let mut status = self.lock();
-        if !known && matches!(*status, WriterSessionStatus::Acquired { .. }) {
-            status.set(WriterSessionStatus::EpochEnded);
+        match *status {
+            WriterSessionStatus::Acquired { .. } if known => {}
+            WriterSessionStatus::Acquired { .. } => status.end(WriterSessionStatus::EpochEnded),
+            _ => status.drop_cached_head(),
         }
-        matches!(*status, WriterSessionStatus::Acquired { .. })
+    }
+}
+
+/// A put of the session in flight, which settles the put when it's dropped
+/// (see [`SharedWriterSessionStatus::send_put`]).
+struct PutInFlight<'a> {
+    session: &'a SharedWriterSessionStatus,
+    known: bool,
+}
+
+impl Drop for PutInFlight<'_> {
+    fn drop(&mut self) {
+        self.session.settle_put(self.known);
     }
 }
 
@@ -172,8 +242,23 @@ impl LockedWriterSessionStatus<'_> {
     }
 
     /// Sets the session's status to `status`.
-    pub(crate) fn set(&mut self, status: WriterSessionStatus) {
+    fn set(&mut self, status: WriterSessionStatus) {
         *self.status = status;
+    }
+
+    /// Ends the session with `ended`, a fence, a deleted namespace or an
+    /// ended epoch, after it drops the namespace's cached head, so every task
+    /// that sees the end finds no head cached before the end. (A later read
+    /// can cache a new one.)
+    fn end(&mut self, ended: WriterSessionStatus) {
+        self.drop_cached_head();
+        self.set(ended);
+    }
+
+    /// Drops the runtime's cached head of the session's namespace.
+    fn drop_cached_head(&self) {
+        let state = &self.shared.0;
+        state.heads.invalidate_head(&state.namespace_id);
     }
 
     /// Starts the writer epoch `writer`, which the session acquired, with
@@ -207,7 +292,7 @@ impl LockedWriterSessionStatus<'_> {
             return;
         };
         if published.manifest().payload().status.is_deleted() {
-            self.set(WriterSessionStatus::NamespaceGone);
+            self.end(WriterSessionStatus::NamespaceGone);
             return;
         }
         if recorded.manifest_no() >= published.manifest_no() {
@@ -369,6 +454,8 @@ mod tests {
     use loonfs_test_support::clock::ManualClock;
     use loonfs_types::format::manifest::NamespaceManifestPayload;
     use loonfs_types::ManifestNo;
+    use std::assert_matches;
+    use tokio::sync::oneshot;
 
     /// Checks that a manifest at or below the recorded one leaves the
     /// recorded one in place, and that a later manifest replaces it.
@@ -389,7 +476,7 @@ mod tests {
                 checked.clone(),
             )
         };
-        let status = SharedWriterSessionStatus::default();
+        let status = crate::test_support::session_status();
         status.lock().acquire(
             AcquiredWriter {
                 writer_id: loonfs_test_support::ids::writer_id("writer-a"),
@@ -405,5 +492,209 @@ mod tests {
                 "after recording manifest {recorded}"
             );
         }
+    }
+
+    /// Checks that each end of a session (a fence, a deleted namespace, a
+    /// recorded tombstone and an unknown outcome) sets the ended status and
+    /// leaves no cached head when it returns, and that an insert of a head
+    /// that started before the end installs nothing after it. That the drop
+    /// comes before the status shows the end, under the status's lock, is
+    /// the code's order in `LockedWriterSessionStatus::end`; a test can't
+    /// stop the end between the two without a hook in the cache.
+    #[test]
+    fn each_end_of_the_session_leaves_no_cached_head_and_refuses_an_earlier_insert() {
+        let checked = Observation::now(Arc::new(ManualClock::new(1_000)));
+        let namespace_id = loonfs_test_support::ids::namespace_id("demo");
+        let manifest = |status| {
+            crate::test_support::held_manifest(
+                NamespaceManifestPayload {
+                    manifest_no: ManifestNo(2),
+                    status,
+                    ..NamespaceManifestPayload::initial(
+                        namespace_id.clone(),
+                        loonfs_test_support::ids::numbered_pool_id(1),
+                        1_000,
+                        loonfs_test_support::test_actor(),
+                    )
+                },
+                checked.clone(),
+            )
+        };
+        let fence = CoreError::WriterFenced(crate::error::WriterFence {
+            fenced_epoch: loonfs_types::WriterEpoch(1),
+            active_epoch: loonfs_types::WriterEpoch(2),
+            active_writer: loonfs_types::format::control::WriterBlock {
+                writer_id: loonfs_test_support::ids::writer_id("writer-b"),
+                acquired_at_ms: 2_000,
+            },
+        });
+        let deleted = CoreError::NamespaceDeleted {
+            namespace_id: namespace_id.clone(),
+        };
+        let tombstone = manifest(loonfs_types::format::control::NamespaceStatus::Deleted {
+            deleted_at_ms: 2_000,
+        });
+        type EndSession<'a> = &'a dyn Fn(&SharedWriterSessionStatus);
+        type Ended = fn(&WriterSessionStatus) -> bool;
+        let ends: [(&str, EndSession<'_>, Ended); 4] = [
+            (
+                "a fence",
+                &|status| status.record_session_error(&fence),
+                |status| matches!(status, WriterSessionStatus::Fenced(_)),
+            ),
+            (
+                "a deleted namespace",
+                &|status| status.record_session_error(&deleted),
+                |status| matches!(status, WriterSessionStatus::NamespaceGone),
+            ),
+            (
+                "a tombstone",
+                &|status| status.record(&tombstone),
+                |status| matches!(status, WriterSessionStatus::NamespaceGone),
+            ),
+            (
+                "an unknown outcome",
+                &|status| status.settle_put(false),
+                |status| matches!(status, WriterSessionStatus::EpochEnded),
+            ),
+        ];
+        for (end, end_session, ended) in ends {
+            let heads = Arc::new(HeadAndWalTailCache::unshared(1 << 20));
+            let status = SharedWriterSessionStatus::new(Arc::clone(&heads), namespace_id.clone());
+            status.lock().acquire(
+                AcquiredWriter {
+                    writer_id: loonfs_test_support::ids::writer_id("writer-a"),
+                    writer_epoch: loonfs_types::WriterEpoch(1),
+                },
+                manifest(loonfs_types::format::control::NamespaceStatus::Active {}),
+            );
+            let head = crate::namespace::head_cache::tests::head_at;
+            heads
+                .start_head(&namespace_id)
+                .install(head(1, 1, &checked));
+            assert!(
+                heads.get_head(&namespace_id).is_some(),
+                "the head is cached before {end}"
+            );
+            let insert = heads.start_head(&namespace_id);
+
+            end_session(&status);
+
+            assert!(ended(&status.lock()), "the status shows {end}");
+            assert!(
+                heads.get_head(&namespace_id).is_none(),
+                "{end} drops the cached head"
+            );
+            insert.install(head(2, 1, &checked));
+            assert!(
+                heads.get_head(&namespace_id).is_none(),
+                "an insert that started before {end} installs nothing after it"
+            );
+        }
+    }
+
+    /// Returns the status of a session of the namespace `demo` that has
+    /// acquired writer epoch 1 with manifest 1.
+    fn acquired_session() -> SharedWriterSessionStatus {
+        let session = crate::test_support::session_status();
+        session.lock().acquire(
+            AcquiredWriter {
+                writer_id: loonfs_test_support::ids::writer_id("writer-a"),
+                writer_epoch: loonfs_types::WriterEpoch(1),
+            },
+            crate::test_support::held_manifest(
+                NamespaceManifestPayload::initial(
+                    loonfs_test_support::ids::namespace_id("demo"),
+                    loonfs_test_support::ids::numbered_pool_id(1),
+                    1_000,
+                    loonfs_test_support::test_actor(),
+                ),
+                Observation::now(Arc::new(ManualClock::new(1_000))),
+            ),
+        );
+        session
+    }
+
+    /// Returns an unknown outcome of a put of `object_key`.
+    fn outcome_unknown(object_key: &str) -> CoreError {
+        CoreError::OutcomeUnknown {
+            object_key: object_key.to_owned(),
+            message: "lost acknowledgment".to_owned(),
+        }
+    }
+
+    /// Checks that a known outcome of one queue's put doesn't restore the
+    /// epoch that an unknown outcome of the other queue's put ended while
+    /// both puts were in flight (`writer_lane`
+    /// `MC_TwoQueuesKnownRestoresEpoch`), and that the session keeps its
+    /// epoch while both are in flight. The fold's put ends first, with the
+    /// unknown outcome, and the commit's put ends after it.
+    #[tokio::test]
+    async fn a_known_outcome_does_not_restore_the_epoch_after_the_other_queues_unknown_outcome() {
+        let session = acquired_session();
+        let (settle_commit, commit_settled) = oneshot::channel::<()>();
+        let (settle_fold, fold_settled) = oneshot::channel::<()>();
+        let mut commit = std::pin::pin!(session.send_put(async {
+            commit_settled.await.expect("the commit's put settles");
+            Ok("written")
+        }));
+        let mut fold = std::pin::pin!(session.send_put(async {
+            fold_settled.await.expect("the fold's put settles");
+            Err::<(), _>(outcome_unknown("manifest"))
+        }));
+        assert!(futures::poll!(commit.as_mut()).is_pending());
+        assert!(futures::poll!(fold.as_mut()).is_pending());
+        assert_matches!(
+            *session.lock(),
+            WriterSessionStatus::Acquired { .. },
+            "the session keeps its epoch while both puts are in flight"
+        );
+
+        settle_fold.send(()).expect("the fold's put is in flight");
+        assert_matches!(fold.await, Err(CoreError::OutcomeUnknown { .. }));
+        assert_matches!(
+            *session.lock(),
+            WriterSessionStatus::EpochEnded,
+            "the fold's unknown outcome ends the epoch"
+        );
+
+        settle_commit
+            .send(())
+            .expect("the commit's put is in flight");
+        assert_matches!(commit.await, Ok("written"));
+        assert_matches!(
+            *session.lock(),
+            WriterSessionStatus::EpochEnded,
+            "the commit's known outcome leaves the session without its epoch"
+        );
+    }
+
+    /// Checks that the status records a fence that the session finds after an
+    /// unknown outcome ended its epoch.
+    #[tokio::test]
+    async fn a_fence_found_after_an_unknown_outcome_is_recorded() {
+        let session = acquired_session();
+        let unknown = session
+            .send_put(async { Err::<(), _>(outcome_unknown("boundary")) })
+            .await;
+        assert_matches!(unknown, Err(CoreError::OutcomeUnknown { .. }));
+        assert_matches!(
+            *session.lock(),
+            WriterSessionStatus::EpochEnded,
+            "the unknown outcome ends the epoch"
+        );
+        session.record_session_error(&CoreError::WriterFenced(crate::error::WriterFence {
+            fenced_epoch: loonfs_types::WriterEpoch(1),
+            active_epoch: loonfs_types::WriterEpoch(2),
+            active_writer: loonfs_types::format::control::WriterBlock {
+                writer_id: loonfs_test_support::ids::writer_id("writer-b"),
+                acquired_at_ms: 2_000,
+            },
+        }));
+        assert_matches!(
+            *session.lock(),
+            WriterSessionStatus::Fenced(_),
+            "the fence replaces the ended epoch"
+        );
     }
 }

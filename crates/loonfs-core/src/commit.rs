@@ -14,7 +14,6 @@ mod plan;
 pub(crate) mod publication_lane;
 pub(crate) mod publish_view;
 mod session;
-pub(crate) mod session_epoch;
 pub(crate) mod session_status;
 pub(crate) mod unit_report;
 mod wal_payload;

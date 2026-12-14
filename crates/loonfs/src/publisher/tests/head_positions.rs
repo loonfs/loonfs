@@ -1331,8 +1331,9 @@ async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publ
 /// A window change parks at its manifest put with the lane. A commit's WAL
 /// put is refused, which empties the slot and keeps the epoch, and a read
 /// then caches the namespace's head. Another writer claims the namespace and
-/// commits, and the parked put loses to the claim, so the lane's release
-/// records the fence while the slot is empty.
+/// commits, and the parked put loses to the claim, so core records the fence
+/// during the publication while the slot is empty, and the lane's release
+/// sees it.
 #[tokio::test]
 async fn a_fence_found_with_an_empty_slot_drops_the_cached_head() {
     let temp_dir = tempdir().expect("tempdir");

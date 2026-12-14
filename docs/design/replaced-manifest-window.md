@@ -98,7 +98,7 @@ The manifest doesn't contain the layout rows, so the shared function can't check
 
 ### The gate on an aged writer position
 
-Before a writer position is used as the basis of a publication, LoonFS checks the position if its last check is at least `READ_REVALIDATION_BOUND_MS` (20 minutes) old. The check is the session's existing check: a HEAD of the next manifest and a conditional read of the boundary, after which the position stays, moves onto the newest manifest of its writer epoch, or is dropped, as it does for a read (see [Read freshness](read-freshness.md#the-writers-session-and-its-position)).
+Before a writer position is used as the basis of a publication, LoonFS checks the position if its last check is at least `READ_REVALIDATION_BOUND_MS` (20 minutes) old. The check is the session's existing check: a HEAD of the next manifest and, when it finds none, a conditional read of the boundary, after which the position stays, moves onto the newest manifest of its writer epoch, or is dropped, as it does for a read (see [Read freshness](read-freshness.md#the-writers-session-and-its-position)).
 
 Today the position reaches a publication without a check from the commit engine (a commit's validation and the session's folds), from a fold that starts from the position, from a namespace deletion, and from a fork of the namespace's head. (The runtime passes the position to the fork's read of the head as it is. The fork's temporary snapshot is verified after it's written, so a fork from a replaced manifest reads the head again, but the reads before that verification use the unchecked position.) A compaction unit and a retention advance already check the position before they plan, whatever its age, so the gate doesn't change them.
 
