@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn the_gate_table_stays_bounded_as_gates_come_and_go() {
         let mut table = HeadGates::default();
-        let namespace = |index: usize| NamespaceId::parse(&format!("ns-{index}")).expect("id");
+        let namespace = |index: usize| NamespaceId::parse(format!("ns-{index}")).expect("id");
         let live: Vec<_> = (0..10)
             .map(|index| table.get_or_create(&namespace(index)))
             .collect();
