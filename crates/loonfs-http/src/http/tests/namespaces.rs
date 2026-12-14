@@ -141,6 +141,53 @@ async fn opens_of_one_namespace_share_one_open() {
     );
 }
 
+/// Waits until the table has no open under way.
+pub(super) async fn wait_until_opens_end(namespaces: &Namespaces<()>) {
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
+        while namespaces.opens_under_way() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the open ends");
+}
+
+/// Checks that a request that arrives after a shared open ended, before any
+/// request that waited for the open resumes, finds the open's session in the
+/// table: it returns the session without waiting for a second open, and the
+/// namespace has one claim.
+#[tokio::test]
+async fn a_request_after_a_shared_open_ends_finds_its_session() {
+    let (_directory, _router, state, namespaces) = host("ended-open-host").await;
+    let namespace_id = namespace_id("ended-open");
+    create_namespace(&state, &namespace_id).await;
+    let created = writer_epoch(&state, &namespace_id).await;
+
+    let mut began = Box::pin(state.namespaces.open(&namespace_id));
+    assert!(futures::poll!(began.as_mut()).is_pending());
+    let mut joined = Box::pin(state.namespaces.open(&namespace_id));
+    assert!(futures::poll!(joined.as_mut()).is_pending());
+    wait_until_opens_end(&namespaces).await;
+
+    let mut later = Box::pin(state.namespaces.open(&namespace_id));
+    let later = match futures::poll!(later.as_mut()) {
+        std::task::Poll::Ready(opened) => opened.expect("open"),
+        std::task::Poll::Pending => panic!("the request waits for a second open"),
+    };
+    assert_eq!(namespaces.opens_under_way(), 0);
+    assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
+    assert_eq!(
+        writer_epoch(&state, &namespace_id).await,
+        created + 1,
+        "one open claimed the namespace"
+    );
+    let (first, second) = tokio::join!(began, joined);
+    later.create_directory("/later").await.expect("commit");
+    for handle in [first.expect("open"), second.expect("the joined open")] {
+        assert_eq!(handle.last_published_seq(), later.last_published_seq());
+    }
+}
+
 /// Checks that an open whose only caller is dropped while the open is under
 /// way leaves no session in the table, for a namespace that doesn't exist.
 #[tokio::test]
@@ -152,13 +199,7 @@ async fn an_open_that_its_caller_leaves_keeps_no_session() {
     assert!(futures::poll!(left.as_mut()).is_pending());
     drop(left);
     // The open's task runs to its end without its caller.
-    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
-        while namespaces.opens_under_way() > 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the open ends");
+    wait_until_opens_end(&namespaces).await;
     assert!(namespaces.held_ids().is_empty());
     assert_eq!(
         namespaces.close(&missing).await.expect("close"),
