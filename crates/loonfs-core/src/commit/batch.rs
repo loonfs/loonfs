@@ -111,17 +111,26 @@ pub(crate) struct PublicationClock<'a> {
 /// whose evidence expired, so a batch of N candidates plans again at most N
 /// times, N + 1 plans in all.
 ///
-/// No root refers to a content object that a plan writes until the WAL put,
-/// so right before the put the batch also checks when its plan started. If
-/// the plan started more than the publication budget
+/// Every commit of the batch records the wall time when `clock.batch`
+/// started as its commit time (`committed_at_ms`). A retention advance keeps
+/// the revisions that a commit replaces for the grace window after the
+/// commit time, so a commit published long after its commit time would
+/// leave readers less than that window. Right before the put, the batch
+/// also checks how long ago its commit time was. If the commit time is more
+/// than the publication budget
 /// ([`METADATA_PUBLICATION_BUDGET_MS`](crate::limits::METADATA_PUBLICATION_BUDGET_MS))
-/// earlier, the batch sends nothing, as a fold over its budget does. A
-/// result that stands without the batch keeps its value, as it does after
-/// an expired evidence check, and every other candidate fails with
+/// before that check, the batch sends no WAL put, as a fold over its budget
+/// sends no manifest put. A result that stands without the batch keeps its
+/// value, as it does after an expired evidence check: a receipt, a refusal
+/// that admission makes before it plans the candidate, the error of a panic
+/// in the candidate's preparation, and a refusal planned before the batch's
+/// first accepted candidate. Every other candidate, including a refusal
+/// planned against a view that includes an accepted candidate, fails with
 /// `MetadataPublicationBudgetExceeded`, so the caller sends those commits
-/// again (format spec, "Clock and operation assumptions"). A plan after an
-/// expired evidence check writes its own objects, so the budget runs from
-/// the start of the latest plan.
+/// again (format spec, "Clock and operation assumptions"). Every plan of the
+/// batch starts after the batch's commit time, so the check also bounds the
+/// age of the content objects that a plan writes, which no root refers to
+/// until the put.
 ///
 /// A batch that returns, or is dropped, while it's still planning sends no
 /// put, so the session keeps its epoch.
@@ -152,7 +161,6 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
     let mut admission_now_ms = clock.batch.observed_at_ms(&clock.attempt);
     let mut settled = vec![None; candidates.len()];
     loop {
-        let planned = clock.batch.observe();
         let (mut slots, accepted_payloads) =
             plan_batch(candidates, view, clock.batch, admission_now_ms, &settled).await;
         let Some(commits) = WalCommits::new(accepted_payloads) else {
@@ -168,10 +176,7 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
         };
         let resulting_head = view.head().after_wal_object(wal.envelope().payload());
         let publication_now_ms = clock.batch.now_ms();
-        if let Err(error) = clock
-            .batch
-            .ensure_metadata_publication_budget_since(&planned, namespace_id)
-        {
+        if let Err(error) = clock.batch.ensure_metadata_publication_budget(namespace_id) {
             fail_slots_that_need_the_batch(&mut slots, &error);
             return PublishBatchReport::unchanged(finish_batch_outcomes(slots));
         }
@@ -545,6 +550,161 @@ mod tests {
         assert_eq!(store.count(OperationSelector::Put), 1);
         assert_eq!(store.count(OperationSelector::CompareAndSwap), 0);
         assert_eq!(store.count(OperationSelector::Delete), 0);
+    }
+
+    /// Checks that a batch whose put would start one millisecond more than
+    /// the publication budget after its commit time fails with
+    /// `MetadataPublicationBudgetExceeded` and sends no WAL put, and that
+    /// the same batch exactly the budget after its commit time publishes
+    /// with one WAL put and that commit time. The batch's clock starts
+    /// before the plan, as the clock of a batch that waits for the engine
+    /// does.
+    #[tokio::test]
+    async fn a_batch_publishes_until_the_budget_after_its_commit_time() {
+        use loonfs_test_support::clock::ManualClock;
+        use loonfs_test_support::stores::{write_keys, KeyPredicate, RecordingStore};
+
+        let directory = tempdir().expect("directory");
+        let store = RecordingStore::new(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::any(),
+        );
+        let namespace_id = NamespaceId::parse("demo").expect("namespace id");
+        let context = crate::test_support::writer_at("writer", 1_000);
+        crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+            .create()
+            .await
+            .expect("bootstrap");
+        let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+        let acquired = namespace
+            .acquire_writer_epoch(&context.writer_id)
+            .await
+            .expect("acquire writer");
+        let view = namespace
+            .load_publish_metadata_view(
+                acquired,
+                crate::commit::publish_view::ViewStart::Load,
+                crate::test_support::observed_now(),
+            )
+            .await
+            .expect("publish view");
+        let candidate = CommitCandidate::new(crate::test_support::create_directory_request(
+            "at-the-deadline",
+            "directory",
+        ));
+        let wal_puts = || {
+            write_keys(
+                &store.snapshot(),
+                &KeyPredicate::prefix(wal_prefix(&namespace_id)),
+            )
+            .len()
+        };
+        for (waited_ms, publishes) in [
+            (crate::limits::METADATA_PUBLICATION_BUDGET_MS + 1, false),
+            (crate::limits::METADATA_PUBLICATION_BUDGET_MS, true),
+        ] {
+            let timer = std::sync::Arc::new(ManualClock::new(0));
+            let batch = OperationClock::start(context.now_ms, timer.clone());
+            timer.advance_ms(waited_ms);
+            store.reset();
+            let result = publish_namespace_commits_batch_against_publish_view(
+                std::slice::from_ref(&candidate),
+                &view,
+                PublicationClock {
+                    batch: &batch,
+                    attempt: batch.observe(),
+                },
+                &crate::test_support::session_status(),
+            )
+            .await;
+            if publishes {
+                let commit = result.results[0].as_ref().expect("published");
+                assert_eq!(commit.commit().committed_at_ms, context.now_ms);
+                assert_eq!(wal_puts(), 1);
+            } else {
+                assert_matches!(
+                    result.results[0],
+                    Err(CoreError::MetadataPublicationBudgetExceeded { .. })
+                );
+                assert_matches!(result.effect, PublishViewEffect::Unchanged);
+                assert_eq!(wal_puts(), 0);
+            }
+        }
+    }
+
+    /// Checks, with the two commits in each order, which refusal keeps its
+    /// result when a batch stops at its budget check. B creates
+    /// `/missing/b`, whose parent doesn't exist, so B is refused whatever A
+    /// (which creates `/a`) does. Before any accepted commit, the batch plans
+    /// against durable state only, so when B comes first it keeps
+    /// `PathNotFound`. When A comes first, B's refusal was planned against a
+    /// view that includes A, so it depends on the batch and fails with
+    /// `MetadataPublicationBudgetExceeded`, as A does.
+    #[tokio::test]
+    async fn a_refusal_after_an_accepted_commit_fails_when_the_batch_stops() {
+        use loonfs_test_support::clock::ManualClock;
+
+        let (_directory, store, namespace_id, context) = crate::test_support::created_namespace(
+            "demo",
+            crate::test_support::writer_at("writer", 1_000),
+        )
+        .await;
+        let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+        let acquired = namespace
+            .acquire_writer_epoch(&context.writer_id)
+            .await
+            .expect("acquire writer");
+        let view = namespace
+            .load_publish_metadata_view(
+                acquired,
+                crate::commit::publish_view::ViewStart::Load,
+                crate::test_support::observed_now(),
+            )
+            .await
+            .expect("publish view");
+        let accepted =
+            CommitCandidate::new(crate::test_support::create_directory_request("a", "a"));
+        let refused = CommitCandidate::new(crate::test_support::create_directory_request(
+            "b",
+            "missing/b",
+        ));
+        for (candidates, refused_index, refusal_kept) in [
+            (vec![refused.clone(), accepted.clone()], 0, true),
+            (vec![accepted.clone(), refused.clone()], 1, false),
+        ] {
+            let timer = std::sync::Arc::new(ManualClock::new(0));
+            let batch = OperationClock::start(context.now_ms, timer.clone());
+            timer.advance_ms(crate::limits::METADATA_PUBLICATION_BUDGET_MS + 1);
+            let result = publish_namespace_commits_batch_against_publish_view(
+                &candidates,
+                &view,
+                PublicationClock {
+                    batch: &batch,
+                    attempt: batch.observe(),
+                },
+                &crate::test_support::session_status(),
+            )
+            .await;
+            assert_matches!(result.effect, PublishViewEffect::Unchanged);
+            assert_matches!(
+                result.results[1 - refused_index],
+                Err(CoreError::MetadataPublicationBudgetExceeded { .. })
+            );
+            if refusal_kept {
+                assert_eq!(
+                    result.results[refused_index]
+                        .as_ref()
+                        .expect_err("the parent is missing")
+                        .code(),
+                    loonfs_types::ErrorCode::PathNotFound
+                );
+            } else {
+                assert_matches!(
+                    result.results[refused_index],
+                    Err(CoreError::MetadataPublicationBudgetExceeded { .. })
+                );
+            }
+        }
     }
 
     #[tokio::test]

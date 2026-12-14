@@ -272,9 +272,10 @@ pub const PROVIDER_PUBLICATION_REQUEST_BOUND_MS: u64 =
 /// It runs from the start of the publication, before the publisher loads the
 /// manifest it builds on, until the manifest put-if-absent is initiated. A
 /// publication that exceeds it aborts without publishing; its immutable outputs
-/// remain unreachable garbage-collection candidates. A commit batch's plan
-/// has the same budget, from the plan's start until its WAL put is
-/// initiated, and a batch whose plan exceeds it puts nothing (see
+/// remain unreachable garbage-collection candidates. A commit batch has the
+/// same budget, from its commit time (the `committed_at_ms` that every
+/// commit of the batch records, read when the batch starts) until its WAL
+/// put is initiated, and a batch that exceeds it sends no WAL put (see
 /// [`PUBLICATION_COMPLETION_BOUND_MS`]).
 pub const METADATA_PUBLICATION_BUDGET_MS: u64 = 15 * 60 * 1000;
 
@@ -293,8 +294,9 @@ const _: () = assert!(GC_SAFETY_MARGIN_MS >= 1000);
 ///
 /// Every manifest put starts within the publication budget of the start of
 /// its publication. Every commit batch's WAL put starts within the budget of
-/// the start of its plan, so it also starts within the budget of the write of
-/// every content object that the batch's plan writes. The provider applies a put within
+/// the batch's commit time, which precedes every plan of the batch, so it
+/// also starts within the budget of the write of every content object that
+/// the batch's plans write. The provider applies a put within
 /// its request bound, so an object older than the budget plus the request
 /// bound plus the clock allowance was written before any manifest or WAL put
 /// still in flight was planned, and no collection deletes an object that
@@ -460,13 +462,22 @@ pub const MAX_TAIL_COMMIT_AGE_MS: u64 = GC_GRACE_WINDOW_MS
 
 const _: () = assert!(MAX_TAIL_COMMIT_AGE_MS == 42_300_000);
 
-/// A retention advance moves the floor only past commits at least the grace
-/// window old, so a revision stays referenced for at least that long after a
-/// commit replaces it. A view at most the revalidation bound old, and a
-/// direct transfer URL it issued, read content that was referenced when the
-/// view was checked, and the margin keeps it referenced until the URL ends.
+/// A retention advance moves the floor only past commits whose commit time
+/// is at least the grace window old. A commit's WAL put starts within the
+/// publication budget of its commit time, and the provider applies it within
+/// the request bound, so with the clock allowance the commit is visible
+/// within the publication completion bound of its commit time. A revision
+/// that the commit replaces therefore stays referenced for at least the grace
+/// window minus that bound after the replacement is visible. A view at most
+/// the revalidation bound old, and a direct transfer URL that the view
+/// issued, read content that was referenced when the view was checked, so
+/// the revalidation bound and the URL's lifetime must fit in the grace
+/// window minus the completion bound.
+///
+/// 25 min completion bound + 20 min revalidation + 15 min URL = 60 min, at
+/// most the 24 h grace window.
 const _: () = assert!(
-    READ_REVALIDATION_BOUND_MS + DIRECT_TRANSFER_URL_TTL_MS + GC_SAFETY_MARGIN_MS
+    PUBLICATION_COMPLETION_BOUND_MS + READ_REVALIDATION_BOUND_MS + DIRECT_TRANSFER_URL_TTL_MS
         <= GC_GRACE_WINDOW_MS
 );
 

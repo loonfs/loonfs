@@ -208,12 +208,13 @@ async fn content_reclaimed_during_view_load_cannot_be_published() {
         store.release();
     };
     let (result, ()) = futures::join!(publish, collect);
-    assert_eq!(
-        result.results[0]
-            .as_ref()
-            .expect_err("reclaimed content must not publish")
-            .code(),
-        loonfs_types::ErrorCode::ContentNotPrepared
+    // The view load ends more than the publication budget after the batch's
+    // commit time, so the batch stops at its budget check, before it checks
+    // the content's evidence.
+    assert_matches!(
+        result.results[0],
+        Err(CoreError::MetadataPublicationBudgetExceeded { .. }),
+        "reclaimed content must not publish"
     );
     let head_after = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_state()
@@ -236,9 +237,13 @@ async fn publication_retry_does_not_refresh_expired_content_evidence() {
     assert_expired_content_stays_rejected_on_retry(2).await;
 }
 
+/// Checks that the batch's second plan still refuses the expired content
+/// when the view load ends exactly the publication budget after the batch's
+/// commit time, the latest time at which the batch still publishes.
 #[tokio::test]
-async fn publication_retry_an_hour_later_does_not_refresh_expired_content_evidence() {
-    assert_expired_content_stays_rejected_on_retry(60 * 60 * 1000).await;
+async fn publication_retry_at_the_budget_does_not_refresh_expired_content_evidence() {
+    assert_expired_content_stays_rejected_on_retry(crate::limits::METADATA_PUBLICATION_BUDGET_MS)
+        .await;
 }
 
 async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {

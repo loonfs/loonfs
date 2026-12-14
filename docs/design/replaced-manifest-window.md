@@ -127,7 +127,7 @@ The same steps apply to the pool's collection, with the clock reading that it ta
 
 A read starts from a check that's less than 20 minutes old, so it finds every segment it needs, and every byte of the files it reads, for at least 15 minutes after it starts, unless its process pauses for longer than the clock margin. A publication from a gated basis reads its rows before its put and within the publication budget, so it finds its basis. The contract for users is that a read or a read view works for at least 15 minutes after it starts, and work that needs a view for longer takes a snapshot.
 
-A commit's validation has no stated budget, and this design doesn't add one. In practice it finishes within the provider's deadlines, well inside 15 minutes (inferred, not measured). A commit that finds a segment missing anyway, after a pause, fails once with `store_contention`, and the client sends it again with the same commit ID.
+LoonFS publishes a commit only if the commit's validation finished within the publication budget, because a commit batch puts nothing when its commit time (the `committed_at_ms` that every commit in the batch records, read when the batch starts) is more than 15 minutes before its WAL put, and every plan of the batch starts after that time (see [Clock and operation assumptions](../specs/format.md#114-clock-and-operation-assumptions)). A commit that finds a segment missing anyway, after a pause, fails once with `store_contention`, and the client sends it again with the same commit ID.
 
 ### Work with no bound
 

@@ -151,8 +151,8 @@ async fn a_first_publish_after_a_slow_claim_commits() {
         .await
         .expect("create namespace");
     // The claim's first WAL read, which follows its manifest put, is held
-    // for ten minutes. The fence put and the commit's put have no time
-    // limit, so the publish commits.
+    // for ten minutes. The fence put has no time limit, and the commit's
+    // batch starts its clock after the claim, so the publish commits.
     store.block_next();
     let (opened, ()) = futures::join!(writer.open_namespace(&namespace_id), async {
         store.wait_until_blocked().await;

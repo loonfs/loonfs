@@ -640,10 +640,22 @@ async fn a_forks_append_to_an_inherited_file_writes_the_inline_extent_to_an_obje
     }
 }
 
-/// Checks that a batch whose plan started more than the publication budget
-/// before its final check ends with `metadata_publication_budget_exceeded`
-/// and puts no WAL object, so no commit refers to a span object that its plan
-/// wrote and a pool collection deleted meanwhile, and that the same commits
+/// Returns the number of WAL puts for `namespace_id` that `file`'s store
+/// recorded since its last reset, counting each send of a put that is sent
+/// again.
+fn wal_puts(file: &InlineFile, namespace_id: &NamespaceId) -> usize {
+    write_keys(
+        &file.store.snapshot(),
+        &KeyPredicate::prefix(loonfs_objectstore::keys::wal_prefix(namespace_id)),
+    )
+    .len()
+}
+
+/// Checks that a batch whose commit time, and the start of its plan, are
+/// more than the publication budget before its final check ends with
+/// `MetadataPublicationBudgetExceeded` and sends no WAL put, so no commit
+/// refers to a span object that its plan wrote and a pool collection deleted
+/// meanwhile, and that the same commits
 /// sent again succeed. In a fork, an append to an inherited file whose layout
 /// is an inline extent, and a copy of a file whose layout ends in one, each
 /// make validation write a span object. A second commit's span write in the
@@ -700,7 +712,7 @@ async fn a_batch_planned_longer_ago_than_the_budget_fails_and_succeeds_when_sent
         )
         .await
         .expect("publish the commit that the batch replays");
-        let wal_before = crate::test_support::commit_wal_keys(file.store.as_ref(), &target).await;
+        file.store.reset();
         blocked.block_next();
         let timer = Arc::new(ManualClock::new(0));
         let clock = crate::time::OperationClock::start(1_000, timer.clone());
@@ -765,9 +777,9 @@ async fn a_batch_planned_longer_ago_than_the_budget_fails_and_succeeds_when_sent
             );
         }
         assert_eq!(
-            crate::test_support::commit_wal_keys(file.store.as_ref(), &target).await,
-            wal_before,
-            "{case}: the late batch put a WAL object"
+            wal_puts(&file, &target),
+            0,
+            "{case}: the late batch sent a WAL put"
         );
         let again = engine
             .publish_batch(
@@ -799,6 +811,87 @@ async fn a_batch_planned_longer_ago_than_the_budget_fails_and_succeeds_when_sent
         );
         assert_eq!(fork.revision("/pause-0", 2).await, b"pause!", "{case}");
     }
+}
+
+/// Checks that a batch that plans twice fails when its second plan ends more
+/// than the publication budget after the batch's commit time, though less
+/// than the budget after that plan started, and sends no WAL put. The
+/// evidence of staged content expires during the first plan, so the batch
+/// plans again. Each plan writes a span object for a fork's append to an
+/// inherited file whose layout is an inline extent, and the store moves the
+/// clock 10 minutes at each content write. So the second plan ends 20
+/// minutes after the commit time and 10 minutes after that plan started.
+#[tokio::test]
+async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
+    use crate::path::write::CommitIntent;
+    use loonfs_test_support::clock::ManualClock;
+    use loonfs_test_support::stores::OperationSelector;
+
+    const STOP_MS: u64 = 10 * 60 * 1000;
+    let (file, _) = split_file(b"a fork appends to rows that it inherited", 0).await;
+    let target = NamespaceId::parse("inline-fork").expect("fork id");
+    file.fork(&target).await;
+    let pool_id = crate::test_support::load_pool_id(file.store.inner(), &target).await;
+    let timer = Arc::new(ManualClock::new(0));
+    let content = KeyPredicate::prefix(loonfs_objectstore::keys::content_prefix(&pool_id));
+    let slowed = Arc::new(FailStore::matching(
+        Arc::clone(&file.store),
+        {
+            let timer = Arc::clone(&timer);
+            move |operation| {
+                let content_write = OperationSelector::Put.matches(operation.kind())
+                    && content.matches(operation.key());
+                if content_write {
+                    timer.advance_ms(STOP_MS);
+                }
+                content_write
+            }
+        },
+        InjectedError::PreconditionFailed,
+    ));
+    let mut engine = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(Arc::clone(&slowed), &target),
+        WriterId::parse("writer").expect("writer"),
+    );
+    engine.load_position_alone().await.expect("acquire writer");
+    let staged = PreparedContent::inline(
+        Bytes::from_static(b"staged"),
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    )
+    .content_ref()
+    .clone();
+    // The commit time is 1_000, and the evidence expires before the first
+    // plan's content write ends.
+    let expiring = CommitCandidate::prepared(
+        CommitIntent::single(
+            CommitId::parse("expiring").expect("commit id"),
+            loonfs_test_support::test_actor(),
+            None,
+            put("/staged", &staged),
+        ),
+        vec![PreparedContent::for_staged_content(
+            target.clone(),
+            staged,
+            1_000 + STOP_MS / 2,
+        )],
+    );
+    let candidates = [expiring, request("append", vec![append("/file-0", b"?")])];
+    let clock = crate::time::OperationClock::start(1_000, timer.clone());
+    file.store.reset();
+    let outcome = engine.publish_batch_alone(&candidates, &clock).await;
+    let [expired, late] = outcome.results.as_slice() else {
+        panic!("expected a result per candidate");
+    };
+    assert_eq!(
+        expired.as_ref().expect_err("the proof expired").code(),
+        loonfs_types::ErrorCode::ContentNotPrepared
+    );
+    assert_matches!(
+        late,
+        Err(CoreError::MetadataPublicationBudgetExceeded { .. })
+    );
+    assert_eq!(slowed.attempts(), 2, "each plan writes one content object");
+    assert_eq!(wal_puts(&file, &target), 0, "the late batch sent a WAL put");
 }
 
 /// Checks that a merge writes, for a chain whose layout in the fork ends in
