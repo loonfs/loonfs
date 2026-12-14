@@ -241,8 +241,8 @@ pub struct ErrorDetails {
 pub enum ErrorCause {
     /// For `snapshot_not_found`: the snapshot record exists, but the manifest that it keeps is gone.
     ManifestMissing,
-    /// For `store_contention`: a metadata publication, or a commit batch whose plan started more
-    /// than the budget before its WAL put, stopped at its time budget before it published.
+    /// For `store_contention`: a metadata publication or a commit batch ran past its publication
+    /// budget before its put, so it published nothing.
     PublicationBudget,
     /// For `store_contention`: the work used all its attempts to publish or to confirm a result
     /// against the namespace's head. Another publication is the usual reason and not the only

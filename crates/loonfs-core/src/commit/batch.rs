@@ -113,11 +113,13 @@ pub(crate) struct PublicationClock<'a> {
 /// times, N + 1 plans in all.
 ///
 /// No root refers to a content object that a plan writes until the WAL put,
-/// so a batch whose plan started more than [`METADATA_PUBLICATION_BUDGET_MS`]
-/// before that check ends with `MetadataPublicationBudgetExceeded` and sends
-/// nothing, as a fold over its budget does, and the caller sends its commits
-/// again (format spec, "Clock and operation assumptions"). The budget runs
-/// from the start of the plan that the check follows.
+/// so right before the put the batch also checks when its plan started. If
+/// the plan started more than [`METADATA_PUBLICATION_BUDGET_MS`] earlier, the
+/// batch sends nothing, as a fold over its budget does, and every candidate
+/// whose result needs the put fails with `MetadataPublicationBudgetExceeded`,
+/// so the caller sends those commits again (format spec, "Clock and operation
+/// assumptions"). A plan after an expired evidence check writes its own
+/// objects, so the budget runs from the start of the latest plan.
 ///
 /// A batch that returns, or is dropped, while it's still planning sends no
 /// put, so the session keeps its epoch.
