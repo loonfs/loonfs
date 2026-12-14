@@ -104,10 +104,9 @@ impl CachedHead {
     /// The head stores the boundary that the check read. When the manifest
     /// is the newest, the head also stores `observed` as the time of its
     /// last check, if `observed` is later than the time that it has.
-    /// `observed` is an observation that the caller read before its WAL
-    /// probe of the head. When the manifest isn't the newest, the
-    /// head is out of date, and the caller loads the namespace by discovery
-    /// instead.
+    /// `observed` is an observation that the caller read before the check.
+    /// When the manifest isn't the newest, the head is out of date, and the
+    /// caller loads the namespace by discovery instead.
     pub async fn check_manifest<S: ObjectStore>(
         &mut self,
         namespace: &NamespaceStore<S>,
