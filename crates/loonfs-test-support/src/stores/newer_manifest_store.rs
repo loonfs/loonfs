@@ -18,6 +18,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+type Predicate = dyn for<'a> Fn(&OperationContext<'a>) -> bool + Send + Sync;
+
 /// Publishes the next manifest of a namespace before each selected operation
 /// while armed (see [`NewerManifestStore`]).
 pub struct NewerManifestInterceptor {
@@ -25,7 +27,7 @@ pub struct NewerManifestInterceptor {
     rival: Arc<dyn ObjectStore>,
     namespace_id: NamespaceId,
     /// Whether an operation is selected.
-    selects: Arc<dyn for<'a> Fn(&OperationContext<'a>) -> bool + Send + Sync>,
+    selects: Arc<Predicate>,
     /// How many more selected operations get a publication first.
     remaining: AtomicUsize,
     /// Stays locked across each publication's requests, because a WAL read

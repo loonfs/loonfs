@@ -300,8 +300,7 @@ impl ReadPositionSlot {
     }
 
     /// Removes the position at a healthy end of the session, when the
-    /// session leaves the table, so reads take the namespace's cached head,
-    /// and returns whether the slot had a position.
+    /// session leaves the table, so reads take the namespace's cached head.
     ///
     /// The position becomes the namespace's cached head first, with both
     /// checks at the position's last successor check, because that check
@@ -325,10 +324,10 @@ impl ReadPositionSlot {
     /// the tail over at every end of a position. A position that can't move
     /// onto the session's newest published manifest never becomes the cached
     /// head, because [`Self::current`] removes it first.
-    pub(crate) fn end_as_cached_head(&self) -> bool {
+    pub(crate) fn end_as_cached_head(&self) {
         let start = self.head_and_wal_tail_cache.start_head(&self.namespace_id);
         let Some(position) = self.current() else {
-            return false;
+            return;
         };
         self.insert_tail(&position);
         start.install(CachedHead::new(
@@ -336,7 +335,6 @@ impl ReadPositionSlot {
             position.basis().checked().clone(),
         ));
         *self.lock() = None;
-        true
     }
 
     /// Removes the position that the engine no longer has, after a change
