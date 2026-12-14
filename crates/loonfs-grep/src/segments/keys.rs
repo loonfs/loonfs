@@ -119,15 +119,16 @@ impl<S: ObjectStore + ?Sized> GrepSegments<'_, S> {
     /// covers none of the keys.
     ///
     /// The segments are read `in_flight` at a time. The filter and index reads
-    /// of a batch all finish before its data blocks are read, with at most
-    /// `in_flight` of them in flight, and then the next batch starts. A
-    /// sliding window over both stages would keep a segment's started index
-    /// read without polling it while the window of data block reads was
-    /// full, and a read that isn't polled can hold what the polled reads
-    /// need, such as the store's credentials while it refreshes them. Reading
-    /// a batch's data blocks right after its index blocks, rather than after
-    /// every segment's, also reads a block that a whole-segment load cached
-    /// before later segments' loads can evict it.
+    /// of a batch all finish before the batch's data blocks are read, with at
+    /// most `in_flight` data block reads in flight, and then the next batch
+    /// starts. A sliding window over both stages would keep a segment's
+    /// started index read without polling it while the window of data block
+    /// reads was full, and a read that isn't polled can keep something that
+    /// the polled reads need, such as the store's credentials while that read
+    /// refreshes them. Reading a batch's data blocks right after the batch's
+    /// index blocks, rather than after every segment's index block, also
+    /// reads a block that a whole-segment load cached before later segments'
+    /// loads can evict that block.
     pub(super) async fn rows_at_keys(
         &self,
         segments: &[ExtensionSegmentRef],
@@ -420,7 +421,7 @@ mod tests {
         }
     }
 
-    /// Lets one GET run at a time: a GET holds the store's only slot until
+    /// Lets one GET run at a time: a GET keeps the store's only slot until
     /// its future finishes or is dropped.
     #[derive(Debug)]
     struct OneGetAtATime(Arc<Semaphore>);
@@ -445,11 +446,12 @@ mod tests {
     ///
     /// The lookup reads two segments without a cache, two reads at a time.
     /// The slot goes to the first segment's filter read, then the second's,
-    /// then the first's index read, then the second's. When the first
-    /// segment's index read finishes, the slot goes to the second segment's
-    /// index read, and the first segment's two data blocks wait for it. A
-    /// lookup that read the first segment's data blocks without polling the
-    /// second segment's index read would wait for the slot for ever.
+    /// then the first segment's index read, then the second's. So when the
+    /// first segment's index read finishes, the slot goes to the second
+    /// segment's index read, and the first segment's two data block reads
+    /// wait for that read. A lookup that read the first segment's data blocks
+    /// without polling the second segment's index read would never get the
+    /// slot.
     #[tokio::test]
     async fn a_lookup_finishes_when_its_store_runs_one_get_at_a_time() {
         let directory = tempfile::tempdir().expect("tempdir");

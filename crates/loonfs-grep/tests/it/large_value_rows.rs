@@ -2,15 +2,15 @@
 //! the first read of a value's rows covers.
 //!
 //! A page reads the first rows of the values ahead of the one it examines,
-//! and the rest of a value's rows while it examines the value. A value's rows
-//! end in the data block where the next value's rows start, so the next
-//! value's first read and the rest of the first value's rows need the same
-//! block. The test holds the store's reads so that the next value's read
-//! asks for that block before the first value's rows are read past their
-//! first read, and checks that the page finishes and returns the same page
-//! as when nothing is held. A walk that kept the next value's read without
-//! polling it while it read the first value's later rows would wait for that
-//! block for ever.
+//! and the rest of a value's rows while it examines the value. The last read
+//! of a value's rows ends with the data block where the next value's rows
+//! start, so the next value's first read and the rest of the first value's
+//! rows need the same block. The test parks the store's reads so that the
+//! next value's read asks for that block before the first value's rows are
+//! read past their first read, and checks that the page finishes and
+//! returns the same page as when nothing is parked. A walk that kept the
+//! next value's read without polling it while it read the first value's
+//! later rows would never get that block.
 
 use crate::common::{
     default_block_cache, drive_worker_to_current, grep_with, page_request, publish_prepared_files,
@@ -41,8 +41,8 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 /// Files of the value that the page rejects. A data block stores a few
-/// hundred rows, so its rows span about 8 blocks: more than the 4 blocks of
-/// the first read of a value's rows.
+/// hundred rows, so the value's rows span about 8 blocks, which is more than
+/// the 4 blocks of the first read of a value's rows.
 const REJECTED_FILES: usize = 3000;
 /// Files of the matching value.
 const MATCHING_FILES: usize = 20;
@@ -84,11 +84,11 @@ struct TwoValues {
 }
 
 /// Prepares two values, so a page over them rejects the first in content
-/// order and then matches the second, whose rows start in the first value's
-/// last block.
+/// order and then matches the second.
 ///
-/// Each value has a line that the other lacks, and the grams of that line,
-/// so the pattern of either line admits both values. Both values are larger
+/// Each value has a line that the other value lacks, and it also contains
+/// every gram of the other value's line, so the pattern of either line
+/// admits both values. Both values are larger
 /// than the inline limit, so a prepared value's content ID is the one the
 /// index keys its rows by.
 async fn two_values(namespace: &Namespace<Writable>) -> TwoValues {
@@ -137,11 +137,11 @@ impl Held {
     }
 }
 
-/// Returns the reads to hold, from the blocks of the segment that holds the
+/// Returns the reads to park, from the blocks of the segment that stores the
 /// rejected value's `content_revisions` rows.
 ///
 /// A read of the rejected value's rows reads the blocks that
-/// `index_blocks_for_key_range` gives for its prefix, which end with the
+/// `index_blocks_for_key_range` returns for its prefix, which end with the
 /// first block whose last key is at or past the prefix's upper bound. The
 /// matching value's rows start in that block, whether or not the rejected
 /// value's rows end in it, so the rest of the rejected value's rows and the
@@ -165,8 +165,9 @@ async fn held_blocks(
         let start = loonfs_types::usize_from_u64(segment.index_block.offset);
         let index =
             decode_index_block(&bytes[start..], &segment.index_block).expect("decode index");
-        // Each block's revision rows of the rejected and the matching value,
-        // and the rejected value's row key prefix.
+        // The blocks that store the rejected value's revision rows, the first
+        // block that stores the matching value's, and the rejected value's
+        // row key prefix.
         let mut rejected_blocks = Vec::new();
         let mut matching_first = None;
         let mut rejected_prefix = None;
@@ -227,8 +228,8 @@ async fn held_blocks(
 #[tokio::test]
 async fn a_page_reads_a_value_whose_rows_span_more_blocks_than_its_first_read() {
     let directory = tempdir().expect("directory");
-    // Once `held` is set, the outer gate holds the rejected value's first
-    // read, the inner gate holds the reads of its later blocks, and the
+    // Once `held` is set, the outer gate parks the rejected value's first
+    // read, the inner gate parks the reads of its later blocks, and the
     // count records the first read's blocks as they finish.
     let held = Arc::new(OnceLock::<Held>::new());
     let counted = CountFinished::new({
@@ -269,8 +270,8 @@ async fn a_page_reads_a_value_whose_rows_span_more_blocks_than_its_first_read() 
     let store: SharedObjectStore = first.clone();
     let namespace_id = NamespaceId::parse("large-values").expect("namespace id");
     let (_writer, namespace) = writable_namespace(&store, &namespace_id).await;
-    // The words of both values give the segment enough gram rows to be
-    // larger than the 128 KiB that a reader fetches whole, so the page reads
+    // The words in both values add enough gram rows that the segment is
+    // larger than the 128 KiB that a reader loads whole, so the page reads
     // each data block on its own.
     let TwoValues {
         rejected,
@@ -302,8 +303,8 @@ async fn a_page_reads_a_value_whose_rows_span_more_blocks_than_its_first_read() 
 
     // A page with a cold block cache. While the rejected value's first read
     // waits, the matching value's first read asks for the block that its
-    // rows start in. Once the store releases the first read and its blocks
-    // have been read, the store releases the later blocks, and the page has
+    // rows start in. Once the test releases the first read and its blocks
+    // have been read, the test releases the later blocks, and the page has
     // to finish.
     let service = GrepService::new(default_block_cache());
     first.arm();
@@ -339,7 +340,7 @@ async fn a_page_reads_a_value_whose_rows_span_more_blocks_than_its_first_read() 
         .expect("the page finishes once the store releases its reads")
         .expect("held page");
 
-    // The same page with a cold block cache and nothing held.
+    // The same page with a cold block cache and nothing parked.
     let unheld = bounded(
         Duration::from_secs(20),
         grep_with(
@@ -372,7 +373,8 @@ async fn a_page_reads_a_value_whose_rows_span_more_blocks_than_its_first_read() 
 /// files, a page ends with a cursor after the 4,096th file in walk order
 /// when a file follows it, and with no cursor when the 4,096th file is the
 /// last. A rejected value of 4,096 files, and one of 4,097, take two pages,
-/// whose first ends after the 4,096th rejected file; one of 4,076 takes one.
+/// and the first page ends after the 4,096th rejected file. A rejected value
+/// of 4,076 files takes one page.
 #[tokio::test]
 async fn a_page_ends_at_the_examined_budget_with_a_cursor_only_when_files_remain() {
     for rejected_files in [
@@ -438,7 +440,7 @@ async fn a_page_ends_at_the_examined_budget_with_a_cursor_only_when_files_remain
         let mut pages = Vec::new();
         let mut cursor = None;
         // Three pages are more than any case takes, so a cursor that repeats
-        // fails the test instead of paging for ever.
+        // fails the test instead of paging without end.
         for _ in 0..3 {
             let page = bounded(
                 Duration::from_secs(20),

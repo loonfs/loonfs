@@ -3,14 +3,14 @@
 //! A page resolves its candidates in batches through
 //! `stat_current_files_by_inode` and reads their content in an ordered queue
 //! of content reads. Both take read permits from the runtime's execution
-//! budget. These tests run first pages, each over a namespace of its own,
-//! whose candidates need several batches. The store serves the first
-//! value's content of each namespace and
-//! holds every other content read, so each page fills its queue of content
-//! reads, takes its first result, and asks for a read permit for its next
-//! batch while its other reads hold permits. The store releases the reads
-//! only once every page has taken its first result and asked for that
-//! permit, and the pages then have to finish, with the permits returned.
+//! budget. The test runs first pages, each over a namespace of its own,
+//! whose candidates need several batches. The store serves the content of
+//! each namespace's first value and parks every other content read, so each
+//! page fills its queue of content reads, takes its first result, and asks
+//! for a read permit for its next batch while its other reads have permits.
+//! The test releases the parked reads only once every page has taken its
+//! first result and asked for that permit, and the pages then have to
+//! finish, with the permits returned.
 
 use crate::common::{
     page_request, publish_prepared_files, request, share_writer, CountFinished, GrepHost,
@@ -58,12 +58,13 @@ type PageStore = BlockingStore<InterceptStore<LocalFsStore, CountFinished<Select
 /// reader draws from `budget`, and returns the budget's counts if the pages
 /// are still running after the timeout.
 ///
-/// The store releases the parked content reads once every page has read its
-/// namespace's first value's content and the pages have 32 reads each
-/// running or waiting. A page has at most 32 content reads, and once its first read
-/// has finished it has at most 31 until it takes the first result and asks
-/// for its second batch. So every page has taken its first result and asked
-/// for the second batch's permit before the store releases anything.
+/// The function releases the parked content reads once every page has read
+/// its namespace's first value's content and the budget counts 32 reads
+/// running or waiting for each page. A page has at most 32 content reads,
+/// and once its first read has finished it has at most 31 until it takes the
+/// first result and asks for its second batch. So every page has taken its
+/// first result and asked for the second batch's permit before the function
+/// releases anything.
 async fn run_pages(
     blocking: &PageStore,
     host: &GrepHost,
@@ -208,13 +209,13 @@ async fn concurrent_grep_pages_finish_whatever_the_read_permits() {
     // asks for its second batch's permit with 31 content reads started, so it
     // needs 32 permits. 31 and 2 permits don't fit one page, 62 don't fit two,
     // and 40 and the default of 64 fit. With one page and 2 or 31 permits,
-    // the parked reads hold every permit while the page waits for one, so a
+    // the parked reads have every permit while the page waits for one, so a
     // walk that stopped polling its content reads while it waited for a
     // batch never finishes. With two pages and 62 permits, which page's
-    // reads hold the permits depends on the order the permits were granted,
+    // reads have the permits depends on the order the permits were granted,
     // and a permit can be free for a page's batch. In each case every page's
-    // first content read gets a permit before the parked reads hold them
-    // all, so the store can wait for it.
+    // first content read gets a permit before the parked reads have them
+    // all, so the test can wait for that read to finish.
     paging.store(true, Ordering::SeqCst);
     let default_permits = loonfs::DEFAULT_MAX_CONCURRENT_READS.get();
     let mut hung = Vec::new();

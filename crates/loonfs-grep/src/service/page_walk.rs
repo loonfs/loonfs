@@ -341,17 +341,19 @@ pub(super) struct GrepPage {
 /// until the page fills or one of its budgets runs out.
 ///
 /// Consecutive candidates with the same content value form one group, whose
-/// bytes the page reads once. The groups are the upstream of a buffered
-/// stream of content reads, with at most [`GREP_CONTENT_READS_IN_FLIGHT`] in
-/// flight, which returns their results in candidate order. Whenever the
-/// stream waits, it has polled every content read in flight and the
-/// resolution of the next candidates, if one has started. The stream polls
-/// the resolution only while fewer than that many reads are in flight, and
-/// only the resolution adds reads, so a resolution that has started never
-/// waits for room in the queue. The page never keeps a started future that
-/// it isn't polling: a content read that has a read permit keeps running
-/// while the next candidates wait for one. A page that fills drops the reads
-/// still in flight, so it discards at most that many reads.
+/// bytes the page reads once. The walk resolves the candidates into groups,
+/// and the groups are the upstream of a buffered stream of content reads,
+/// with at most [`GREP_CONTENT_READS_IN_FLIGHT`] in flight, which returns
+/// their results in candidate order. Whenever the stream waits, it has
+/// polled every content read in flight and the resolution of the next
+/// candidates, if one has started. The stream polls the resolution only
+/// while fewer than [`GREP_CONTENT_READS_IN_FLIGHT`] reads are in flight,
+/// and only the resolution adds reads, so a resolution that has started
+/// never waits for room in the queue. The page never keeps a started future
+/// that it isn't polling, so a content read that has a read permit keeps
+/// running while the next candidates wait for one. A page that fills drops
+/// the reads still in flight, so it discards at most
+/// [`GREP_CONTENT_READS_IN_FLIGHT`] reads.
 ///
 /// The candidate values map from the index's ordinals as the walk reaches
 /// them. The walk loads the first `content_revisions` rows of up to
@@ -407,8 +409,8 @@ struct PageCandidates {
     /// order.
     values: CandidateValues,
     /// The loaded values that the walk hasn't reached, in content order, each
-    /// with the outcome of its load, which the walk returns when it reaches
-    /// the value.
+    /// with the result of its load. The walk returns a load's error when it
+    /// reaches that value.
     loaded: VecDeque<Result<ValueFiles>>,
     current_value: Option<ValueFiles>,
     /// Checked candidates, each with its file's state and whether the page
@@ -424,7 +426,8 @@ struct PageCandidates {
     /// The group of the current content value, which the walk adds
     /// candidates to until a candidate with another value arrives.
     filling: Option<ValueGroup>,
-    /// Whether the walk has returned its last candidate.
+    /// Whether the walk has taken its last candidate, because the candidates
+    /// or one of the page's budgets ran out.
     exhausted: bool,
 }
 
@@ -476,8 +479,8 @@ impl PageCandidates {
         }
     }
 
-    /// Loads the first rows of the next [`GREP_READS_IN_FLIGHT`] candidate
-    /// values together, and returns once every load has finished.
+    /// Loads the first rows of up to the next [`GREP_READS_IN_FLIGHT`]
+    /// candidate values together, and returns once every load has finished.
     async fn load_values<S: ObjectStore>(&mut self, plan: &QueryPlan<'_, S>) -> Result<()> {
         let mut values = Vec::with_capacity(GREP_READS_IN_FLIGHT);
         while values.len() < GREP_READS_IN_FLIGHT {
