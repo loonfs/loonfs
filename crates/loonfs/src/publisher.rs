@@ -649,10 +649,12 @@ impl NamespacePublisher {
     /// [`Self::record_session_end`]). A publication of the lane records what
     /// it finds when it releases the lane (see [`Self::release_lane`]).
     ///
-    /// Reads have one source at a time. Every release that stores a position
-    /// drops the namespace's cached head first, because the cached head can
-    /// be older than the position, such as a head cached before the open's
-    /// claim. While a position is visible nothing installs a cached head:
+    /// Every release drops the namespace's cached head, so a head that a read
+    /// cached below the turn's puts is gone before any caller hears their
+    /// outcome: a release that stores a position drops it first, and the
+    /// others discard (see [`ReadPositionSlot::discard`]). Reads have one
+    /// source at a time, because the cached head can be older than the
+    /// position, such as a head cached before the open's claim. While a position is visible nothing installs a cached head:
     /// reads don't load (see [`HeadPositions::head_gate`]), a healthy end of
     /// the session installs the position itself as it removes it (see
     /// [`ReadPositionSlot::end_as_cached_head`]), and a discard installs
@@ -707,9 +709,13 @@ impl NamespacePublisher {
 
     /// Ends the session the first time this finds that its status ended it,
     /// whichever unit found out: cancels the session's stop, and so its
-    /// compaction, and records a fence in the `loonfs.publisher.sessions_fenced`
-    /// metric, or drops the namespace's cached reads for a deleted
-    /// namespace.
+    /// compaction, drops the namespace's cached head, and records a fence in
+    /// the `loonfs.publisher.sessions_fenced` metric.
+    ///
+    /// The cached head is dropped at every end (a fence, a deleted namespace
+    /// or a put whose outcome is unknown), whatever the slot has, because a
+    /// read can have cached it after the slot lost its position, and it can
+    /// be older than the store's head.
     ///
     /// A fenced session, and one whose namespace is gone, publishes nothing
     /// more and refuses new work (see [`Self::live_session`]). Its drain ends
@@ -726,16 +732,15 @@ impl NamespacePublisher {
             return;
         }
         self.stop.cancel();
+        self.context
+            .runtime_core
+            .invalidate_namespace_read_cache(&self.namespace_id);
         if fenced {
             self.context
                 .runtime_core
                 .instruments()
                 .publisher
                 .session_fenced();
-        } else {
-            self.context
-                .runtime_core
-                .invalidate_namespace_read_cache(&self.namespace_id);
         }
     }
 

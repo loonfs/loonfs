@@ -1292,11 +1292,96 @@ async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publ
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that a session that records its end drops the namespace's cached
+/// head even when the slot has no position, so the next `eventual` read sees
+/// the commits of the writer that fenced it.
+///
+/// A window change parks at its manifest put with the lane. A commit's WAL
+/// put is refused, which empties the slot and keeps the epoch, and a read
+/// then caches the namespace's head. Another writer claims the namespace and
+/// commits, and the parked put loses to the claim, so the lane's release
+/// records the fence while the slot is empty.
+#[tokio::test]
+async fn a_fence_found_with_an_empty_slot_drops_the_cached_head() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let store = Arc::new(FailStore::new(
+        BlockingStore::new(
+            LocalFsStore::new(temp_dir.path()).expect("store"),
+            KeyPredicate::manifest(&namespace_id),
+            OperationSelector::PutCreateIfAbsent,
+        ),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+        OperationSelector::PutCreateIfAbsent,
+        InjectedError::PermissionDenied("refused WAL put".to_owned()),
+    ));
+    let writer = writer_with_a_long_staleness(store.clone() as SharedStore).await;
+    let namespace = publish_once_into_each(&writer, std::slice::from_ref(&namespace_id))
+        .await
+        .pop()
+        .expect("one namespace");
+
+    store.inner().block_next();
+    let changing = namespace.clone();
+    let change = tokio::spawn(async move {
+        changing
+            .set_retention_window(Some(
+                crate::RetentionWindow::new(2 * crate::GC_GRACE_WINDOW_MS)
+                    .expect("a window longer than the grace window"),
+            ))
+            .await
+    });
+    bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
+        .await
+        .expect("the window change reaches its manifest put");
+    store.fail_next(1);
+    namespace
+        .commit_candidate(CommitCandidate::new(create_directory_request(
+            "refused", "refused",
+        )))
+        .await
+        .expect_err("the WAL put is refused");
+    assert!(namespace.session().publisher.read_position.is_empty());
+    namespace.stat("/").await.expect("a read caches the head");
+
+    let rival =
+        crate::LoonFs::builder_with_store(store.clone() as SharedStore, crate::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("writer-b"))
+            .build()
+            .await
+            .expect("rival")
+            .with_actor(loonfs_test_support::test_actor());
+    let rival_commit = rival
+        .open_namespace(&namespace_id)
+        .await
+        .expect("the rival claims")
+        .commit_candidate(CommitCandidate::new(create_directory_request(
+            "rival", "rival",
+        )))
+        .await
+        .expect("the rival commits");
+    store.inner().release();
+    let changed = bounded(Duration::from_secs(10), change)
+        .await
+        .expect("the window change settles")
+        .expect("join the window change");
+    assert_matches!(changed, Err(Error::Core(CoreError::WriterFenced(_))));
+
+    let entry = namespace
+        .stat("/rival")
+        .await
+        .expect("the read after the fence sees the rival's commit");
+    assert_eq!(entry.head_seq, rival_commit.committed_seq);
+    rival.shutdown().await.expect("rival shutdown");
+    writer.shutdown().await.expect("shutdown");
+}
+
 /// Checks that a read after a commit's acknowledgement sees the commit when
 /// the commit's WAL put succeeded beside a request that found a segment of
 /// the batch's view missing, so the session kept no position. A read before
-/// the batch caches a head below the commit, and the batch drops it because
-/// it wrote a sequence (see `publish_once`). The other request's second
+/// the batch caches a head below the commit, and the engine's release drops
+/// it, as every release does (see `NamespacePublisher::release_engine`).
+/// The other request's second
 /// attempt fails its load, so nothing restores a position before the commit
 /// is acknowledged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
