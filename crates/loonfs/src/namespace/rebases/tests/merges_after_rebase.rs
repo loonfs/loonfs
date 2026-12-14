@@ -479,8 +479,11 @@ async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
         .await
         .expect("the replay");
     let mut requests = request_lines(&store.take());
-    // The fork's WAL reads run at once, so their order varies.
-    requests.get_mut(16..23).expect("the WAL reads").sort();
+    // Discovery reads the fork's WAL in windows of one, two and four objects.
+    // The reads within a window run at once, so their order varies.
+    for window in [17..19, 19..23] {
+        requests.get_mut(window).expect("a WAL window").sort();
+    }
     assert_eq!(
         requests,
         [
