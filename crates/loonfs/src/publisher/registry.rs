@@ -133,6 +133,37 @@ pub(crate) struct PublisherRegistry {
     pub(super) shared: Arc<RegistryShared>,
 }
 
+/// The head gates of a runtime's namespaces, kept weakly, so a gate that
+/// nothing keeps is dropped.
+///
+/// A lookup that finds a live gate is one hash probe. A lookup that creates
+/// a gate removes the entries of dropped gates only once the table has twice
+/// the entries it had after the last removal, so creating N gates costs
+/// O(N) in all, and the table has at most twice the live gates that it had
+/// at the last removal, or two entries.
+#[derive(Default)]
+struct HeadGates {
+    gates: HashMap<NamespaceId, Weak<tokio::sync::RwLock<()>>>,
+    /// The number of entries after the last removal of dropped gates.
+    pruned_len: usize,
+}
+
+impl HeadGates {
+    fn get_or_create(&mut self, namespace_id: &NamespaceId) -> Arc<tokio::sync::RwLock<()>> {
+        if let Some(gate) = self.gates.get(namespace_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        if self.gates.len() >= 2 * self.pruned_len.max(1) {
+            self.gates.retain(|_, gate| gate.strong_count() > 0);
+            self.pruned_len = self.gates.len();
+        }
+        let gate = Arc::default();
+        self.gates
+            .insert(namespace_id.clone(), Arc::downgrade(&gate));
+        gate
+    }
+}
+
 /// State shared by all publishers in this registry: their context, the
 /// session table, the table's shares of the publisher's counts, and the
 /// count of contained panics.
@@ -140,12 +171,8 @@ pub(super) struct RegistryShared {
     pub(super) context: Arc<PublisherContext>,
     state: Mutex<RegistryState>,
     /// The head gate of each namespace that a read or a session of this
-    /// runtime keeps (see [`HeadPositions::head_gate`]). Weak, so a gate that
-    /// nothing keeps is dropped. A lookup that finds a live gate is one hash
-    /// probe, and only a lookup that creates a gate removes the entries of
-    /// dropped gates, so the map has the live gates and the gates dropped
-    /// since the last creation.
-    head_gates: Mutex<HashMap<NamespaceId, Weak<tokio::sync::RwLock<()>>>>,
+    /// runtime keeps (see [`HeadPositions::head_gate`]).
+    head_gates: Mutex<HeadGates>,
     /// The sessions in this table, as its share of the open sessions of
     /// every runtime on the recorder. The share is here and not with the
     /// runtime's instruments, which a read-only view of the runtime keeps
@@ -377,14 +404,7 @@ impl HeadPositions for RegistryShared {
     }
 
     fn head_gate(&self, namespace_id: &NamespaceId) -> Arc<tokio::sync::RwLock<()>> {
-        let mut gates = lock_state(&self.head_gates);
-        if let Some(gate) = gates.get(namespace_id).and_then(Weak::upgrade) {
-            return gate;
-        }
-        gates.retain(|_, gate| gate.strong_count() > 0);
-        let gate = Arc::default();
-        gates.insert(namespace_id.clone(), Arc::downgrade(&gate));
-        gate
+        lock_state(&self.head_gates).get_or_create(namespace_id)
     }
 
     fn settle_replaced_position<'a>(
@@ -710,5 +730,32 @@ impl PublisherRegistry {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks that the gate table doesn't grow without bound when gates are
+    /// created and dropped, and keeps the live ones.
+    #[test]
+    fn the_gate_table_stays_bounded_as_gates_come_and_go() {
+        let mut table = HeadGates::default();
+        let namespace = |index: usize| NamespaceId::parse(&format!("ns-{index}")).expect("id");
+        let live: Vec<_> = (0..10)
+            .map(|index| table.get_or_create(&namespace(index)))
+            .collect();
+        for index in 10..10_000 {
+            drop(table.get_or_create(&namespace(index)));
+            assert!(
+                table.gates.len() <= 2 * live.len() + 1,
+                "{}",
+                table.gates.len()
+            );
+        }
+        for (index, gate) in live.iter().enumerate() {
+            assert!(Arc::ptr_eq(gate, &table.get_or_create(&namespace(index))));
+        }
     }
 }
