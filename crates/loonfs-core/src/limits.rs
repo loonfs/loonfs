@@ -275,7 +275,7 @@ pub const PROVIDER_PUBLICATION_REQUEST_BOUND_MS: u64 =
 /// remain unreachable garbage-collection candidates. A commit batch has the
 /// same budget, from its commit time (the `committed_at_ms` that every
 /// commit of the batch records, read when the batch starts) until its WAL
-/// put is initiated, and a batch that exceeds it puts nothing (see
+/// put is initiated, and a batch that exceeds it sends no WAL put (see
 /// [`PUBLICATION_COMPLETION_BOUND_MS`]).
 pub const METADATA_PUBLICATION_BUDGET_MS: u64 = 15 * 60 * 1000;
 
@@ -462,13 +462,21 @@ pub const MAX_TAIL_COMMIT_AGE_MS: u64 = GC_GRACE_WINDOW_MS
 
 const _: () = assert!(MAX_TAIL_COMMIT_AGE_MS == 42_300_000);
 
-/// A retention advance moves the floor only past commits at least the grace
-/// window old, so a revision stays referenced for at least that long after a
-/// commit replaces it. A view at most the revalidation bound old, and a
-/// direct transfer URL it issued, read content that was referenced when the
-/// view was checked, and the margin keeps it referenced until the URL ends.
+/// A retention advance moves the floor only past commits whose commit time
+/// is at least the grace window old. A commit's WAL put starts within the
+/// publication budget of its commit time, and the provider applies it within
+/// the request bound, so with the clock allowance the commit is visible
+/// within the publication completion bound of its commit time. A revision
+/// that the commit replaces therefore stays referenced for at least the grace
+/// window minus that bound after the replacement is visible. A view at most
+/// the revalidation bound old, and a direct transfer URL it issued, read
+/// content that was referenced when the view was checked, so the
+/// revalidation bound and the URL's lifetime fit in what is left.
+///
+/// 25 min completion bound + 20 min revalidation + 15 min URL = 60 min, at
+/// most the 24 h grace window.
 const _: () = assert!(
-    READ_REVALIDATION_BOUND_MS + DIRECT_TRANSFER_URL_TTL_MS + GC_SAFETY_MARGIN_MS
+    PUBLICATION_COMPLETION_BOUND_MS + READ_REVALIDATION_BOUND_MS + DIRECT_TRANSFER_URL_TTL_MS
         <= GC_GRACE_WINDOW_MS
 );
 

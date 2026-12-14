@@ -119,11 +119,14 @@ pub(crate) struct PublicationClock<'a> {
 /// also checks how long ago its commit time was. If the commit time is more
 /// than the publication budget
 /// ([`METADATA_PUBLICATION_BUDGET_MS`](crate::limits::METADATA_PUBLICATION_BUDGET_MS))
-/// before that check, the batch sends nothing, as a fold over its budget
-/// does. A result that stands without the batch keeps its value, as it does
-/// after an expired evidence check, and every other candidate fails with
-/// `MetadataPublicationBudgetExceeded`, so the caller sends those commits
-/// again (format spec, "Clock and operation assumptions"). Every plan of the
+/// before that check, the batch sends no WAL put, as a fold over its budget
+/// sends no manifest put. A result that stands without the batch keeps its
+/// value, as it does after an expired evidence check: a receipt, a refusal
+/// that admission makes before it plans the candidate, and a refusal planned
+/// before the batch's first accepted candidate. Every other candidate,
+/// including a refusal planned against a view that includes an accepted
+/// candidate, fails with `MetadataPublicationBudgetExceeded`, so the caller
+/// sends those commits again (format spec, "Clock and operation assumptions"). Every plan of the
 /// batch starts after the batch's commit time, so the check also bounds the
 /// age of the content objects that a plan writes, which no root refers to
 /// until the put.
@@ -584,14 +587,9 @@ mod tests {
             )
             .await
             .expect("publish view");
-        let candidate = CommitCandidate::new(CommitIntent::single(
-            CommitId::parse("at-the-deadline").expect("commit id"),
-            loonfs_test_support::test_actor(),
-            None,
-            FilesystemOperation::CreateDirectory {
-                path: AbsolutePath::parse("/directory").expect("path"),
-                parents: false,
-            },
+        let candidate = CommitCandidate::new(crate::test_support::create_directory_request(
+            "at-the-deadline",
+            "directory",
         ));
         let wal_puts = || {
             write_keys(
@@ -629,6 +627,81 @@ mod tests {
                 );
                 assert_matches!(result.effect, PublishViewEffect::Unchanged);
                 assert_eq!(wal_puts(), 0);
+            }
+        }
+    }
+
+    /// Checks which refusals keep their result when a batch stops at its
+    /// budget check, by the order of the batch. B creates a directory under
+    /// a parent that doesn't exist, which fails whatever A, which creates
+    /// `/a`, does. Before any accepted commit, the batch plans against
+    /// durable state only, so B first keeps `PathNotFound`. After A is
+    /// accepted, B's refusal was planned against a view that includes A,
+    /// so it is treated as depending on the batch and fails with
+    /// `MetadataPublicationBudgetExceeded`, as A does.
+    #[tokio::test]
+    async fn a_refusal_after_an_accepted_commit_fails_when_the_batch_stops() {
+        use loonfs_test_support::clock::ManualClock;
+
+        let (_directory, store, namespace_id, context) = crate::test_support::created_namespace(
+            "demo",
+            crate::test_support::writer_at("writer", 1_000),
+        )
+        .await;
+        let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+        let acquired = namespace
+            .acquire_writer_epoch(&context.writer_id)
+            .await
+            .expect("acquire writer");
+        let view = namespace
+            .load_publish_metadata_view(
+                acquired,
+                crate::commit::publish_view::ViewStart::Load,
+                crate::test_support::observed_now(),
+            )
+            .await
+            .expect("publish view");
+        let accepted =
+            CommitCandidate::new(crate::test_support::create_directory_request("a", "a"));
+        let refused = CommitCandidate::new(crate::test_support::create_directory_request(
+            "b",
+            "missing/b",
+        ));
+        for (candidates, refused_index, refusal_kept) in [
+            (vec![refused.clone(), accepted.clone()], 0, true),
+            (vec![accepted.clone(), refused.clone()], 1, false),
+        ] {
+            let timer = std::sync::Arc::new(ManualClock::new(0));
+            let batch = OperationClock::start(context.now_ms, timer.clone());
+            timer.advance_ms(crate::limits::METADATA_PUBLICATION_BUDGET_MS + 1);
+            let result = publish_namespace_commits_batch_against_publish_view(
+                &candidates,
+                &view,
+                PublicationClock {
+                    batch: &batch,
+                    attempt: batch.observe(),
+                },
+                &crate::test_support::session_status(),
+            )
+            .await;
+            assert_matches!(result.effect, PublishViewEffect::Unchanged);
+            assert_matches!(
+                result.results[1 - refused_index],
+                Err(CoreError::MetadataPublicationBudgetExceeded { .. })
+            );
+            if refusal_kept {
+                assert_eq!(
+                    result.results[refused_index]
+                        .as_ref()
+                        .expect_err("the parent is missing")
+                        .code(),
+                    loonfs_types::ErrorCode::PathNotFound
+                );
+            } else {
+                assert_matches!(
+                    result.results[refused_index],
+                    Err(CoreError::MetadataPublicationBudgetExceeded { .. })
+                );
             }
         }
     }

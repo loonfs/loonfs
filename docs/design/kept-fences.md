@@ -103,7 +103,7 @@ These parts of the format don't change:
 
 No rule depends on how long ago any process observed the WAL tip. These time rules remain on the write path:
 
-- The output-age budgets of a manifest publication, a compaction, and a commit batch.
+- The output-age budgets of a manifest publication and a compaction, and a commit batch's publication budget from its commit time.
 - The expiry of content-admission evidence.
 - The lifetime of an operation snapshot and of the content proofs of the operation's plan (`OPERATION_SNAPSHOT_TTL_MS`).
 

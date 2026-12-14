@@ -818,26 +818,38 @@ async fn a_batch_planned_longer_ago_than_the_budget_fails_and_succeeds_when_sent
 /// than the budget after that plan started, and sends no WAL put. The
 /// evidence of staged content expires during the first plan, so the batch
 /// plans again. Each plan writes a span object for a fork's append to an
-/// inherited file whose layout is an inline extent, and the store stops
-/// each plan at that write for 10 minutes.
+/// inherited file whose layout is an inline extent, and the store moves the
+/// clock 10 minutes at each content write, so the batch writes two.
 #[tokio::test]
 async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
     use crate::path::write::CommitIntent;
     use loonfs_test_support::clock::ManualClock;
-    use loonfs_test_support::stores::{BlockingStore, OperationSelector};
+    use loonfs_test_support::stores::OperationSelector;
 
     const STOP_MS: u64 = 10 * 60 * 1000;
     let (file, _) = split_file(b"a fork appends to rows that it inherited", 0).await;
     let target = NamespaceId::parse("inline-fork").expect("fork id");
     file.fork(&target).await;
     let pool_id = crate::test_support::load_pool_id(file.store.inner(), &target).await;
-    let blocked = Arc::new(BlockingStore::new(
+    let timer = Arc::new(ManualClock::new(0));
+    let content = KeyPredicate::prefix(loonfs_objectstore::keys::content_prefix(&pool_id));
+    let slowed = Arc::new(FailStore::matching(
         Arc::clone(&file.store),
-        KeyPredicate::prefix(loonfs_objectstore::keys::content_prefix(&pool_id)),
-        OperationSelector::Put,
+        {
+            let timer = Arc::clone(&timer);
+            move |operation| {
+                let content_write = OperationSelector::Put.matches(operation.kind())
+                    && content.matches(operation.key());
+                if content_write {
+                    timer.advance_ms(STOP_MS);
+                }
+                content_write
+            }
+        },
+        InjectedError::PreconditionFailed,
     ));
     let mut engine = NamespaceCommitEngine::new(
-        crate::test_support::namespace_store(Arc::clone(&blocked), &target),
+        crate::test_support::namespace_store(Arc::clone(&slowed), &target),
         WriterId::parse("writer").expect("writer"),
     );
     engine.load_position_alone().await.expect("acquire writer");
@@ -848,19 +860,13 @@ async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
     .content_ref()
     .clone();
     // The commit time is 1_000, and the evidence expires before the first
-    // plan's stop ends.
+    // plan's content write ends.
     let expiring = CommitCandidate::prepared(
         CommitIntent::single(
             CommitId::parse("expiring").expect("commit id"),
             loonfs_test_support::test_actor(),
             None,
-            FilesystemOperation::PutFile {
-                path: AbsolutePath::parse("/staged").expect("path"),
-                content: loonfs_types::FileContent::Ref(staged.clone()),
-                behavior: DestinationBehavior::NoReplace,
-                expected_inode_id: None,
-                expected_revision_no: None,
-            },
+            put("/staged", &staged),
         ),
         vec![PreparedContent::for_staged_content(
             target.clone(),
@@ -869,21 +875,9 @@ async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
         )],
     );
     let candidates = [expiring, request("append", vec![append("/file-0", b"?")])];
-    let timer = Arc::new(ManualClock::new(0));
     let clock = crate::time::OperationClock::start(1_000, timer.clone());
     file.store.reset();
-    blocked.block_next();
-    let published = engine.publish_batch_alone(&candidates, &clock);
-    let stop_each_plan = async {
-        for _ in 0..2 {
-            blocked.wait_until_blocked().await;
-            timer.advance_ms(STOP_MS);
-            blocked.release();
-            blocked.block_next();
-        }
-    };
-    let (outcome, ()) = tokio::join!(published, stop_each_plan);
-    blocked.release();
+    let outcome = engine.publish_batch_alone(&candidates, &clock).await;
     let [expired, late] = outcome.results.as_slice() else {
         panic!("expected a result per candidate");
     };
@@ -895,6 +889,7 @@ async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
         late,
         Err(CoreError::MetadataPublicationBudgetExceeded { .. })
     );
+    assert_eq!(slowed.attempts(), 2, "each plan writes one content object");
     assert_eq!(wal_puts(&file, &target), 0, "the late batch sent a WAL put");
 }
 
