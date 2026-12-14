@@ -578,17 +578,28 @@ pub(crate) async fn in_walk_order<const N: usize>(
 }
 
 /// Publishes `count` files under `/{prefix}-{index}.txt` that hold one value
-/// of `content`, in one commit.
+/// of `content`, in one commit, and returns the value's content ID.
 pub(crate) async fn publish_one_value_files(
     namespace: &loonfs::Namespace<Writable>,
     prefix: &str,
     count: usize,
     content: &[u8],
-) {
+) -> loonfs_types::ContentId {
     let prepared = namespace
         .prepare_content(content)
         .await
         .expect("prepare shared content");
+    publish_prepared_files(namespace, prefix, count, prepared).await
+}
+
+/// Publishes `count` files under `/{prefix}-{index}.txt` that hold the value
+/// that `prepared` names, in one commit, and returns its content ID.
+pub(crate) async fn publish_prepared_files(
+    namespace: &loonfs::Namespace<Writable>,
+    prefix: &str,
+    count: usize,
+    prepared: loonfs::publish::PreparedContent,
+) -> loonfs_types::ContentId {
     let content_ref = prepared.content_ref().clone();
     let operations = (0..count)
         .map(|index| FilesystemOperation::PutFile {
@@ -611,6 +622,7 @@ pub(crate) async fn publish_one_value_files(
         .commit_candidate(CommitCandidate::prepared(intent, vec![prepared]))
         .await
         .expect("publish batch files");
+    content_ref.content_id
 }
 
 /// Publishes `count` files under `/{prefix}-{index}.txt` that hold `content`,

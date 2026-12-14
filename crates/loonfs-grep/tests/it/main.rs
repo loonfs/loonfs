@@ -18,5 +18,6 @@ mod grep_service_differential;
 mod grep_step_permits;
 mod grep_steps;
 mod grep_worker;
+mod large_value_rows;
 mod later_pages;
 mod replaced_manifests;
