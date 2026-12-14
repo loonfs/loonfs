@@ -488,13 +488,14 @@ fn cached_head(anchor: &NamespaceReadAnchor, observed: Observation) -> CachedHea
 /// The head gates of a runtime's namespaces, kept weakly, so a gate that
 /// nothing keeps is dropped.
 ///
-/// A lookup that finds a live gate is one hash probe. A lookup that creates
-/// a gate removes the entries of dropped gates only once the table has twice
-/// the entries it had after the last removal, so creating N gates costs
-/// O(N) in all, and the table has at most twice the live gates that it had
-/// at the last removal, or two entries. A scan of the table visits every
-/// slot that the table has allocated, not only its entries, so a removal
-/// also shrinks the allocation to the remaining entries.
+/// A lookup that finds a live gate is one hash probe. The entries of dropped
+/// gates are removed only when a lookup creates a gate, each time the table
+/// has doubled since the last removal, so creating N gates costs O(N) in
+/// all. The table has at most about twice the gates that were in use at the
+/// last removal (or two entries), and a table that stops creating gates
+/// keeps its size. A scan of the table visits every slot that the table has
+/// allocated, not only its entries, so a removal also shrinks the allocation
+/// to the remaining entries.
 #[derive(Default)]
 pub(super) struct HeadGates {
     gates: HashMap<NamespaceId, Weak<tokio::sync::RwLock<()>>>,
@@ -524,10 +525,11 @@ mod tests {
     use super::*;
     use crate::NamespaceId;
 
-    /// Checks that the gate table doesn't grow without bound when gates are
-    /// created and dropped, and keeps the live ones.
+    /// Checks that while gates are created and dropped, the table stays
+    /// within about twice the gates in use at its last removal, and keeps
+    /// the live ones.
     #[test]
-    fn the_gate_table_stays_bounded_as_gates_come_and_go() {
+    fn the_gate_table_stays_within_twice_the_gates_in_use_at_its_last_removal() {
         let mut table = HeadGates::default();
         let namespace = |index: usize| NamespaceId::parse(format!("ns-{index}")).expect("id");
         let live: Vec<_> = (0..10)
@@ -545,11 +547,13 @@ mod tests {
             assert!(Arc::ptr_eq(gate, &table.get_or_create(&namespace(index))));
         }
     }
-    /// Checks that the table shrinks once many live gates are dropped, so
-    /// each later removal of dropped gates scans a table the size of the live
-    /// gates, and not one the size of the old peak.
+
+    /// Checks that once many live gates are dropped, the next removal, which
+    /// a later creation of a gate starts, gives back the table's room, so the
+    /// removals after it scan a table the size of the gates in use and not
+    /// one the size of the old peak.
     #[test]
-    fn the_gate_table_shrinks_after_its_live_gates_are_dropped() {
+    fn a_removal_gives_back_the_room_of_the_dropped_gates() {
         let mut table = HeadGates::default();
         let namespace = |index: usize| NamespaceId::parse(format!("ns-{index}")).expect("id");
         let peak: Vec<_> = (0..10_000)
