@@ -640,6 +640,144 @@ async fn a_forks_append_to_an_inherited_file_writes_the_inline_extent_to_an_obje
     }
 }
 
+/// Checks that a batch whose plan started more than the publication budget
+/// before its final check ends with `metadata_publication_budget_exceeded`
+/// and puts no WAL object, so no commit refers to a span object that its plan
+/// wrote and a pool collection deleted meanwhile, and that the same commits
+/// sent again succeed. In a fork, an append to an inherited file whose layout
+/// is an inline extent, and a copy of a file whose layout ends in one, each
+/// make validation write a span object. A second commit's span write in the
+/// same batch stops the plan after the first object is written, while the
+/// batch's clock passes the budget and a collection deletes the first object.
+#[tokio::test]
+async fn a_batch_planned_longer_ago_than_the_budget_fails_and_succeeds_when_sent_again() {
+    use loonfs_test_support::clock::ManualClock;
+    use loonfs_test_support::stores::{BlockingStore, MetadataMapStore, OperationSelector};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cases = [
+        ("append", 0, append("/file-0", b"?"), "/file-0", 2),
+        ("copy", 22, copy("/file-0", "/copy-0"), "/copy-0", 1),
+    ];
+    for (case, split, operation, path, revision_no) in cases {
+        let (file, _) = split_file(b"a fork appends to rows that it inherited", split).await;
+        // An inherited file of one inline extent, whose append's span write
+        // is where the plan stops.
+        let mut source = file.commit_engine().await;
+        publish(
+            &mut source,
+            &crate::test_support::writer_at("writer", 1_000),
+            candidate("pause", vec![inline(Bytes::from_static(b"pause"))]),
+        )
+        .await
+        .expect("publish the file that the plan stops at");
+        source.fold().await.expect("fold");
+        let target = NamespaceId::parse("inline-fork").expect("fork id");
+        file.fork(&target).await;
+        let pool_id = crate::test_support::load_pool_id(file.store.inner(), &target).await;
+        let content_prefix = loonfs_objectstore::keys::content_prefix(&pool_id);
+        let content_puts = AtomicUsize::new(0);
+        let blocked = Arc::new(BlockingStore::matching(
+            Arc::clone(&file.store),
+            move |op| {
+                op.key().starts_with(&content_prefix)
+                    && OperationSelector::Put.matches(op.kind())
+                    && content_puts.fetch_add(1, Ordering::SeqCst) == 1
+            },
+        ));
+        let mut engine = NamespaceCommitEngine::new(
+            crate::test_support::namespace_store(Arc::clone(&blocked), &target),
+            WriterId::parse("writer").expect("writer"),
+        );
+        engine.load_position_alone().await.expect("acquire writer");
+        blocked.block_next();
+        let timer = Arc::new(ManualClock::new(0));
+        let clock = crate::time::OperationClock::start(1_000, timer.clone());
+        let candidates = [
+            request(case, vec![operation]),
+            request("stop", vec![append("/pause-0", b"!")]),
+        ];
+        let chain_spans = || {
+            crate::test_support::span_object_keys(
+                file.store.as_ref(),
+                &pool_id,
+                &file.content_ref.content_id,
+            )
+        };
+        let folded = chain_spans().await;
+        let published = engine.publish_batch_alone(&candidates, &clock);
+        let collect_while_stopped = async {
+            blocked.wait_until_blocked().await;
+            let mut written = chain_spans().await;
+            written.retain(|key| !folded.contains(key));
+            let [collected] = <[String; 1]>::try_from(written)
+                .expect("validation wrote one span object of the file's chain");
+            timer.advance_ms(crate::limits::METADATA_PUBLICATION_BUDGET_MS + 1);
+            let aged = MetadataMapStore::aged(
+                Arc::clone(&file.store),
+                KeyPredicate::prefix(loonfs_objectstore::keys::content_prefix(&pool_id)),
+            );
+            let report = crate::test_support::pool_store(aged, &pool_id)
+                .gc(
+                    None,
+                    &crate::test_support::writer_at(
+                        "collector",
+                        crate::limits::GC_GRACE_WINDOW_MS + 2_000,
+                    )
+                    .clock(),
+                )
+                .await
+                .expect("pool collection");
+            assert_eq!(report.deleted.content_objects, 1, "{case}: {report:?}");
+            blocked.release();
+            collected
+        };
+        let (late, collected) = tokio::join!(published, collect_while_stopped);
+        for result in late.results {
+            assert_matches!(
+                result,
+                Err(CoreError::MetadataPublicationBudgetExceeded { .. }),
+                "{case}"
+            );
+        }
+        assert!(
+            crate::test_support::commit_wal_keys(file.store.as_ref(), &target)
+                .await
+                .is_empty(),
+            "{case}: the late batch put a WAL object"
+        );
+        let again = engine
+            .publish_batch(
+                &candidates,
+                &crate::test_support::writer_at("writer", 2_000).clock(),
+            )
+            .await;
+        for result in again.results {
+            result.unwrap_or_else(|error| panic!("{case}: {error}"));
+        }
+        let fork = file.in_fork(&target);
+        assert!(
+            fork.newest_layouts()
+                .await
+                .iter()
+                .filter_map(|(_, layout)| layout.as_ref())
+                .flat_map(|layout| &layout.extents)
+                .all(|extent| extent_object_key(&pool_id, extent) != collected),
+            "{case}: the published layouts list the collected object"
+        );
+        assert_eq!(
+            fork.revision(path, revision_no).await,
+            [
+                file.bytes.as_slice(),
+                if case == "append" { b"?" } else { b"" }
+            ]
+            .concat(),
+            "{case}"
+        );
+        assert_eq!(fork.revision("/pause-0", 2).await, b"pause!", "{case}");
+    }
+}
+
 /// Checks that a merge writes, for a chain whose layout in the fork ends in
 /// an inline extent, one span object with the inline extent's bytes followed by
 /// the fork's pending pieces that the merged reference needs, that the merge

@@ -11,6 +11,7 @@ use super::session_status::SharedWriterSessionStatus;
 use super::unit_report::stands_without_confirmation;
 use super::wal_payload_from_commit_plan;
 use crate::error::{CoreError, Result};
+use crate::limits::METADATA_PUBLICATION_BUDGET_MS;
 use crate::namespace::state::NamespaceReadState;
 use crate::path::write::PublishPlanningSession;
 use crate::phase::Phase;
@@ -111,6 +112,13 @@ pub(crate) struct PublicationClock<'a> {
 /// whose evidence expired, so a batch of N candidates plans again at most N
 /// times, N + 1 plans in all.
 ///
+/// No root refers to a content object that a plan writes until the WAL put,
+/// so a batch whose plan started more than [`METADATA_PUBLICATION_BUDGET_MS`]
+/// before that check ends with `MetadataPublicationBudgetExceeded` and sends
+/// nothing, as a fold over its budget does, and the caller sends its commits
+/// again (format spec, "Clock and operation assumptions"). The budget runs
+/// from the start of the plan that the check follows.
+///
 /// A batch that returns, or is dropped, while it's still planning sends no
 /// put, so the session keeps its epoch.
 pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
@@ -140,6 +148,7 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
     let mut admission_now_ms = clock.batch.observed_at_ms(&clock.attempt);
     let mut settled = vec![None; candidates.len()];
     loop {
+        let planned = clock.batch.observe();
         let (mut slots, accepted_payloads) =
             plan_batch(candidates, view, clock.batch, admission_now_ms, &settled).await;
         let Some(commits) = WalCommits::new(accepted_payloads) else {
@@ -154,7 +163,17 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
             Err(error) => return abort_batch(slots, &error),
         };
         let resulting_head = view.head().after_wal_object(wal.envelope().payload());
-        let publication_now_ms = clock.batch.now_ms();
+        let check = clock.batch.observe();
+        let publication_now_ms = clock.batch.observed_at_ms(&check);
+        let plan_age_ms = planned.age_at(&check);
+        if plan_age_ms > METADATA_PUBLICATION_BUDGET_MS {
+            let error = CoreError::MetadataPublicationBudgetExceeded {
+                elapsed_ms: plan_age_ms,
+                budget_ms: METADATA_PUBLICATION_BUDGET_MS,
+            };
+            fail_unpublished_slots(&mut slots, &error);
+            return PublishBatchReport::unchanged(finish_batch_outcomes(slots));
+        }
         if !accepted_content_still_valid(candidates, &slots, namespace_id, publication_now_ms) {
             admission_now_ms = publication_now_ms;
             for (settled, slot) in settled.iter_mut().zip(slots) {
