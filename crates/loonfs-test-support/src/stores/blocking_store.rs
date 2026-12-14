@@ -269,10 +269,16 @@ mod tests {
         parked_put(&store, "parked-first").await;
         store.block_next();
         let mut second = pin!(parked_put(&store, "parked-second"));
-        assert!(
-            futures::poll!(second.as_mut()).is_pending(),
-            "the next arming parks"
-        );
+        let parked = crate::clock::bounded(Duration::from_secs(3_600), async {
+            tokio::select! {
+                biased;
+                () = store.wait_until_blocked() => true,
+                () = second.as_mut() => false,
+            }
+        })
+        .await
+        .expect("the put parks or finishes");
+        assert!(parked, "the next arming parks");
         store.release();
         second.await;
     }
