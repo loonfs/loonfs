@@ -1,7 +1,7 @@
 //! Tests a query whose cached head includes a manifest that a compaction or
 //! a reorganization replaced, after a collection removed that manifest's
 //! segments, and a query whose current manifest lists a missing segment, and
-//! the same two histories for a build step's basis.
+//! build and reorganize steps whose basis has one of those two histories.
 
 use crate::common::{
     control, drive_worker_to_current, page_request, request, writable_namespace, GrepHost,
@@ -267,9 +267,9 @@ async fn a_query_whose_current_manifest_lists_a_missing_index_segment_is_corrupt
     );
 }
 
-/// A namespace whose files have one uploaded content value, with grep
-/// enabled and built through every file, for a run of steps whose basis a
-/// disable replaces.
+/// A namespace whose files share one uploaded content value, with grep
+/// enabled and built through every file, for the tests of a run of index
+/// steps.
 struct IndexedNamespace {
     _directory: tempfile::TempDir,
     store: SharedObjectStore,
@@ -390,8 +390,9 @@ async fn a_build_step_whose_basis_a_disable_replaced_returns_manifest_replaced()
 /// returns `manifest_replaced` and not `index_corrupt`.
 ///
 /// The index has two runs, and the run's first step loads the basis with
-/// the default policy, under which no reorganization is due. The second step
-/// reorganizes at one run, so it reads the runs that the basis lists.
+/// the default policy, under which no reorganization is due. The second
+/// step's policy sets `max_runs` to one, so a reorganization is due and the
+/// step reads the runs that the basis lists.
 #[tokio::test]
 async fn a_reorganize_step_whose_basis_a_disable_replaced_returns_manifest_replaced() {
     let indexed = IndexedNamespace::new("grep-reorganize-replaced-basis", 2).await;
@@ -447,8 +448,8 @@ fn uploaded_text() -> Vec<u8> {
     b"needle ".repeat(16 * 1024)
 }
 
-/// Commits a file at `path` whose content is `content`, so the files that
-/// one uploaded content is committed to share one content value.
+/// Commits a file at `path` that refers to the uploaded `content`, so every
+/// file committed with the same `content` has one content value.
 async fn put_prepared(
     namespace: &Namespace<Writable>,
     path: &str,

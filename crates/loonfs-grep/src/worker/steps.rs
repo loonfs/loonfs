@@ -239,9 +239,9 @@ fn invalid_entry(basis: &ExtensionBasis, error: GrepEntryError) -> GrepError {
 /// the namespace, the install returns `writer_fenced`. A run that's dropped
 /// before it publishes leaves its segments to the collector. A step that
 /// finds a segment of the pending entry missing from the store returns
-/// `manifest_replaced` when a newer manifest replaced the change's basis, and
-/// drops the pending change as a refused install does. It returns
-/// `index_corrupt` when the basis is the current manifest.
+/// `manifest_replaced` when a newer manifest replaced the manifest that the
+/// change builds on, and drops the pending change as a refused install does.
+/// It returns `index_corrupt` when that manifest is still current.
 ///
 /// A builder's run (see [`GrepWorker::build`]) plans from a read-only handle
 /// instead, publishes nothing, and returns its change as a build result.
@@ -388,14 +388,15 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
 
     /// Returns `result`, a step's result, unless it's an index segment
     /// missing from the store and a newer manifest replaced the pending
-    /// change's basis. Then it returns `manifest_replaced` (see
+    /// change's basis.
+    ///
+    /// In that case this returns `manifest_replaced` (see
     /// [`GrepError::classify_missing_segment`]), because the step read the
     /// segments that the basis's entry lists, and a collection can delete
     /// them once a newer manifest, such as a disable's, doesn't list them.
-    ///
     /// A step that returns `manifest_replaced` drops the pending change, as
-    /// a refused install does, so the run's next step plans from the
-    /// session's position instead of reading the same missing segments.
+    /// a refused install does, so the run's next step loads a new basis
+    /// instead of reading the same missing segments.
     pub(super) async fn classify_index_result<T>(&mut self, result: Result<T>) -> Result<T> {
         let result = GrepError::classify_missing_segment(result, || {
             let pending = self

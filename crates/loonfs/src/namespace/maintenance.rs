@@ -456,15 +456,16 @@ impl<M: crate::Mode> Namespace<M> {
     }
 
     /// Returns `manifest_replaced` when a newer manifest replaced the manifest
-    /// of `basis`, an extension's basis of this namespace, and `Ok` when it
-    /// didn't, for an extension that finds one of the basis's segments
+    /// of `basis`, and `Ok` while that manifest is current.
+    ///
+    /// An extension calls this when it finds one of the basis's segments
     /// missing from the store. A collection can delete the segments of a
     /// replaced manifest, so the missing segment means a corrupt store only
     /// while the basis's manifest is current.
     ///
     /// # Panics
     ///
-    /// Panics if `basis` is a manifest of another namespace.
+    /// Panics if the manifest of `basis` belongs to another namespace.
     pub async fn ensure_basis_current(&self, basis: &ExtensionBasis) -> Result<()> {
         assert_eq!(
             basis.manifest().namespace_id,

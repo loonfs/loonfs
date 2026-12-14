@@ -146,12 +146,14 @@ impl GrepError {
     }
 
     /// Returns `result`, unless it's an index segment missing from the store
-    /// and the check that `ensure_current` starts fails. The check finds
-    /// whether the manifest that lists the segment is still current, and
-    /// when a newer manifest replaced it, this returns the check's
-    /// `manifest_replaced`, because a collection can delete the segments of a
-    /// replaced manifest. Under the current manifest the missing segment
-    /// stands as corruption.
+    /// and the check that `ensure_current` returns fails.
+    ///
+    /// The check finds whether the manifest that lists the segment is still
+    /// current. When a newer manifest replaced it, the check returns
+    /// `manifest_replaced`, and so does this function, because a collection
+    /// can delete the segments of a replaced manifest. Under the current
+    /// manifest the check passes, and the missing segment stands as
+    /// corruption.
     pub(crate) async fn classify_missing_segment<T, Check>(
         result: crate::Result<T>,
         ensure_current: impl FnOnce() -> Check,
