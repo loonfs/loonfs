@@ -252,7 +252,7 @@ pub enum CoreError {
         snapshot_id: loonfs_types::SnapshotId,
     },
     #[error(
-        "metadata publication ran out of its {budget_ms}ms budget after {elapsed_ms}ms \
+        "publication ran out of its {budget_ms}ms budget after {elapsed_ms}ms \
          and stopped before its next write"
     )]
     MetadataPublicationBudgetExceeded { elapsed_ms: u64, budget_ms: u64 },

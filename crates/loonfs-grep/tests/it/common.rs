@@ -18,10 +18,12 @@ use loonfs_grep::{
     GrepWorker, NamespaceReads, DEFAULT_GREP_BLOCK_CACHE_DECODED_BYTES,
     DEFAULT_GREP_PUBLISH_INTERVAL_MS,
 };
+use loonfs_test_support::stores::{Intercept, Interceptor, OperationContext, Outcome};
 use loonfs_types::GrepIndex;
 use loonfs_types::{
     AbsolutePath, CommitSeq, GrepRequest, GrepResponse, GrepScope, NamespaceId, PageRequest,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The writable runtime of each store that a test opened, with its wall
@@ -589,6 +591,17 @@ pub(crate) async fn publish_one_value_files(
         .prepare_content(content)
         .await
         .expect("prepare shared content");
+    publish_prepared_files(namespace, prefix, count, prepared).await;
+}
+
+/// Publishes `count` files under `/{prefix}-{index}.txt` that contain the
+/// value that `prepared` refers to, in one commit.
+pub(crate) async fn publish_prepared_files(
+    namespace: &loonfs::Namespace<Writable>,
+    prefix: &str,
+    count: usize,
+    prepared: loonfs::publish::PreparedContent,
+) {
     let content_ref = prepared.content_ref().clone();
     let operations = (0..count)
         .map(|index| FilesystemOperation::PutFile {
@@ -654,5 +667,61 @@ pub(crate) async fn publish_same_content_files(
         .map(|candidate| namespace.commit_candidate(candidate));
     for result in futures::future::join_all(submissions).await {
         result.expect("publish batch file");
+    }
+}
+
+/// Counts the store operations that `selects` picks once they finish
+/// without an error.
+pub(crate) struct CountFinished<F> {
+    selects: F,
+    finished: AtomicUsize,
+}
+
+impl<F> CountFinished<F> {
+    pub(crate) fn new(selects: F) -> Self {
+        Self {
+            selects,
+            finished: AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns the number of selected operations that have finished.
+    pub(crate) fn finished(&self) -> usize {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    /// Returns once `count` selected operations have finished.
+    pub(crate) async fn wait_for(&self, count: usize) {
+        while self.finished() < count {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+impl<F> std::fmt::Debug for CountFinished<F> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CountFinished")
+            .field("finished", &self.finished())
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl<F: Fn(&OperationContext<'_>) -> bool + Send + Sync> Interceptor for CountFinished<F> {
+    type Guard = ();
+
+    async fn before(&self, context: &OperationContext<'_>) -> (Intercept, Self::Guard) {
+        if (self.selects)(context) {
+            (Intercept::ContinueWithAfter, ())
+        } else {
+            (Intercept::Continue, ())
+        }
+    }
+
+    fn after(&self, _context: &OperationContext<'_>, outcome: &Outcome) {
+        if *outcome != Outcome::Failure {
+            self.finished.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }

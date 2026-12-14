@@ -21,13 +21,14 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::runtime::Handle;
 
 /// Result of closing one namespace writer session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloseNamespaceReport {
     /// What the close did to the session, or `None` when an earlier close
     /// had already closed the session outside the runtime's shutdown.
     pub closed: Option<ClosedSession>,
-    /// Whether the closed session had been fenced.
-    pub fenced: bool,
+    /// The fence of the closed session, which identifies the newer writer, or
+    /// `None` when no other writer fenced the session.
+    pub fenced: Option<WriterFence>,
 }
 
 /// What one close did to the session that it closed.
@@ -304,7 +305,10 @@ impl NamespaceSession {
         publisher.end_session_work().await;
         CloseNamespaceReport {
             closed,
-            fenced: matches!(publisher.status().end(), Some(SessionEnd::Fenced(_))),
+            fenced: match publisher.status().end() {
+                Some(SessionEnd::Fenced(fence)) => Some(fence.clone()),
+                _ => None,
+            },
         }
     }
 }

@@ -6,7 +6,7 @@ use super::GrepSegments;
 use crate::codec::{lookup, ContentValue, IndexRow};
 use crate::index_read::{load_data_block, load_index_block};
 use crate::{GrepError, Result};
-use futures::{stream, StreamExt, TryStreamExt};
+use futures::{future, stream, StreamExt, TryStreamExt};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::lookup_keys::after_row_key;
 use loonfs_types::format::manifest::ExtensionSegmentRef;
@@ -116,50 +116,60 @@ impl<S: ObjectStore + ?Sized> GrepSegments<'_, S> {
     /// data block that a key falls in, once. So however many keys a call
     /// looks up, it reads each segment's filter, index block, and data blocks
     /// at most once, and it reads nothing from a segment whose key range
-    /// covers none of the keys. At most `in_flight` filter and index reads,
-    /// and at most `in_flight` data block reads, are in flight at once.
+    /// covers none of the keys.
+    ///
+    /// The segments are read `in_flight` at a time. The filter and index reads
+    /// of a batch all finish before the batch's data blocks are read, with at
+    /// most `in_flight` data block reads in flight, and then the next batch
+    /// starts. A sliding window over both stages would keep a segment's
+    /// started index read without polling it while the window of data block
+    /// reads was full, and a read that isn't polled can keep something that
+    /// the polled reads need, such as the store's credentials while that read
+    /// refreshes them. Reading a batch's data blocks right after the batch's
+    /// index blocks, rather than after every segment's index block, also
+    /// reads a block that a whole-segment load cached before later segments'
+    /// loads can evict that block.
     pub(super) async fn rows_at_keys(
         &self,
         segments: &[ExtensionSegmentRef],
         lookups: &[KeyLookup],
         in_flight: usize,
     ) -> Result<Vec<FoundRow>> {
-        // Each segment's data blocks are read right after its filter and
-        // index block, rather than after every segment's filter, so a block
-        // that a whole-segment load cached is read before later segments'
-        // loads can evict it.
-        let mut reads = stream::iter(0..segments.len())
-            .map(|segment| self.key_blocks(segment, &segments[segment], lookups))
-            .buffered(in_flight)
-            .map_ok(|blocks| stream::iter(blocks).map(Ok::<_, GrepError>))
-            .try_flatten()
-            .map_ok(|block| {
-                let descriptor = &segments[block.segment];
-                async move {
-                    let data = load_data_block(
-                        self.store,
-                        self.block_cache,
-                        &self.object_key(descriptor),
-                        &descriptor.segment_id,
-                        &block.handle,
-                    )
-                    .await?;
-                    Ok((block, data))
-                }
-            })
-            .try_buffered(in_flight);
         let mut found = Vec::new();
-        while let Some((block, data)) = reads.try_next().await? {
-            for position in block.lookups {
-                if let Ok(row) = data
-                    .row_keys
-                    .binary_search_by(|row_key| row_key.as_str().cmp(&lookups[position].row_key))
-                {
-                    found.push(FoundRow {
-                        lookup: position,
-                        segment: block.segment,
-                        row: data.rows[row].clone(),
-                    });
+        for (batch, batch_segments) in segments.chunks(in_flight).enumerate() {
+            let first = batch * in_flight;
+            let blocks =
+                future::try_join_all(batch_segments.iter().enumerate().map(
+                    |(offset, descriptor)| self.key_blocks(first + offset, descriptor, lookups),
+                ))
+                .await?;
+            let mut reads = stream::iter(blocks.into_iter().flatten())
+                .map(|block| {
+                    let descriptor = &segments[block.segment];
+                    async move {
+                        let data = load_data_block(
+                            self.store,
+                            self.block_cache,
+                            &self.object_key(descriptor),
+                            &descriptor.segment_id,
+                            &block.handle,
+                        )
+                        .await?;
+                        Ok::<_, GrepError>((block, data))
+                    }
+                })
+                .buffered(in_flight);
+            while let Some((block, data)) = reads.try_next().await? {
+                for position in block.lookups {
+                    if let Ok(row) = data.row_keys.binary_search_by(|row_key| {
+                        row_key.as_str().cmp(&lookups[position].row_key)
+                    }) {
+                        found.push(FoundRow {
+                            lookup: position,
+                            segment: block.segment,
+                            row: data.rows[row].clone(),
+                        });
+                    }
                 }
             }
         }
@@ -244,10 +254,17 @@ mod tests {
     use crate::index_read::{segment_object_bytes, MAX_WHOLE_SEGMENT_LOAD_BYTES};
     use loonfs::engine::DecodedBlockCacheConfig;
     use loonfs_objectstore::local_fs_store::LocalFsStore;
-    use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
+    use loonfs_test_support::clock::bounded;
+    use loonfs_test_support::stores::{
+        Intercept, InterceptStore, Interceptor, KeyPredicate, OperationContext, OperationKind,
+        RecordingStore,
+    };
     use loonfs_types::{ContentId, NamespaceId};
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
     const SEGMENTS: u64 = 4;
     /// Enough `texts` rows that a segment's filter isn't inline.
@@ -402,5 +419,80 @@ mod tests {
                 block_cache.is_some()
             );
         }
+    }
+
+    /// Lets one GET run at a time: a GET keeps the store's only slot until
+    /// its future finishes or is dropped.
+    #[derive(Debug)]
+    struct OneGetAtATime(Arc<Semaphore>);
+
+    #[async_trait::async_trait]
+    impl Interceptor for OneGetAtATime {
+        type Guard = Option<OwnedSemaphorePermit>;
+
+        async fn before(&self, context: &OperationContext<'_>) -> (Intercept, Self::Guard) {
+            let OperationKind::Get { .. } = context.kind() else {
+                return (Intercept::Continue, None);
+            };
+            let slot = Arc::clone(&self.0)
+                .acquire_owned()
+                .await
+                .expect("the slot is never closed");
+            (Intercept::Continue, Some(slot))
+        }
+    }
+
+    /// Checks that a lookup finishes when its store runs one GET at a time.
+    ///
+    /// The lookup reads two segments without a cache, two reads at a time.
+    /// The slot goes to the first segment's filter read, then the second's,
+    /// then the first segment's index read, then the second's. So when the
+    /// first segment's index read finishes, the slot goes to the second
+    /// segment's index read, and the first segment's two data block reads
+    /// wait for that read. A lookup that read the first segment's data blocks
+    /// without polling the second segment's index read would never get the
+    /// slot.
+    #[tokio::test]
+    async fn a_lookup_finishes_when_its_store_runs_one_get_at_a_time() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = InterceptStore::with_interceptor(
+            LocalFsStore::new(directory.path()).expect("store"),
+            OneGetAtATime(Arc::new(Semaphore::new(1))),
+        );
+        let namespace_id = NamespaceId::parse("one-get").expect("namespace id");
+        let segments = GrepSegments {
+            store: &store,
+            namespace_id: &namespace_id,
+            block_cache: None,
+        };
+        // Segment 0 has the values with IDs `2n + 1` and segment 1 those
+        // with IDs `2n + 2`. The lookup asks for segment 0's first and last
+        // values, which are in different data blocks, and segment 1's first.
+        let mut run_segments = Vec::new();
+        let mut expected = BTreeMap::new();
+        for segment in 0..2 {
+            let mut rows: Vec<IndexRow> = (0..SMALL_SEGMENT_ROWS)
+                .map(|n| IndexRow::text(&value(2 * n + 1 + segment), true))
+                .collect();
+            rows.sort_by_key(IndexRow::row_key);
+            let run = segments
+                .write_run(rows, NonZeroUsize::MAX)
+                .await
+                .expect("write a run");
+            assert_eq!(run.len(), 1);
+            run_segments.extend(run);
+        }
+        for id in [1, 2 * SMALL_SEGMENT_ROWS - 1, 2] {
+            expected.insert(value(id), true);
+        }
+        let values: BTreeSet<ContentValue> = expected.keys().copied().collect();
+        let found = bounded(
+            Duration::from_secs(20),
+            segments.text_rows(&run_segments, &values, 2),
+        )
+        .await
+        .expect("the lookup finishes")
+        .expect("look up the values");
+        assert_eq!(found, expected);
     }
 }

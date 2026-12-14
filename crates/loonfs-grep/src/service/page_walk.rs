@@ -1,7 +1,7 @@
 //! One grep page: the walk over the plan's candidates in content order, the
 //! content reads, the matches, and the cursor of the next page.
 
-use super::candidates::{CandidateValue, CandidateValues};
+use super::candidates::CandidateValues;
 use super::value_files::ValueFiles;
 use super::{
     QueryPlan, GREP_CONTENT_READS_IN_FLIGHT, GREP_LINE_CAP_BYTES, GREP_READS_IN_FLIGHT,
@@ -10,14 +10,14 @@ use super::{
 use crate::codec::{is_indexable_text_content, ContentValue, MAX_INDEX_GRAMS_FILE_BYTES};
 use crate::reads::effective_batch_size;
 use crate::Result;
-use futures::stream::{FuturesOrdered, StreamExt};
+use futures::future;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use loonfs::{CurrentFile, CurrentFileState};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::{
     encode_cursor, AbsolutePath, GrepCursorPosition, GrepMatch, GrepPageCursor, InodeId, RevisionNo,
 };
 use std::collections::VecDeque;
-use std::future::Future;
 
 /// One verified line match inside a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,21 +197,21 @@ enum GroupContent {
     /// issued: the files could never pass the post-read text check, and the
     /// walk counts them as fully scanned.
     Oversized,
-    /// The content read's result, reported at this group's position in the
-    /// ordered walk rather than where the fan-out produced it.
-    Fetched(Result<Vec<u8>>),
+    /// The value's bytes.
+    Fetched(Vec<u8>),
 }
 
 /// Reads the bytes of a group's value once, through the revision of a file
 /// that the page has already checked: a file's revision at the head when the
 /// page serves one there, and otherwise the first file's revision at the
-/// page's read sequence.
+/// page's read sequence. Returns the group with its content, as the walk's
+/// ordered stream of content reads yields them.
 async fn group_content<S: ObjectStore>(
     plan: &QueryPlan<'_, S>,
-    group: &ValueGroup,
-) -> GroupContent {
+    group: ValueGroup,
+) -> Result<(ValueGroup, GroupContent)> {
     if group.value.size_bytes > MAX_INDEX_GRAMS_FILE_BYTES {
-        return GroupContent::Oversized;
+        return Ok((group, GroupContent::Oversized));
     }
     let at_head = group
         .files
@@ -227,15 +227,14 @@ async fn group_content<S: ObjectStore>(
             &plan.reads,
         ),
     };
-    GroupContent::Fetched(
-        reads
-            .read_file_revision_by_inode(
-                file.position.inode_id,
-                file.revision_no,
-                MAX_INDEX_GRAMS_FILE_BYTES,
-            )
-            .await,
-    )
+    let content = reads
+        .read_file_revision_by_inode(
+            file.position.inode_id,
+            file.revision_no,
+            MAX_INDEX_GRAMS_FILE_BYTES,
+        )
+        .await?;
+    Ok((group, GroupContent::Fetched(content)))
 }
 
 /// How a page serves a file of its cut.
@@ -342,78 +341,77 @@ pub(super) struct GrepPage {
 /// until the page fills or one of its budgets runs out.
 ///
 /// Consecutive candidates with the same content value form one group, whose
-/// bytes the page reads once. The content reads run with at most
-/// [`GREP_CONTENT_READS_IN_FLIGHT`] in flight, and their results are recorded
-/// in candidate order. A page that fills drops the reads still in flight, so
-/// it discards at most that many reads.
+/// bytes the page reads once. The walk resolves the candidates into groups,
+/// and the groups are the upstream of a buffered stream of content reads,
+/// with at most [`GREP_CONTENT_READS_IN_FLIGHT`] in flight, which returns
+/// their results in candidate order. Whenever the stream waits, it has
+/// polled every content read in flight and the resolution of the next
+/// candidates, if one has started. The stream polls the resolution only
+/// while fewer than [`GREP_CONTENT_READS_IN_FLIGHT`] reads are in flight,
+/// and only the resolution adds reads, so a resolution that has started
+/// never waits for room in the queue. The page never keeps a started future
+/// that it isn't polling, so a content read that has a read permit keeps
+/// running while the next candidates wait for one. A page that fills drops
+/// the reads still in flight, so it discards at most
+/// [`GREP_CONTENT_READS_IN_FLIGHT`] reads.
 ///
 /// The candidate values map from the index's ordinals as the walk reaches
-/// them, and the reads of their `content_revisions` rows run ahead of the
-/// walk, with at most [`GREP_READS_IN_FLIGHT`] values in flight. The walk
-/// takes the values in content order.
+/// them. The walk loads the first `content_revisions` rows of up to
+/// [`GREP_READS_IN_FLIGHT`] values together and waits for every load to
+/// finish. It then examines those values in content order, and reads a
+/// value's later rows while it examines the value, so no load is in flight
+/// while the walk checks candidates or reads later rows.
 pub(super) async fn walk_page<S: ObjectStore>(
     plan: &QueryPlan<'_, S>,
     limit: usize,
 ) -> Result<GrepPage> {
     let from = plan.resume.as_ref().map(|resume| &resume.position().value);
     let values = CandidateValues::start(&plan.index, &plan.candidates, from).await?;
-    let mut candidates = PageCandidates::new(values, |candidate| ValueFiles::load(plan, candidate));
+    let mut candidates = PageCandidates::new(values);
     let mut matches = PageMatches::new(plan, limit);
-    let mut reads = FuturesOrdered::new();
-    let mut filling: Option<ValueGroup> = None;
-    let mut no_more_candidates = false;
-    loop {
-        while !no_more_candidates && reads.len() < GREP_CONTENT_READS_IN_FLIGHT {
-            let next = candidates.next_candidate(plan).await?;
-            let finished = match (next, &mut filling) {
-                (Some(candidate), Some(group)) if candidate.position.value == group.value => {
-                    group.files.push(candidate);
-                    None
-                }
-                (Some(candidate), _) => filling.replace(ValueGroup {
-                    value: candidate.position.value,
-                    files: vec![candidate],
-                }),
-                (None, _) => {
-                    no_more_candidates = true;
-                    filling.take()
-                }
-            };
-            if let Some(group) = finished {
-                reads.push_back(async move {
-                    let content = group_content(plan, &group).await;
-                    (group, content)
-                });
+    {
+        let groups = stream::try_unfold(&mut candidates, |candidates| {
+            next_group_step(candidates, plan)
+        });
+        let mut reads = groups
+            .map_ok(|group| group_content(plan, group))
+            .try_buffered(GREP_CONTENT_READS_IN_FLIGHT)
+            .boxed();
+        while let Some((group, content)) = reads.try_next().await? {
+            if matches.record(&group, content) {
+                return Ok(matches.page());
             }
-        }
-        let Some((group, content)) = reads.next().await else {
-            if candidates.budget_exhausted {
-                matches.truncate_after_rejected_frontier(candidates.rejected_frontier.take());
-            }
-            break;
-        };
-        if matches.record(&group, content)? {
-            break;
         }
     }
-    Ok(GrepPage {
-        next_cursor: matches.next_cursor(),
-        matches: matches.matches,
-    })
+    if candidates.budget_exhausted {
+        matches.truncate_after_rejected_frontier(candidates.rejected_frontier.take());
+    }
+    Ok(matches.page())
+}
+
+/// Returns the next group and the candidates that the group after it comes
+/// from, as one step of the walk's stream of groups.
+async fn next_group_step<'c, S: ObjectStore>(
+    candidates: &'c mut PageCandidates,
+    plan: &QueryPlan<'_, S>,
+) -> Result<Option<(ValueGroup, &'c mut PageCandidates)>> {
+    Ok(candidates
+        .next_group(plan)
+        .await?
+        .map(|group| (group, candidates)))
 }
 
 /// The examining side of a page walk: it reads the current state of the
 /// plan's candidates in content order, and returns the ones whose content the
 /// page reads.
-struct PageCandidates<L, F: Future> {
-    /// The walk's position in the plan's candidate values.
+struct PageCandidates {
+    /// The plan's candidate values that the walk hasn't loaded, in content
+    /// order.
     values: CandidateValues,
-    /// Whether `values` has returned its last value.
-    values_exhausted: bool,
-    /// Starts reading the files of a candidate value.
-    load: L,
-    /// The reads of the next values' files, in content order.
-    loading: FuturesOrdered<F>,
+    /// The loaded values that the walk hasn't reached, in content order, each
+    /// with the result of its load. The walk returns a load's error when it
+    /// reaches that value.
+    loaded: VecDeque<Result<ValueFiles>>,
     current_value: Option<ValueFiles>,
     /// Checked candidates, each with its file's state and whether the page
     /// serves the file at the head.
@@ -425,19 +423,19 @@ struct PageCandidates<L, F: Future> {
     last_verified_value: Option<ContentValue>,
     rejected_frontier: Option<CandidatePosition>,
     budget_exhausted: bool,
+    /// The group of the current content value, which the walk adds
+    /// candidates to until a candidate with another value arrives.
+    filling: Option<ValueGroup>,
+    /// Whether the walk has taken its last candidate, because the candidates
+    /// or one of the page's budgets ran out.
+    exhausted: bool,
 }
 
-impl<L, F> PageCandidates<L, F>
-where
-    L: Fn(CandidateValue) -> F,
-    F: Future<Output = Result<ValueFiles>>,
-{
-    fn new(values: CandidateValues, load: L) -> Self {
+impl PageCandidates {
+    fn new(values: CandidateValues) -> Self {
         Self {
             values,
-            values_exhausted: false,
-            load,
-            loading: FuturesOrdered::new(),
+            loaded: VecDeque::new(),
             current_value: None,
             resolved: VecDeque::new(),
             examined_candidates: 0,
@@ -445,6 +443,8 @@ where
             last_verified_value: None,
             rejected_frontier: None,
             budget_exhausted: false,
+            filling: None,
+            exhausted: false,
         }
     }
 
@@ -457,10 +457,13 @@ where
             let files = match &mut self.current_value {
                 Some(files) => files,
                 None => {
-                    let Some(files) = self.next_files(plan).await? else {
+                    if self.loaded.is_empty() {
+                        self.load_values(plan).await?;
+                    }
+                    let Some(files) = self.loaded.pop_front() else {
                         return Ok(None);
                     };
-                    self.current_value.insert(files)
+                    self.current_value.insert(files?)
                 }
             };
             match files.next(plan).await? {
@@ -476,20 +479,53 @@ where
         }
     }
 
-    /// Returns the files of the next candidate value, and starts the reads
-    /// of the values after it, so at most [`GREP_READS_IN_FLIGHT`] values'
-    /// reads are in flight.
-    async fn next_files<S: ObjectStore>(
+    /// Loads the first rows of up to the next [`GREP_READS_IN_FLIGHT`]
+    /// candidate values together, and returns once every load has finished.
+    async fn load_values<S: ObjectStore>(&mut self, plan: &QueryPlan<'_, S>) -> Result<()> {
+        let mut values = Vec::with_capacity(GREP_READS_IN_FLIGHT);
+        while values.len() < GREP_READS_IN_FLIGHT {
+            let Some(value) = self.values.next(&plan.index, &plan.candidates).await? else {
+                break;
+            };
+            values.push(value);
+        }
+        self.loaded = future::join_all(
+            values
+                .into_iter()
+                .map(|value| ValueFiles::load(plan, value)),
+        )
+        .await
+        .into();
+        Ok(())
+    }
+
+    /// Returns the next group of candidates with one content value, or
+    /// `None` once the candidates or one of the page's budgets run out.
+    async fn next_group<S: ObjectStore>(
         &mut self,
         plan: &QueryPlan<'_, S>,
-    ) -> Result<Option<ValueFiles>> {
-        while !self.values_exhausted && self.loading.len() < GREP_READS_IN_FLIGHT {
-            match self.values.next(&plan.index, &plan.candidates).await? {
-                Some(candidate) => self.loading.push_back((self.load)(candidate)),
-                None => self.values_exhausted = true,
+    ) -> Result<Option<ValueGroup>> {
+        while !self.exhausted {
+            let Some(candidate) = self.next_candidate(plan).await? else {
+                self.exhausted = true;
+                break;
+            };
+            match &mut self.filling {
+                Some(group) if group.value == candidate.position.value => {
+                    group.files.push(candidate);
+                }
+                filling => {
+                    let group = ValueGroup {
+                        value: candidate.position.value,
+                        files: vec![candidate],
+                    };
+                    if let Some(finished) = filling.replace(group) {
+                        return Ok(Some(finished));
+                    }
+                }
             }
         }
-        self.loading.next().await.transpose()
+        Ok(self.filling.take())
     }
 
     /// Returns the next candidate whose content the page reads, or `None`
@@ -584,7 +620,7 @@ impl<'plan, 'reads, S: ObjectStore> PageMatches<'plan, 'reads, S> {
 
     /// Records the matches in one group's content for each of its files, and
     /// returns whether the page filled before the group's last match.
-    fn record(&mut self, group: &ValueGroup, content: GroupContent) -> Result<bool> {
+    fn record(&mut self, group: &ValueGroup, content: GroupContent) -> bool {
         let last = &group
             .files
             .last()
@@ -595,15 +631,15 @@ impl<'plan, 'reads, S: ObjectStore> PageMatches<'plan, 'reads, S> {
                 self.advance(GrepResume::AfterFile {
                     position: last.clone(),
                 });
-                return Ok(false);
+                return false;
             }
-            GroupContent::Fetched(content) => content?,
+            GroupContent::Fetched(content) => content,
         };
         if !is_indexable_text_content(&content) {
             self.advance(GrepResume::AfterFile {
                 position: last.clone(),
             });
-            return Ok(false);
+            return false;
         }
         let found = line_matches(&content, &self.plan.pattern);
         for file in &group.files {
@@ -617,7 +653,7 @@ impl<'plan, 'reads, S: ObjectStore> PageMatches<'plan, 'reads, S> {
                 }
                 if self.matches.len() == self.limit {
                     self.truncate();
-                    return Ok(true);
+                    return true;
                 }
                 self.advance(GrepResume::InFile {
                     position: file.position.clone(),
@@ -637,7 +673,7 @@ impl<'plan, 'reads, S: ObjectStore> PageMatches<'plan, 'reads, S> {
                 position: file.position.clone(),
             });
         }
-        Ok(false)
+        false
     }
 
     fn advance(&mut self, position: GrepResume) {
@@ -660,6 +696,13 @@ impl<'plan, 'reads, S: ObjectStore> PageMatches<'plan, 'reads, S> {
             PageProgress::Truncated(position) => position.clone(),
         };
         self.progress = PageProgress::Truncated(position);
+    }
+
+    fn page(self) -> GrepPage {
+        GrepPage {
+            next_cursor: self.next_cursor(),
+            matches: self.matches,
+        }
     }
 
     fn next_cursor(&self) -> Option<String> {
