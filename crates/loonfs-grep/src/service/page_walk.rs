@@ -342,15 +342,15 @@ pub(super) struct GrepPage {
 /// Consecutive candidates with the same content value form one group, whose
 /// bytes the page reads once. The groups are the upstream of a buffered
 /// stream of content reads, with at most [`GREP_CONTENT_READS_IN_FLIGHT`] in
-/// flight, which returns their results in candidate order. Each poll of the
-/// stream polls every content read in flight that hasn't finished. The
-/// stream starts the resolution of the next candidates only while fewer than
-/// that many reads are in flight, and only the resolution adds reads, so a
-/// resolution that has started is polled on every poll too. The page never
-/// keeps a started future that it isn't polling: a content read that has a
-/// read permit keeps running while the next candidates wait for one. A page
-/// that fills drops the reads still in flight, so it discards at most that
-/// many reads.
+/// flight, which returns their results in candidate order. Whenever the
+/// stream waits, it has polled every content read in flight and the
+/// resolution of the next candidates, if one has started. The stream polls
+/// the resolution only while fewer than that many reads are in flight, and
+/// only the resolution adds reads, so a resolution that has started never
+/// waits for room in the queue. The page never keeps a started future that
+/// it isn't polling: a content read that has a read permit keeps running
+/// while the next candidates wait for one. A page that fills drops the reads
+/// still in flight, so it discards at most that many reads.
 ///
 /// The candidate values map from the index's ordinals as the walk reaches
 /// them. The walk loads the first `content_revisions` rows of up to
