@@ -414,9 +414,9 @@ impl HostState for () {
 /// drops the session, and a later request opens a new one.
 /// An open runs in its own task too, and requests for a namespace that the
 /// table has no entry for share one open, so no request opens a session
-/// over an entry that another request put in the table. A request that
-/// waited for the open puts the session in the table, so an open that every
-/// request left keeps no session.
+/// over an entry that another open put in the table. The open's task puts
+/// the session in the table, so the table keeps the session of an open even
+/// when every request that waited for the open was dropped.
 pub struct Namespaces<S> {
     runtime: LoonFs<Writable>,
     grep_indexing: Option<GrepIndexing>,
@@ -501,8 +501,10 @@ impl<S> HeldNamespace<S> {
         end.or_else(|| self.close_status.running().map(|_| SessionEnd::Closed))
     }
 
-    /// Returns when an open last returned the session's handle, on the
-    /// runtime's monotonic timer.
+    /// Returns when a request last found the session open in the table, or
+    /// when the session's open ended if no request has found it since, on
+    /// the runtime's monotonic timer. A request that waited for the open and
+    /// resumes later leaves the time as it is.
     pub fn last_opened_at_ms(&self) -> u64 {
         self.last_opened_at_ms
     }
@@ -671,31 +673,9 @@ impl<S: HostState> Namespaces<S> {
                         return Err(loonfs::CoreError::WriterFenced(fence).into());
                     }
                 }
-                Underway::Open(opening) => return Ok(self.hold(namespace_id, opening.await?)),
+                Underway::Open(opening) => return opening.await,
             }
         }
-    }
-
-    /// Puts `handle`, the handle of a session that an open of the namespace
-    /// returned, in the table, and returns the handle of the table's session.
-    /// When another request that waited for the same open put the session in
-    /// the table first, the table keeps that entry.
-    fn hold(&self, namespace_id: &NamespaceId, handle: Namespace<Writable>) -> Namespace<Writable> {
-        let now_ms = self.timer.monotonic_now_ms();
-        let handles = &mut self.lock();
-        let entry = handles.entry(namespace_id.clone()).or_insert_with(|| {
-            Arc::new(Mutex::new(HeldNamespace {
-                handle,
-                last_opened_at_ms: now_ms,
-                close_status: CloseStatus::NotClosing,
-                index_marks: 0,
-                host_state: S::new(),
-            }))
-        });
-        let held = entry
-            .lock()
-            .expect("a held namespace lock should not be poisoned");
-        held.handle.clone()
     }
 
     /// Starts the open of the namespace's session, or joins the open that's
@@ -704,13 +684,15 @@ impl<S: HostState> Namespaces<S> {
     ///
     /// The open runs in a task, so it runs to its end even when every caller
     /// that waits for it is dropped, and requests for other namespaces don't
-    /// wait for it. The requests that wait for the open get handles of its one
-    /// session, and the first of them puts it in the table (see
-    /// [`Self::hold`]), so a request never opens a second session beside an
-    /// entry, such as a session that another writer fenced. When every
-    /// request that waited is dropped, nothing keeps the session, and the
-    /// table gets no entry. A panic inside the open becomes an error, as a
-    /// close's does (see [`Self::begin_close`]).
+    /// wait for it. When the open succeeds, the task puts the session in the
+    /// table while the table is locked to remove the open from the opens
+    /// under way, so no request finds the open ended and the session missing
+    /// from the table. A request therefore never opens a second session beside
+    /// an entry, such as a session that another writer fenced, and the table
+    /// keeps the session even when every caller is dropped. The requests that
+    /// waited for the open get handles of its one session and leave the table
+    /// as it is. A panic inside the open becomes an error, as a close's does
+    /// (see [`Self::begin_close`]).
     fn begin_open(&self, namespace_id: &NamespaceId) -> NamespaceOpen {
         let mut opening = lock_opens(&self.opening);
         if let Some(open) = opening.get(namespace_id) {
@@ -719,22 +701,38 @@ impl<S: HostState> Namespaces<S> {
         let runtime = self.runtime.clone();
         let handles = Arc::clone(&self.handles);
         let opens = Arc::clone(&self.opening);
+        let timer = Arc::clone(&self.timer);
         let opened_id = namespace_id.clone();
         let task = tokio::spawn(async move {
-            let opened = AssertUnwindSafe(runtime.open_namespace(&opened_id))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|payload| {
-                    Err(loonfs::Error::RuntimeTask(format!(
-                        "opening the session panicked: {}",
-                        loonfs_types::panic_message(payload.as_ref())
-                    )))
-                });
+            // The entry is built before the table is locked, because the
+            // timer and the host state are the host's code.
+            let opened = AssertUnwindSafe(async {
+                let handle = runtime.open_namespace(&opened_id).await?;
+                let held = HeldNamespace {
+                    handle: handle.clone(),
+                    last_opened_at_ms: timer.monotonic_now_ms(),
+                    close_status: CloseStatus::NotClosing,
+                    index_marks: 0,
+                    host_state: S::new(),
+                };
+                loonfs::Result::Ok((handle, held))
+            })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|payload| {
+                Err(loonfs::Error::RuntimeTask(format!(
+                    "opening the session panicked: {}",
+                    loonfs_types::panic_message(payload.as_ref())
+                )))
+            });
             // The table is locked, as it is whenever the opens under way
             // change.
-            let _handles = lock_table(&handles);
+            let mut handles = lock_table(&handles);
             lock_opens(&opens).remove(&opened_id);
-            opened
+            opened.map(|(handle, held)| {
+                handles.insert(opened_id, Arc::new(Mutex::new(held)));
+                handle
+            })
         });
         let open = task
             .map(|joined| {
@@ -843,12 +841,12 @@ impl<S: HostState> Namespaces<S> {
             };
             match wait {
                 Underway::Close(closing) => return closing.await.map(Some),
-                // The open's error is its callers'. The session that it
-                // opened goes into the table, and the next turn closes it.
+                // An error of the open goes to the open's callers. When the
+                // open succeeded, its task put the session in the table, and
+                // the next turn of the loop closes the session that the table
+                // has then.
                 Underway::Open(opening) => {
-                    if let Ok(handle) = opening.await {
-                        self.hold(namespace_id, handle);
-                    }
+                    let _ = opening.await;
                 }
             }
         }

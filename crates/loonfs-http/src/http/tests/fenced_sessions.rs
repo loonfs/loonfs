@@ -664,6 +664,58 @@ async fn an_open_that_waited_for_a_close_that_found_a_fence_returns_writer_fence
     assert!(history.namespaces.held_ids().is_empty());
 }
 
+/// Checks that a request that waited for a shared open and resumes after an
+/// explicit close dropped the open's fenced session leaves the table without
+/// an entry. The resumed request's write returns `writer_fenced`, and a later
+/// request opens a new session, which claims the namespace.
+#[tokio::test]
+async fn a_request_that_resumes_after_an_explicit_close_keeps_the_table_empty() {
+    let (directory, router, state, namespaces) = host("resumed-open-host").await;
+    let (other_router, _, _) = test_app_with_sessions(
+        test_options(directory.path(), "winning-host"),
+        TestAppOptions::default(),
+    )
+    .await
+    .expect("other host");
+    let namespace_id = namespace_id("resumed-open");
+    create_namespace(&state, &namespace_id).await;
+
+    let mut first = Box::pin(state.namespaces.open(&namespace_id));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    let mut second = Box::pin(state.namespaces.open(&namespace_id));
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    let first = first.await.expect("open");
+    first.create_directory("/first").await.expect("commit");
+
+    create_directory(&other_router, &namespace_id, "/winner").await;
+    let winning_epoch = writer_epoch(&state, &namespace_id).await;
+    let refused = first.create_directory("/refused").await;
+    assert_eq!(
+        refused.expect_err("the session is fenced").code(),
+        ErrorCode::WriterFenced
+    );
+    drop(first);
+    let close = format!("/v0/maintenance/namespaces/{namespace_id}/writer_session/close");
+    let (status, bytes) = send(&router, Method::POST, &close, String::new()).await;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    assert!(namespaces.held_ids().is_empty());
+
+    let second = second.await.expect("the joined open");
+    assert!(
+        namespaces.held_ids().is_empty(),
+        "the resumed request puts nothing in the table"
+    );
+    let refused = second.create_directory("/late").await;
+    assert_eq!(
+        refused.expect_err("the session is fenced").code(),
+        ErrorCode::WriterFenced
+    );
+    let uri = format!("/v0/namespaces/{namespace_id}/commits");
+    let (status, bytes) = send(&router, Method::POST, &uri, write("after-close")).await;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch + 1);
+}
+
 /// Checks that an explicit close whose own fold finds the session fenced
 /// drops the session, alone or with a second explicit close that joined
 /// it, and whether its callers wait or are dropped before the fold ends. A
