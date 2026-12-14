@@ -593,13 +593,9 @@ mod tests {
         }
     }
 
-    /// Checks that a known outcome of one queue's put doesn't restore the
-    /// epoch that an unknown outcome of the other queue's put ended while
-    /// both puts were in flight (`writer_lane`
-    /// `MC_TwoQueuesKnownRestoresEpoch`), and that the session keeps its
-    /// epoch while both are in flight.
-    #[tokio::test]
-    async fn a_known_outcome_does_not_restore_the_epoch_after_the_other_queues_unknown_outcome() {
+    /// Returns the status of a session of the namespace `demo` that has
+    /// acquired writer epoch 1 with manifest 1.
+    fn acquired_session() -> SharedWriterSessionStatus {
         let session = crate::test_support::session_status();
         session.lock().acquire(
             AcquiredWriter {
@@ -616,35 +612,56 @@ mod tests {
                 Observation::now(Arc::new(ManualClock::new(1_000))),
             ),
         );
+        session
+    }
+
+    /// Returns an unknown outcome of a put of `object_key`.
+    fn outcome_unknown(object_key: &str) -> CoreError {
+        CoreError::OutcomeUnknown {
+            object_key: object_key.to_owned(),
+            message: "lost acknowledgment".to_owned(),
+        }
+    }
+
+    /// Checks that a known outcome of one queue's put doesn't restore the
+    /// epoch that an unknown outcome of the other queue's put ended while
+    /// both puts were in flight (`writer_lane`
+    /// `MC_TwoQueuesKnownRestoresEpoch`), and that the session keeps its
+    /// epoch while both are in flight. The fold's put ends first, with the
+    /// unknown outcome, and the commit's put ends after it.
+    #[tokio::test]
+    async fn a_known_outcome_does_not_restore_the_epoch_after_the_other_queues_unknown_outcome() {
+        let session = acquired_session();
         let (settle_commit, commit_settled) = oneshot::channel::<()>();
         let (settle_fold, fold_settled) = oneshot::channel::<()>();
-        let commit = session.send_put(async {
+        let mut commit = std::pin::pin!(session.send_put(async {
             commit_settled.await.expect("the commit's put settles");
             Ok("written")
-        });
-        let fold = session.send_put(async {
+        }));
+        let mut fold = std::pin::pin!(session.send_put(async {
             fold_settled.await.expect("the fold's put settles");
-            Err::<(), _>(crate::error::CoreError::OutcomeUnknown {
-                object_key: "manifest".to_owned(),
-                message: "lost acknowledgment".to_owned(),
-            })
-        });
-        let settle = async {
-            tokio::task::yield_now().await;
-            assert_matches!(
-                *session.lock(),
-                WriterSessionStatus::Acquired { .. },
-                "the session keeps its epoch while both puts are in flight"
-            );
-            settle_fold.send(()).expect("the fold's put is in flight");
-            tokio::task::yield_now().await;
-            settle_commit
-                .send(())
-                .expect("the commit's put is in flight");
-        };
-        let (written, unknown, ()) = tokio::join!(commit, fold, settle);
-        assert_matches!(written, Ok("written"));
-        assert_matches!(unknown, Err(crate::error::CoreError::OutcomeUnknown { .. }));
+            Err::<(), _>(outcome_unknown("manifest"))
+        }));
+        assert!(futures::poll!(commit.as_mut()).is_pending());
+        assert!(futures::poll!(fold.as_mut()).is_pending());
+        assert_matches!(
+            *session.lock(),
+            WriterSessionStatus::Acquired { .. },
+            "the session keeps its epoch while both puts are in flight"
+        );
+
+        settle_fold.send(()).expect("the fold's put is in flight");
+        assert_matches!(fold.await, Err(CoreError::OutcomeUnknown { .. }));
+        assert_matches!(
+            *session.lock(),
+            WriterSessionStatus::EpochEnded,
+            "the fold's unknown outcome ends the epoch"
+        );
+
+        settle_commit
+            .send(())
+            .expect("the commit's put is in flight");
+        assert_matches!(commit.await, Ok("written"));
         assert_matches!(
             *session.lock(),
             WriterSessionStatus::EpochEnded,
