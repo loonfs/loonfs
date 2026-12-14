@@ -141,9 +141,10 @@ pub(super) struct RegistryShared {
     state: Mutex<RegistryState>,
     /// The head gate of each namespace that a read or a session of this
     /// runtime keeps (see [`HeadPositions::head_gate`]). Weak, so a gate that
-    /// nothing keeps is dropped, and each lookup removes the entries of
-    /// dropped gates, so the map has at most one entry for each namespace
-    /// that a session or a read in flight refers to.
+    /// nothing keeps is dropped. A lookup that finds a live gate is one hash
+    /// probe, and only a lookup that creates a gate removes the entries of
+    /// dropped gates, so the map has the live gates and the gates dropped
+    /// since the last creation.
     head_gates: Mutex<HashMap<NamespaceId, Weak<tokio::sync::RwLock<()>>>>,
     /// The sessions in this table, as its share of the open sessions of
     /// every runtime on the recorder. The share is here and not with the
@@ -377,10 +378,10 @@ impl HeadPositions for RegistryShared {
 
     fn head_gate(&self, namespace_id: &NamespaceId) -> Arc<tokio::sync::RwLock<()>> {
         let mut gates = lock_state(&self.head_gates);
-        gates.retain(|_, gate| gate.strong_count() > 0);
         if let Some(gate) = gates.get(namespace_id).and_then(Weak::upgrade) {
             return gate;
         }
+        gates.retain(|_, gate| gate.strong_count() > 0);
         let gate = Arc::default();
         gates.insert(namespace_id.clone(), Arc::downgrade(&gate));
         gate
