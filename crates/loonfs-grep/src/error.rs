@@ -73,15 +73,15 @@ pub enum GrepError {
         /// The key of the missing index segment.
         object_key: String,
     },
-    /// A step of a run of index steps found an index segment missing from
-    /// the store that an earlier step of the same run wrote and the run
-    /// hasn't published. No manifest lists such a segment, and a collection
-    /// deletes it once it's older than the grace window. The published index
-    /// isn't affected. The run drops its pending change, so its next step
-    /// plans from the session's position.
+    /// A step of a run of grep index steps found an index segment missing
+    /// from the store that an earlier step of the same run wrote and didn't
+    /// publish. No manifest lists such a segment, and a collection deletes it
+    /// once it's older than the grace window. The published index isn't
+    /// affected. The run drops its pending change, so its next step loads a
+    /// new basis and plans again.
     #[error(
-        "unpublished grep index segment `{object_key}` that this run of index steps wrote is \
-         missing from the store; the run's next step plans again from the current manifest"
+        "grep index segment `{object_key}` that this run of index steps wrote and didn't publish \
+         is missing from the store; the run's next step plans again from the current manifest"
     )]
     UnpublishedSegmentMissing {
         /// The key of the missing segment.
@@ -160,14 +160,15 @@ impl GrepError {
     }
 
     /// Returns `result`, unless it's an index segment missing from the store
-    /// and the check that `ensure_current` returns fails.
+    /// and the check that `ensure_current` returns fails, in which case this
+    /// returns the check's error.
     ///
-    /// The check finds whether the manifest that lists the segment is still
-    /// current. When a newer manifest replaced it, the check returns
+    /// The check reads whether the manifest that lists the segment is still
+    /// current. If a newer manifest replaced that manifest, the check returns
     /// `manifest_replaced`, and so does this function, because a collection
-    /// can delete the segments of a replaced manifest. Under the current
-    /// manifest the check passes, and the missing segment stands as
-    /// corruption.
+    /// can delete the segments of a replaced manifest. If that manifest is
+    /// still current, the check passes, and this returns the missing
+    /// segment's error, whose code is `index_corrupt`.
     pub(crate) async fn classify_missing_segment<T, Check>(
         result: crate::Result<T>,
         ensure_current: impl FnOnce() -> Check,
@@ -210,9 +211,10 @@ impl GrepError {
             Self::QueryUnindexable(_) => ErrorCode::QueryUnindexable,
             Self::IndexLagging { .. } => ErrorCode::IndexLagging,
             Self::StoreUnavailable { kind, .. } => loonfs::classify_store_failure(*kind),
-            // No wire code means "the index work's own unpublished state is
-            // gone": the request didn't use up attempts (`store_contention`)
-            // and nothing is corrupt.
+            // No wire code means that a run's own unpublished segment is
+            // missing. The request didn't run out of attempts
+            // (`store_contention`), and the published index isn't corrupt
+            // (`index_corrupt`), so the code is `server_error`.
             Self::UnpublishedSegmentMissing { .. } => ErrorCode::ServerError,
             Self::IndexCorrupt { .. }
             | Self::IndexSegmentMissing { .. }

@@ -41,10 +41,11 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
     /// [`GrepError::UnpublishedSegmentMissing`](crate::GrepError::UnpublishedSegmentMissing),
     /// as [`GrepSteps`] describes.
     pub async fn build_step(&mut self, policy: GramIndexBuildPolicy) -> Result<GrepBuildOutcome> {
-        // The step's future is boxed as a `Send` future, because its nested
-        // reads are deeper than the compiler's recursion limit when it lays
-        // out a future that awaits the step, such as a builder's run, or
-        // checks that a host's index call is `Send`.
+        // The step's future is boxed as a `Send` future. Without the box,
+        // the step's nested reads go deeper than the compiler's recursion
+        // limit when the compiler lays out a future that awaits the step
+        // (such as a builder's run) or checks that a host's index call is
+        // `Send`.
         let step: Pin<Box<dyn Future<Output = Result<GrepBuildOutcome>> + Send + '_>> =
             Box::pin(self.run_build_step(policy));
         let result = step.await;

@@ -1,8 +1,10 @@
 //! Tests a query whose cached head includes a manifest that a compaction or
 //! a reorganization replaced, after a collection removed that manifest's
-//! segments, and a query whose current manifest lists a missing segment, and
-//! build and reorganize steps whose basis has one of those two histories or
-//! whose own unpublished segment a collection deleted.
+//! segments, and a query whose current manifest lists a missing segment.
+//! Also tests build and reorganize steps that find a segment missing from
+//! the store, where the segment is listed by a basis that a disable
+//! replaced, listed by a current basis, or written by the step's own run and
+//! not published.
 
 use crate::common::{
     control, drive_worker_to_current, page_request, request, writable_namespace, GrepHost,
@@ -291,8 +293,8 @@ async fn indexed_fixture(name: &str, files: usize) -> ContentFixture {
 }
 
 /// Collects the fixture's namespace one grace window later, which deletes
-/// the index segments that no manifest lists, and checks that it deleted
-/// one.
+/// the index segments that the current manifest doesn't list, and checks
+/// that the collection deleted at least one.
 async fn collect_index_segments(fixture: &ContentFixture) {
     let gc = loonfs::test_support::maintenance_past_the_grace_window(fixture.store.clone())
         .await
@@ -405,8 +407,8 @@ async fn a_build_step_whose_current_basis_lists_a_missing_index_segment_is_corru
     assert_matches!(error, GrepError::IndexSegmentMissing { .. });
 }
 
-/// Checks that a build step that finds a segment that an earlier step of its
-/// run wrote and didn't publish missing from the store returns
+/// Checks that a build step that finds a segment missing from the store,
+/// which an earlier step of its run wrote and didn't publish, returns
 /// `UnpublishedSegmentMissing` and not `index_corrupt`, and that the run's
 /// next step indexes from a new basis.
 ///
@@ -414,7 +416,7 @@ async fn a_build_step_whose_current_basis_lists_a_missing_index_segment_is_corru
 /// the second step looks up the value in the first step's segment, which a
 /// collection deletes because no manifest lists it.
 #[tokio::test]
-async fn a_build_step_whose_unpublished_segment_is_missing_starts_the_run_again() {
+async fn a_build_step_whose_unpublished_segment_is_missing_returns_unpublished_segment_missing() {
     let fixture = ContentFixture::new("grep-step-collected-output").await;
     fixture.put("/one.txt", b"a shared needle\n").await;
     fixture.copy("/one.txt", "/two.txt").await;
@@ -447,17 +449,17 @@ async fn a_build_step_whose_unpublished_segment_is_missing_starts_the_run_again(
     assert_matches!(next, GrepBuildOutcome::Indexed { .. });
 }
 
-/// Checks that a step whose pending entry lists both published segments and
-/// segments that the run wrote classifies a missing segment by the entry
-/// that lists it: a missing unpublished segment is
-/// `UnpublishedSegmentMissing`, and a missing published segment under the
-/// current basis is `index_corrupt`.
+/// Checks that a step whose pending entry lists both segments of its basis
+/// and segments that its run wrote classifies a missing segment by whether
+/// the basis's entry lists it: a missing segment that the run wrote is
+/// `UnpublishedSegmentMissing`, and a missing segment of a current basis is
+/// `IndexSegmentMissing`, whose code is `index_corrupt`.
 ///
 /// Each run's first step indexes a file of a new value, so its pending entry
 /// lists that unpublished segment beside the published one. Its second step
 /// looks up a copy's value, which only one of the two segments lists.
 #[tokio::test]
-async fn a_step_classifies_a_missing_segment_by_the_entry_that_lists_it() {
+async fn a_step_classifies_a_missing_segment_by_whether_the_basis_lists_it() {
     let fixture = indexed_fixture("grep-step-mixed-segments", 1).await;
     let published = current_index_segment_keys(&fixture.store, &fixture.namespace_id).await;
     let policy = GramIndexBuildPolicy::default();

@@ -1152,10 +1152,10 @@ async fn a_confirmation_whose_session_ends_while_it_waits_publishes_nothing() {
     writer.shutdown().await.expect("shut down writer");
 }
 
-/// Checks the requests of the check of an extension's basis, in the writer
-/// runtime with the session's fresh position and in a read-only runtime with
-/// nothing cached. Each check finds the current manifest from the manifest
-/// boundary.
+/// Checks the requests that a check of an extension's basis sends, in the
+/// writer's runtime, whose session has a fresh position, and in a read-only
+/// runtime with nothing cached. Each check finds the current manifest from
+/// the manifest boundary.
 #[tokio::test]
 async fn the_check_of_an_extensions_basis_sends_these_requests_in_order() {
     let fixture = Fixture::new(|builder| builder).await;
@@ -1186,10 +1186,10 @@ async fn the_check_of_an_extensions_basis_sends_these_requests_in_order() {
         .await
         .expect("the basis is current");
     let cold = loonfs_test_support::stores::request_lines(&fixture.store.take());
-    // The find reads the boundary, lists the manifests above it, and reads
-    // the boundary again to confirm that no collection moved it. The writer's
-    // runtime has the manifest in its cache, so only the cold runtime reads
-    // it.
+    // Finding the current manifest reads the boundary, lists the manifests
+    // above it, and reads the boundary again to confirm that no collection
+    // moved it. The writer's runtime has the manifest in its cache, so only
+    // the cold runtime reads the manifest.
     assert_eq!(
         fresh,
         [
@@ -1210,8 +1210,8 @@ async fn the_check_of_an_extensions_basis_sends_these_requests_in_order() {
     fixture.shut_down().await;
 }
 
-/// Checks that the check of a basis of another namespace returns
-/// `invalid_request` before any request.
+/// Checks that a check of a basis from another namespace's manifest returns
+/// `invalid_request` without sending a request.
 #[tokio::test]
 async fn the_check_of_another_namespaces_basis_is_an_invalid_request() {
     let fixture = Fixture::new(|builder| builder).await;

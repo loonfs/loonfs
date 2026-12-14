@@ -241,15 +241,17 @@ fn invalid_entry(basis: &ExtensionBasis, error: GrepEntryError) -> GrepError {
 /// before it publishes leaves its segments to the collector.
 ///
 /// A step that finds a segment missing from the store ends one of three
-/// ways. If the manifest that the change builds on lists the segment and a
-/// newer manifest replaced that manifest, the step returns
-/// `manifest_replaced`. If that manifest is still current, the step returns
-/// `index_corrupt`. If the segment is the run's own unpublished output, which
-/// no manifest lists, the step returns
-/// [`GrepError::UnpublishedSegmentMissing`]. In the first and the last case
-/// the step drops the pending change, so the run's next step plans from the
-/// session's position. Any other error, a `manifest_replaced` from another
-/// read included, keeps the pending change.
+/// ways, depending on the manifest that the change builds on (the run's
+/// "basis"). If the basis's grep entry lists the segment and a newer
+/// manifest replaced the basis, the step returns `manifest_replaced`. If the
+/// basis's entry lists the segment and the basis is still current, the step
+/// returns `index_corrupt`. If the basis's entry doesn't list the segment,
+/// the segment is output that an earlier step of the run wrote and didn't
+/// publish, and the step returns [`GrepError::UnpublishedSegmentMissing`].
+/// After a `manifest_replaced` or a missing unpublished segment, the step
+/// drops the pending change, so the run's next step plans from the
+/// session's position. Any other error, including a `manifest_replaced` from
+/// another read, keeps the pending change.
 ///
 /// A builder's run (see [`GrepWorker::build`]) plans from a read-only handle
 /// instead, publishes nothing, and returns its change as a build result.
@@ -397,25 +399,27 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
     }
 
     /// Returns `result`, a step's result, unless it's an index segment
-    /// missing from the store. Which entry lists the segment decides the
-    /// step's result:
+    /// missing from the store. Then what this returns depends on whether the
+    /// grep entry of the run's basis lists the segment:
     ///
     /// - When the basis's entry lists the segment, this returns
     ///   `manifest_replaced` if a newer manifest replaced the basis (see
     ///   [`GrepError::classify_missing_segment`]), because a collection can
     ///   delete the segments of a replaced manifest once a newer manifest,
-    ///   such as a disable's, doesn't list them. Under the current basis the
-    ///   missing segment stands as corruption.
-    /// - Otherwise the segment is output that the run's earlier steps wrote
-    ///   and didn't publish. No manifest lists it, and a collection deletes
-    ///   such output once it's older than the grace window. This returns
+    ///   such as a disable's, doesn't list them. While the basis is current,
+    ///   this returns the missing segment's error, whose code is
+    ///   `index_corrupt`.
+    /// - When the basis's entry doesn't list the segment, the segment is
+    ///   output that the run's earlier steps wrote and didn't publish. No
+    ///   manifest lists such output, and a collection deletes it once it's
+    ///   older than the grace window. This returns
     ///   [`GrepError::UnpublishedSegmentMissing`].
     ///
-    /// Both a `manifest_replaced` from the basis check and the missing
-    /// unpublished segment drop the pending change, as a refused install
-    /// does, so the run's next step loads a new basis instead of reading the
-    /// same missing segment. Any other error keeps the pending change, so
-    /// the run can still publish its earlier steps' work.
+    /// After a `manifest_replaced` from the basis check or a missing
+    /// unpublished segment, this drops the pending change, as a refused
+    /// install does, so the run's next step loads a new basis instead of
+    /// reading the same missing segment. Any other error keeps the pending
+    /// change, so the run can still publish its earlier steps' work.
     pub(super) async fn classify_index_result<T>(&mut self, result: Result<T>) -> Result<T> {
         let (Err(GrepError::IndexSegmentMissing { object_key }), Some(pending)) =
             (&result, &self.pending)
