@@ -14,28 +14,36 @@
 
 use crate::common::{
     default_block_cache, drive_worker_to_current, grep_with, page_request, publish_prepared_files,
-    request, writable_namespace, GrepHost,
+    request, writable_namespace, CountFinished, GrepHost,
 };
 use loonfs::publish::{CommitIntent, FilesystemOperation, PreparedContent};
 use loonfs::{Namespace, NamespaceId, SharedObjectStore, Writable};
+use loonfs_grep::codec::IndexRow;
+use loonfs_grep::entry::grep_extension_name;
 use loonfs_grep::{GramIndexBuildPolicy, GrepService};
+use loonfs_objectstore::keys::extension_segment_object_key;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
+use loonfs_objectstore::ObjectStore;
 use loonfs_test_support::clock::bounded;
-use loonfs_test_support::stores::{BlockingStore, OperationKind};
-use loonfs_types::{AbsolutePath, CommitId, DestinationBehavior, DestinationPrecondition};
-use std::collections::{BTreeMap, BTreeSet};
+use loonfs_test_support::stores::{BlockingStore, InterceptStore, OperationContext, OperationKind};
+use loonfs_types::format::segment_blocks::{
+    decode_data_block_rows, decode_index_block, index_blocks_for_key_range,
+    string_prefix_upper_bound,
+};
+use loonfs_types::{
+    decode_cursor, AbsolutePath, CommitId, ContentId, DestinationBehavior, DestinationPrecondition,
+    GrepCursorPosition, GrepPageCursor,
+};
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tempfile::tempdir;
 
-/// Files of the value that the page rejects, in two runs of the test. A data
-/// block stores a few hundred rows, so its rows span about 8 blocks: more
-/// than the 4 blocks of the first read of a value's rows. A block holds more
-/// than 100 rows, so in at least one of the two runs the rejected value's
-/// rows end partway through a block, which the matching value's rows start
-/// in.
-const REJECTED_FILES: [usize; 2] = [2950, 3050];
+/// Files of the value that the page rejects. A data block stores a few
+/// hundred rows, so its rows span about 8 blocks: more than the 4 blocks of
+/// the first read of a value's rows.
+const REJECTED_FILES: usize = 3000;
 /// Files of the matching value.
 const MATCHING_FILES: usize = 20;
 /// Bytes of words after each value's first line.
@@ -107,14 +115,10 @@ async fn two_values(namespace: &Namespace<Writable>) -> TwoValues {
     }
 }
 
-/// The byte ranges of the ranged reads of each segment object, as
-/// `start -> end`.
-type ReadRanges = BTreeMap<String, BTreeMap<u64, u64>>;
-
 /// The rejected value's data blocks in its segment object: the reads whose
 /// offsets are in `[first, later)` are its first read, and those in
-/// `[later, end)` are the rest, the last of which the matching value's rows
-/// start in.
+/// `[later, end)` are the rest, the last of which is the block that the
+/// matching value's rows start in.
 #[derive(Debug)]
 struct Held {
     key: String,
@@ -133,98 +137,135 @@ impl Held {
     }
 }
 
-/// Returns the reads to hold from the ranges of a page's reads, in the
-/// segment the page reads the most blocks of.
+/// Returns the reads to hold, from the blocks of the segment that holds the
+/// rejected value's `content_revisions` rows.
 ///
-/// The test infers the blocks from the reads. The filter block and the index
-/// block end the segment object, and the page reads them together in one
-/// read that ends at the object's end; every other read is one data block.
-/// The two values' `content_revisions` rows are the segment's only rows of
-/// that family, whose keys sort before every other family's, so the rejected
-/// value's blocks are the run of adjacent reads from the object's first
-/// byte. The matching value's rows start in the rejected value's last block,
-/// unless the rejected value's rows fill that block exactly, in which case
-/// no block is shared and that run can't tell the walks apart; the other
-/// size in [`REJECTED_FILES`] then shares one.
-fn held_reads(ranges: &ReadRanges) -> Held {
-    let (key, reads) = ranges
-        .iter()
-        .max_by_key(|(_, reads)| reads.len())
-        .expect("the page reads a segment");
-    let object_end = *reads.values().max().expect("a read");
-    let blocks: Vec<(u64, u64)> = reads
-        .iter()
-        .filter(|(_, end)| **end != object_end)
-        .map(|(start, end)| (*start, *end))
-        .collect();
-    assert_eq!(
-        blocks.first().map(|block| block.0),
-        Some(0),
-        "the page reads the segment's first block: {blocks:?}"
-    );
-    let run = blocks
-        .windows(2)
-        .take_while(|pair| pair[0].1 == pair[1].0)
-        .count()
-        + 1;
-    assert!(
-        run > FIRST_READ_BLOCKS,
-        "the rows span more blocks than the first read: {blocks:?}"
-    );
-    Held {
-        key: key.clone(),
-        first: blocks[0].0,
-        later: blocks[FIRST_READ_BLOCKS].0,
-        end: blocks[run - 1].1,
+/// A read of the rejected value's rows reads the blocks that
+/// `index_blocks_for_key_range` gives for its prefix, which end with the
+/// first block whose last key is at or past the prefix's upper bound. The
+/// matching value's rows start in that block, whether or not the rejected
+/// value's rows end in it, so the rest of the rejected value's rows and the
+/// matching value's first read need the same block.
+async fn held_blocks(
+    store: &SharedObjectStore,
+    namespace_id: &NamespaceId,
+    rejected: &ContentId,
+    matching: &ContentId,
+) -> Held {
+    let entry = crate::common::control::grep_entry(store, namespace_id)
+        .await
+        .expect("grep's entry exists");
+    for segment in entry.runs().iter().flat_map(|run| &run.segments) {
+        let key = extension_segment_object_key(&grep_extension_name(), segment);
+        let bytes = store
+            .get(&key, None)
+            .await
+            .expect("read segment")
+            .expect("segment exists");
+        let start = loonfs_types::usize_from_u64(segment.index_block.offset);
+        let index =
+            decode_index_block(&bytes[start..], &segment.index_block).expect("decode index");
+        // Each block's revision rows of the rejected and the matching value,
+        // and the rejected value's row key prefix.
+        let mut rejected_blocks = Vec::new();
+        let mut matching_first = None;
+        let mut rejected_prefix = None;
+        for (position, entry) in index.iter().enumerate() {
+            let start = loonfs_types::usize_from_u64(entry.block.offset);
+            let block = decode_data_block_rows::<IndexRow>(
+                &bytes[start..start + entry.block.stored_bytes as usize],
+                &entry.block,
+            )
+            .expect("decode data block");
+            for (row_key, row) in block.row_keys.iter().zip(&block.rows) {
+                let IndexRow::ContentRevision(row) = row else {
+                    continue;
+                };
+                if row.content_id == *rejected {
+                    if rejected_blocks.last() != Some(&position) {
+                        rejected_blocks.push(position);
+                    }
+                    // The key ends with the inode and the revision.
+                    let mut parts = row_key.rsplitn(3, '-');
+                    let prefix = parts.nth(2).expect("a revision row key");
+                    rejected_prefix.get_or_insert_with(|| format!("{prefix}-"));
+                } else if row.content_id == *matching {
+                    matching_first.get_or_insert(position);
+                }
+            }
+        }
+        let Some(rejected_prefix) = rejected_prefix else {
+            continue;
+        };
+        let matching_first = matching_first.expect("one segment holds both values' rows");
+        assert!(
+            rejected_blocks.len() > FIRST_READ_BLOCKS + 1,
+            "the rejected value's rows span more blocks than its first read and the \
+             shared block: {rejected_blocks:?}"
+        );
+        let read = index_blocks_for_key_range(
+            &index,
+            &rejected_prefix,
+            string_prefix_upper_bound(&rejected_prefix).as_deref(),
+        );
+        assert_eq!(
+            read,
+            rejected_blocks[0]..matching_first + 1,
+            "the read of the rejected value's rows ends with the matching value's first block"
+        );
+        let shared = &index[matching_first].block;
+        return Held {
+            key,
+            first: index[rejected_blocks[0]].block.offset,
+            later: index[rejected_blocks[FIRST_READ_BLOCKS]].block.offset,
+            end: shared.offset + u64::from(shared.stored_bytes),
+        };
     }
+    panic!("no segment holds the rejected value's rows");
 }
 
 #[tokio::test]
 async fn a_page_reads_a_value_whose_rows_span_more_blocks_than_its_first_read() {
-    for rejected_files in REJECTED_FILES {
-        page_with_held_reads(rejected_files).await;
-    }
-}
-
-/// Runs the page over a rejected value of `rejected_files` files and a
-/// matching value, once with nothing held and once with the reads held.
-async fn page_with_held_reads(rejected_files: usize) {
     let directory = tempdir().expect("directory");
-    // Until `held` is set the outer gate records the range of every ranged
-    // read. After, the outer gate holds the rejected value's first read, and
-    // the inner gate holds the reads of its later blocks.
-    let ranges = Arc::new(Mutex::new(ReadRanges::new()));
+    // Once `held` is set, the outer gate holds the rejected value's first
+    // read, the inner gate holds the reads of its later blocks, and the
+    // count records the first read's blocks as they finish.
     let held = Arc::new(OnceLock::<Held>::new());
-    let later = BlockingStore::matching(LocalFsStore::new(directory.path()).expect("store"), {
+    let counted = CountFinished::new({
         let held = Arc::clone(&held);
-        move |context| match (held.get(), context.kind()) {
+        move |context: &OperationContext<'_>| match (held.get(), context.kind()) {
             (Some(held), OperationKind::Get { range: Some(range) }) => {
-                held.later_reads(context.key(), range.start_inclusive)
+                held.first_read(context.key(), range.start_inclusive)
             }
             _ => false,
         }
     });
-    let first = Arc::new(BlockingStore::matching(later, {
-        let ranges = Arc::clone(&ranges);
-        let held = Arc::clone(&held);
-        move |context| {
-            let OperationKind::Get { range: Some(range) } = context.kind() else {
-                return false;
-            };
-            let start = range.start_inclusive;
-            if let Some(held) = held.get() {
-                return held.first_read(context.key(), start);
+    let later = BlockingStore::matching(
+        InterceptStore::with_interceptor(
+            LocalFsStore::new(directory.path()).expect("store"),
+            counted,
+        ),
+        {
+            let held = Arc::clone(&held);
+            move |context| match (held.get(), context.kind()) {
+                (Some(held), OperationKind::Get { range: Some(range) }) => {
+                    held.later_reads(context.key(), range.start_inclusive)
+                }
+                _ => false,
             }
-            ranges
-                .lock()
-                .expect("the ranges lock is not poisoned")
-                .entry(context.key().to_owned())
-                .or_default()
-                .insert(start, range.end_exclusive);
-            false
+        },
+    );
+    let first = Arc::new(BlockingStore::matching(later, {
+        let held = Arc::clone(&held);
+        move |context| match (held.get(), context.kind()) {
+            (Some(held), OperationKind::Get { range: Some(range) }) => {
+                held.first_read(context.key(), range.start_inclusive)
+            }
+            _ => false,
         }
     }));
     let later = first.inner();
+    let first_reads = later.inner().interceptor();
     let store: SharedObjectStore = first.clone();
     let namespace_id = NamespaceId::parse("large-values").expect("namespace id");
     let (_writer, namespace) = writable_namespace(&store, &namespace_id).await;
@@ -236,7 +277,9 @@ async fn page_with_held_reads(rejected_files: usize) {
         matching,
         pattern,
     } = two_values(&namespace).await;
-    publish_prepared_files(&namespace, "rejected", rejected_files, rejected).await;
+    let rejected_id = rejected.content_ref().content_id.clone();
+    let matching_id = matching.content_ref().content_id.clone();
+    publish_prepared_files(&namespace, "rejected", REJECTED_FILES, rejected).await;
     publish_prepared_files(&namespace, "matching", MATCHING_FILES, matching).await;
     let matching_paths: BTreeSet<String> = (0..MATCHING_FILES)
         .map(|index| format!("/matching-{index:04}.txt"))
@@ -254,13 +297,49 @@ async fn page_with_held_reads(rejected_files: usize) {
     drive_worker_to_current(&host, &namespace_id, policy).await;
     let needle = request(pattern);
     let page = || page_request(None, 1000);
+    let to_hold = held_blocks(&store, &namespace_id, &rejected_id, &matching_id).await;
+    held.set(to_hold).expect("the held reads are set once");
 
-    // A page with a cold block cache and nothing held, which records the
-    // ranges of the segment reads.
-    ranges
-        .lock()
-        .expect("the ranges lock is not poisoned")
-        .clear();
+    // A page with a cold block cache. While the rejected value's first read
+    // waits, the matching value's first read asks for the block that its
+    // rows start in. Once the store releases the first read and its blocks
+    // have been read, the store releases the later blocks, and the page has
+    // to finish.
+    let service = GrepService::new(default_block_cache());
+    first.arm();
+    later.arm();
+    let mut query = Box::pin(grep_with(
+        &service,
+        &host.reader,
+        &store,
+        &namespace_id,
+        &needle,
+        page(),
+    ));
+    bounded(Duration::from_secs(20), async {
+        tokio::select! {
+            response = &mut query => panic!("the page finished while its reads were held: {response:?}"),
+            () = later.wait_until_blocked() => {}
+        }
+    })
+    .await
+    .expect("the matching value's read asks for its first block");
+    first.release();
+    bounded(Duration::from_secs(20), async {
+        tokio::select! {
+            response = &mut query => panic!("the page finished while its later reads were held: {response:?}"),
+            () = first_reads.wait_for(FIRST_READ_BLOCKS) => {}
+        }
+    })
+    .await
+    .expect("the rejected value's first read finishes");
+    later.release();
+    let held_page = bounded(Duration::from_secs(20), &mut query)
+        .await
+        .expect("the page finishes once the store releases its reads")
+        .expect("held page");
+
+    // The same page with a cold block cache and nothing held.
     let unheld = bounded(
         Duration::from_secs(20),
         grep_with(
@@ -285,52 +364,22 @@ async fn page_with_held_reads(rejected_files: usize) {
         "the page returns every matching file"
     );
     assert!(unheld.next_cursor.is_none(), "one page holds every match");
-    let to_hold = held_reads(&ranges.lock().expect("the ranges lock is not poisoned"));
-    held.set(to_hold).expect("the held reads are set once");
-
-    // The same page with a cold block cache. While the rejected value's
-    // first read waits, the matching value's first read asks for the block
-    // that its rows start in. Once the store releases the first read, the
-    // page waits for the held later blocks, and then has to finish.
-    let service = GrepService::new(default_block_cache());
-    first.arm();
-    later.arm();
-    let mut query = Box::pin(grep_with(
-        &service,
-        &host.reader,
-        &store,
-        &namespace_id,
-        &needle,
-        page(),
-    ));
-    bounded(Duration::from_secs(20), async {
-        tokio::select! {
-            response = &mut query => panic!("the page finished while its reads were held: {response:?}"),
-            () = later.wait_until_blocked() => {}
-        }
-    })
-    .await
-    .expect("the matching value's read asks for its first block");
-    first.release();
-    bounded(Duration::from_secs(1), &mut query)
-        .await
-        .expect_err("the page waits while the later blocks are held");
-    later.release();
-    let held_page = bounded(Duration::from_secs(20), &mut query)
-        .await
-        .expect("the page finishes once the store releases its reads")
-        .expect("held page");
     assert_eq!(held_page, unheld, "holding reads leaves the page unchanged");
 }
 
 /// A page examines at most 4,096 files, and one file more tells it that
-/// candidates remain. A rejected value of exactly that many files, and one
-/// of one file more, each followed by a matching value, take two pages: the
-/// first ends with a cursor at the budget, and the second returns every
-/// matching file once.
+/// candidates remain. Over a rejected value and a matching value of 20
+/// files, a page ends with a cursor after the 4,096th file in walk order
+/// when a file follows it, and with no cursor when the 4,096th file is the
+/// last. A rejected value of 4,096 files, and one of 4,097, take two pages,
+/// whose first ends after the 4,096th rejected file; one of 4,076 takes one.
 #[tokio::test]
-async fn a_value_at_the_examined_budget_and_one_file_past_it_takes_two_pages() {
-    for rejected_files in [EXAMINED_PER_PAGE, EXAMINED_PER_PAGE + 1] {
+async fn a_page_ends_at_the_examined_budget_with_a_cursor_only_when_files_remain() {
+    for rejected_files in [
+        EXAMINED_PER_PAGE - MATCHING_FILES,
+        EXAMINED_PER_PAGE,
+        EXAMINED_PER_PAGE + 1,
+    ] {
         let directory = tempdir().expect("directory");
         let store: SharedObjectStore =
             Arc::new(LocalFsStore::new(directory.path()).expect("store"));
@@ -343,8 +392,9 @@ async fn a_value_at_the_examined_budget_and_one_file_past_it_takes_two_pages() {
         } = two_values(&namespace).await;
         // A commit has at most 4,096 operations, so the file past them is a
         // copy, which refers to the same value.
-        publish_prepared_files(&namespace, "rejected", EXAMINED_PER_PAGE, rejected).await;
-        for index in EXAMINED_PER_PAGE..rejected_files {
+        let published = rejected_files.min(EXAMINED_PER_PAGE);
+        publish_prepared_files(&namespace, "rejected", published, rejected).await;
+        for index in published..rejected_files {
             namespace
                 .commit(CommitIntent {
                     commit_id: CommitId::generate(),
@@ -367,6 +417,13 @@ async fn a_value_at_the_examined_budget_and_one_file_past_it_takes_two_pages() {
                 .expect("copy a rejected file");
         }
         publish_prepared_files(&namespace, "matching", MATCHING_FILES, matching).await;
+        // The page walks the rejected value's files in inode order.
+        let mut rejected_inodes = Vec::with_capacity(rejected_files);
+        for index in 0..rejected_files {
+            let path = AbsolutePath::parse(format!("/rejected-{index:04}.txt")).expect("path");
+            rejected_inodes.push(namespace.stat(&path).await.expect("stat").inode_id);
+        }
+        rejected_inodes.sort_unstable();
         let host = GrepHost::new(&store).await;
         host.enable_of(&namespace_id).await.expect("enable grep");
         let policy = GramIndexBuildPolicy {
@@ -380,7 +437,9 @@ async fn a_value_at_the_examined_budget_and_one_file_past_it_takes_two_pages() {
         let service = GrepService::new(default_block_cache());
         let mut pages = Vec::new();
         let mut cursor = None;
-        loop {
+        // Three pages are more than any case takes, so a cursor that repeats
+        // fails the test instead of paging for ever.
+        for _ in 0..3 {
             let page = bounded(
                 Duration::from_secs(20),
                 grep_with(
@@ -401,15 +460,30 @@ async fn a_value_at_the_examined_budget_and_one_file_past_it_takes_two_pages() {
                 break;
             }
         }
+        let expected_pages = if rejected_files + MATCHING_FILES > EXAMINED_PER_PAGE {
+            2
+        } else {
+            1
+        };
         assert_eq!(
             pages.len(),
-            2,
-            "{rejected_files} rejected files take two pages"
+            expected_pages,
+            "{rejected_files} rejected files take {expected_pages} pages"
         );
-        assert!(
-            pages[0].matches.is_empty(),
-            "the first page examines only rejected files"
-        );
+        if expected_pages == 2 {
+            assert!(
+                pages[0].matches.is_empty(),
+                "the first page examines only rejected files"
+            );
+            let token = pages[0].next_cursor.as_ref().expect("a cursor");
+            let decoded: GrepPageCursor = decode_cursor(token).expect("decode grep cursor");
+            assert_eq!(
+                decoded.last_inode_id,
+                rejected_inodes[EXAMINED_PER_PAGE - 1],
+                "the first page ends after the 4,096th rejected file"
+            );
+            assert_eq!(decoded.resume, GrepCursorPosition::AfterFile {});
+        }
         let paths: Vec<String> = pages
             .iter()
             .flat_map(|page| page.matches.iter())

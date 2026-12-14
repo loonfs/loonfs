@@ -3,19 +3,29 @@
 //! A page resolves its candidates in batches through
 //! `stat_current_files_by_inode` and reads their content in an ordered queue
 //! of content reads. Both take read permits from the runtime's execution
-//! budget. These tests run first pages over a namespace whose candidates
-//! need several batches. The store serves the first value's content and
+//! budget. These tests run first pages, each over a namespace of its own,
+//! whose candidates need several batches. The store serves the first
+//! value's content of each namespace and
 //! holds every other content read, so each page fills its queue of content
 //! reads, takes its first result, and asks for a read permit for its next
-//! batch while the other reads have the permits. The store then releases
-//! the reads, and the pages have to finish, with the permits returned.
+//! batch while its other reads hold permits. The store releases the reads
+//! only once every page has taken its first result and asked for that
+//! permit, and the pages then have to finish, with the permits returned.
 
-use crate::common::{page_request, publish_one_value_files, request, share_writer, GrepHost};
+use crate::common::{
+    page_request, publish_prepared_files, request, share_writer, CountFinished, GrepHost,
+};
 use crate::grep_step_permits::content_object_writer;
 use loonfs::{ExecutionBudget, ExecutionBudgetStats, NamespaceId, SharedObjectStore};
+use loonfs_grep::codec::ContentValue;
+use loonfs_objectstore::layout::content_id_of;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::bounded;
-use loonfs_test_support::stores::{BlockingStore, KeyPredicate, OperationSelector};
+use loonfs_test_support::stores::{
+    BlockingStore, InterceptStore, KeyPredicate, OperationContext, OperationSelector,
+};
+use loonfs_types::ContentId;
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,41 +34,55 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 /// Content values in the namespace, within the page's budget of 256 values
-/// whose content it reads.
-const VALUES: usize = 136;
-/// Files of each value. A batch resolves at most 1,000 candidates, and 33
-/// values of 30 files fit in one, so a page fills its queue of 32 content
-/// reads from its first batch. Once it takes the first result, it needs its
-/// second batch to complete the 33rd value's group. The 4,080 files are
-/// within the page's budget of 4,096 examined candidates, so the page has no
-/// next page.
-const FILES_PER_VALUE: usize = 30;
+/// whose content it reads. The 4,092 files are within the page's budget of
+/// 4,096 examined candidates, so the page has no next page.
+const VALUES: usize = 132;
+/// Files of each value. A batch resolves at most 1,000 candidates: 32 values
+/// of 31 files and 8 files of the 33rd. The first file of the 33rd value
+/// closes the 32nd value's group, so a page fills its queue of 32 content
+/// reads from its first batch, and once it takes the first result it needs
+/// its second batch for the 33rd value's group.
+const FILES_PER_VALUE: usize = 31;
+/// The most pages that a case runs at once, each over a namespace of its own.
+const MAX_PAGES: usize = 2;
 /// The content reads that one page keeps in flight.
 const GREP_CONTENT_READS_IN_FLIGHT: usize = 32;
 
-/// Runs `pages` first pages at once through `host`, whose reader draws from
-/// `budget`. The store releases the parked content reads once every page has
-/// its 31 other content reads and the read of its second batch started.
-/// Returns the budget's counts if the pages are still running after the
-/// timeout.
+/// Picks the store operations that [`CountFinished`] counts.
+type Selects = Box<dyn Fn(&OperationContext<'_>) -> bool + Send + Sync>;
+/// The test's store: a gate in front of a count of the finished reads of
+/// each namespace's first value's content.
+type PageStore = BlockingStore<InterceptStore<LocalFsStore, CountFinished<Selects>>>;
+
+/// Runs a first page over each of `namespaces` at once through `host`, whose
+/// reader draws from `budget`, and returns the budget's counts if the pages
+/// are still running after the timeout.
+///
+/// The store releases the parked content reads once every page has read its
+/// namespace's first value's content and the pages have 32 reads each
+/// running or waiting. A page has at most 32 content reads, and once its first read
+/// has finished it has at most 31 until it takes the first result and asks
+/// for its second batch. So every page has taken its first result and asked
+/// for the second batch's permit before the store releases anything.
 async fn run_pages(
-    blocking: &BlockingStore<LocalFsStore>,
+    blocking: &PageStore,
     host: &GrepHost,
     budget: &ExecutionBudget,
-    namespace_id: &NamespaceId,
-    pages: usize,
+    namespaces: &[NamespaceId],
 ) -> Result<(), Box<ExecutionBudgetStats>> {
+    let pages = namespaces.len();
+    let finished = blocking.inner().interceptor();
+    let before = finished.finished();
     // Every file has the pattern's grams and no match, so no page fills
     // before it has examined every candidate.
     let needle = request("needle");
     blocking.arm();
-    let mut queries = pin!(futures::future::join_all((0..pages).map(|_| host.grep(
-        namespace_id,
-        &needle,
-        page_request(None, 1000)
-    ))));
+    let mut queries = pin!(futures::future::join_all(namespaces.iter().map(
+        |namespace_id| host.grep(namespace_id, &needle, page_request(None, 1000))
+    )));
     let started = pages * GREP_CONTENT_READS_IN_FLIGHT;
     let held = async {
+        finished.wait_for(before + pages).await;
         loop {
             let stats = budget.stats();
             if stats.reads_running + stats.reads_waiting >= started {
@@ -98,75 +122,109 @@ async fn run_pages(
 #[tokio::test]
 async fn concurrent_grep_pages_finish_whatever_the_read_permits() {
     let directory = tempdir().expect("directory");
-    // Once the pages start, the store serves the first content object that
-    // a page reads, which is the first value's in walk order, and parks
-    // every other content GET while the gate is armed.
+    // Once the pages start, the store serves the content of each
+    // namespace's first value in walk order, and parks every other content
+    // GET while the gate is armed. Each namespace's values differ from the
+    // other's, so each page reads its first value's content itself.
     let paging = Arc::new(AtomicBool::new(false));
-    let first_content = Arc::new(OnceLock::<String>::new());
+    let firsts = Arc::new(OnceLock::<BTreeSet<ContentId>>::new());
+    let first_value = {
+        let firsts = Arc::clone(&firsts);
+        move |key: &str| {
+            content_id_of(key).is_some_and(|content_id| {
+                firsts
+                    .get()
+                    .is_some_and(|firsts| firsts.contains(&content_id))
+            })
+        }
+    };
+    let counted: Selects = Box::new({
+        let first_value = first_value.clone();
+        move |context| OperationSelector::Get.matches(context.kind()) && first_value(context.key())
+    });
     let blocking = Arc::new(BlockingStore::matching(
-        LocalFsStore::new(directory.path()).expect("store"),
+        InterceptStore::with_interceptor(
+            LocalFsStore::new(directory.path()).expect("store"),
+            CountFinished::new(counted),
+        ),
         {
             let paging = Arc::clone(&paging);
-            let first_content = Arc::clone(&first_content);
             let content = KeyPredicate::content_blob();
             move |context| {
                 paging.load(Ordering::SeqCst)
                     && content.matches(context.key())
                     && OperationSelector::Get.matches(context.kind())
-                    && *first_content.get_or_init(|| context.key().to_owned()) != context.key()
+                    && !first_value(context.key())
             }
         },
     ));
     let store: SharedObjectStore = blocking.clone();
     let writer = content_object_writer(&store).await;
     share_writer(&store, &writer);
-    let namespace_id = NamespaceId::parse("page-permits").expect("namespace id");
-    writer
-        .create_namespace(&namespace_id)
-        .await
-        .expect("create namespace");
-    let namespace = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
-    for value in 0..VALUES {
-        let content = format!("needl edle {value}\n");
-        publish_one_value_files(
-            &namespace,
-            &format!("value-{value:02}"),
-            FILES_PER_VALUE,
-            content.as_bytes(),
-        )
-        .await;
+    let mut namespaces = Vec::new();
+    let mut first_ids = BTreeSet::new();
+    for page in 0..MAX_PAGES {
+        let namespace_id =
+            NamespaceId::parse(format!("page-permits-{page}")).expect("namespace id");
+        writer
+            .create_namespace(&namespace_id)
+            .await
+            .expect("create namespace");
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace");
+        let mut first: Option<ContentValue> = None;
+        for value in 0..VALUES {
+            // The writer stores every value as a content object, so a
+            // prepared value's content ID is its final one.
+            let prepared = namespace
+                .prepare_content(format!("needl edle {page} {value}\n").as_bytes())
+                .await
+                .expect("prepare content");
+            let content_value = ContentValue::of(prepared.content_ref());
+            first = Some(first.map_or(content_value, |first| first.min(content_value)));
+            publish_prepared_files(
+                &namespace,
+                &format!("value-{value:03}"),
+                FILES_PER_VALUE,
+                prepared,
+            )
+            .await;
+        }
+        first_ids.insert(first.expect("a value").content_id());
+        GrepHost::new(&store)
+            .await
+            .enable_grep_index(&namespace_id)
+            .await
+            .expect("index the namespace");
+        namespaces.push(namespace_id);
     }
-    GrepHost::new(&store)
-        .await
-        .enable_grep_index(&namespace_id)
-        .await
-        .expect("index the namespace");
+    firsts
+        .set(first_ids)
+        .expect("the first values are set once");
 
-    // Each case is a number of read permits and a number of pages. A page has
-    // 31 content reads started when it asks for its second batch, so 40
-    // permits fit one page and not two, and the default of 64 fits two pages
-    // and not three. Where they don't fit, the parked reads have every permit
-    // that the batches ask for, and a walk that stopped polling its content
-    // reads while it waited for a batch never finishes.
+    // Each case is a number of read permits and a number of pages. A page
+    // asks for its second batch's permit with 31 content reads started, so it
+    // needs 32 permits. 31 and 2 permits don't fit one page, 62 don't fit two,
+    // and 40 and the default of 64 fit. With one page and 2 or 31 permits,
+    // the parked reads hold every permit while the page waits for one, so a
+    // walk that stopped polling its content reads while it waited for a
+    // batch never finishes. With two pages and 62 permits, which page's
+    // reads hold the permits depends on the order the permits were granted,
+    // and a permit can be free for a page's batch. In each case every page's
+    // first content read gets a permit before the parked reads hold them
+    // all, so the store can wait for it.
     paging.store(true, Ordering::SeqCst);
     let default_permits = loonfs::DEFAULT_MAX_CONCURRENT_READS.get();
     let mut hung = Vec::new();
-    for (permits, pages) in [
-        (2, 1),
-        (40, 1),
-        (40, 2),
-        (default_permits, 2),
-        (default_permits, 3),
-    ] {
+    for (permits, pages) in [(2, 1), (31, 1), (40, 1), (62, 2), (default_permits, 2)] {
         let budget = ExecutionBudget::builder()
             .max_concurrent_reads(NonZeroUsize::new(permits).expect("a read permit"))
             .build();
         let host =
             GrepHost::with_reader(&store, |builder| builder.execution_budget(budget.clone())).await;
-        if let Err(stats) = run_pages(&blocking, &host, &budget, &namespace_id, pages).await {
+        if let Err(stats) = run_pages(&blocking, &host, &budget, &namespaces[..pages]).await {
             hung.push((permits, pages, stats));
         }
     }
