@@ -84,14 +84,19 @@ fn blocking_publication_store(
     root: impl AsRef<Path>,
     namespace_id: &NamespaceId,
 ) -> BlockingStore<LocalFsStore> {
-    let prefix = loonfs_objectstore::keys::namespace_prefix(namespace_id);
-    BlockingStore::matching(
+    blocking_publications(
         LocalFsStore::new(root.as_ref()).expect("store"),
-        move |operation| {
-            operation.key().starts_with(&prefix)
-                && matches!(operation.kind(), OperationKind::Put { bytes, mode: PutMode::CreateIfAbsent } if is_publication(bytes))
-        },
+        namespace_id,
     )
+}
+
+/// Wraps `inner` so that a test can park the namespace's publication puts.
+fn blocking_publications<S>(inner: S, namespace_id: &NamespaceId) -> BlockingStore<S> {
+    let prefix = loonfs_objectstore::keys::namespace_prefix(namespace_id);
+    BlockingStore::matching(inner, move |operation| {
+        operation.key().starts_with(&prefix)
+            && matches!(operation.kind(), OperationKind::Put { bytes, mode: PutMode::CreateIfAbsent } if is_publication(bytes))
+    })
 }
 
 #[derive(Debug)]

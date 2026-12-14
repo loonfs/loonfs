@@ -1139,18 +1139,24 @@ async fn wait_for_the_epoch_to_end(namespace: &crate::Namespace<crate::Writable>
     .expect("the session loses its epoch");
 }
 
-/// Checks that a read sees the commit when the session lost its epoch while
-/// the commit's WAL put was in flight: a fold's manifest put has an unknown
-/// outcome, so the session has no position, and a read that starts then
-/// loads the namespace. The load waits for the namespace's head gate, which
-/// the commit's turn keeps across its WAL put, so the read can't cache a
-/// head below the commit, and it returns the commit.
-#[tokio::test]
-async fn a_read_during_a_commit_without_the_epoch_waits_for_the_commit() {
-    let temp_dir = tempdir().expect("tempdir");
+/// Checks that a read after a commit's acknowledgement sees the commit when
+/// the session lost its epoch while the commit's WAL put was in flight: a
+/// fold's manifest put has an unknown outcome, so the session has no
+/// position, and a read that starts then loads the namespace. The load
+/// waits for the namespace's head gate, which the commit's turn keeps across
+/// its WAL put, so the read can't cache a head below the commit. That read
+/// returns the commit, and so does a read after the acknowledgement, which
+/// takes the cached head.
+#[tokio::test(start_paused = true)]
+async fn a_read_after_a_commit_acknowledged_without_the_epoch_sees_the_commit() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(FailStore::new(
-        blocking_publication_store(temp_dir.path(), &namespace_id),
+        blocking_publications(
+            loonfs_test_support::stores::MemoryStore::new(
+                loonfs_types::ChecksumAlgorithm::Crc64nvme,
+            ),
+            &namespace_id,
+        ),
         KeyPredicate::manifest(&namespace_id),
         OperationSelector::PutCreateIfAbsent,
         InjectedError::Transport("lost manifest acknowledgment".to_owned()),
@@ -1184,8 +1190,12 @@ async fn a_read_during_a_commit_without_the_epoch_waits_for_the_commit() {
     );
     wait_for_the_epoch_to_end(&namespace).await;
     let mut read = std::pin::pin!(namespace.stat("/during"));
+    // The store answers at once and only the commit's WAL put is parked, so
+    // a read that stays pending under the paused clock waits for the gate.
     assert!(
-        futures::poll!(read.as_mut()).is_pending(),
+        bounded(Duration::from_secs(3_600), read.as_mut())
+            .await
+            .is_err(),
         "the read's load waits for the commit's turn"
     );
     store.inner().release();
@@ -1195,6 +1205,10 @@ async fn a_read_during_a_commit_without_the_epoch_waits_for_the_commit() {
         .expect("join the commit")
         .expect("the commit is acknowledged");
     read.expect("the read that waited for the commit sees the commit");
+    namespace
+        .stat("/during")
+        .await
+        .expect("the read after the acknowledgement sees the commit");
     writer.shutdown().await.expect("shutdown");
 }
 
@@ -1274,11 +1288,11 @@ async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publ
 
 /// Checks that a read after a commit's acknowledgement sees the commit when
 /// the commit's WAL put succeeded beside a request that found a segment of
-/// the batch's view missing, so the session kept no position. A read during
-/// the batch waits for the batch's turn, which keeps the namespace's head
-/// gate, so it can't cache a head below the commit. The other request's
-/// second attempt fails its load, so nothing restores a position before the
-/// commit is acknowledged.
+/// the batch's view missing, so the session kept no position. A read before
+/// the batch caches a head below the commit, and the batch drops it because
+/// it wrote a sequence (see `publish_once`). The other request's second
+/// attempt fails its load, so nothing restores a position before the commit
+/// is acknowledged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
     use crate::MetadataCache;
@@ -1390,6 +1404,15 @@ async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
     )
     .await
     .expect("both requests queued");
+    namespace.stat("/").await.expect("a read before the batch");
+    let primed = writer
+        .core
+        .head_and_wal_tail_cache()
+        .get_head(&namespace_id)
+        .expect("the read caches the head")
+        .read_basis()
+        .head()
+        .seq;
     store.inner().block_next();
     drop(slots);
     bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
@@ -1397,8 +1420,7 @@ async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
         .expect("the batch reads a binding segment");
 
     // The same writer publishes a compaction through its lane, with the
-    // store's own ages, a collection deletes the replaced segments, and a
-    // read caches the head below the commit.
+    // store's own ages, and a collection deletes the replaced segments.
     let compacted = loonfs_core::NamespaceWriterEngine::writer(
         loonfs_core::test_support::namespace_store(store.inner().inner().inner(), &namespace_id),
         loonfs_test_support::ids::writer_id("writer-a"),
@@ -1426,14 +1448,6 @@ async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
         .clock())
         .await
         .expect("collection");
-    {
-        let mut read = std::pin::pin!(namespace.stat("/a-fresh"));
-        assert!(
-            futures::poll!(read.as_mut()).is_pending(),
-            "a read during the batch waits for the batch's turn"
-        );
-    }
-
     armed.store(true, AtomicOrdering::SeqCst);
     store.inner().release();
     let committed = bounded(Duration::from_secs(10), fresh)
@@ -1441,6 +1455,10 @@ async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
         .expect("the commit settles")
         .expect("join the commit")
         .expect("the commit is acknowledged");
+    assert!(
+        primed < committed.committed_seq,
+        "the cached head is below the commit"
+    );
     let failed = bounded(Duration::from_secs(10), lookup)
         .await
         .expect("the other request settles")

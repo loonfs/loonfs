@@ -472,9 +472,9 @@ async fn an_eventual_read_after_a_strong_read_of_a_head_too_large_to_cache_loads
 /// the namespace's head gate, which the load keeps. The load then returns a
 /// head below the commit, and the reads after the commit start from the
 /// commit's position, and after the session's close from the head that the
-/// close installs. After a takeover, the first eventual read past its
-/// maximum staleness runs the check of the next session's position, which
-/// finds the new writer's claim, so the read loads the namespace again.
+/// close installs. After a peer takes the namespace over, the first eventual
+/// read past its maximum staleness refreshes that cached head and returns
+/// the peer's commit.
 #[tokio::test(start_paused = true)]
 async fn a_commit_that_loads_the_position_waits_for_a_reads_load() {
     let fixture = writer_position_reads::fixture("reload-waits", Parked::LoadChecks).await;
@@ -607,8 +607,8 @@ async fn an_open_waits_for_a_reads_load() {
 }
 
 /// Checks that an eventual read with no cached head that arrives during an
-/// open waits for the open, and then starts from the session's new position
-/// without a request.
+/// open waits for the open, sends nothing meanwhile, and then starts from
+/// the session's new position without loading the namespace.
 ///
 /// The open's fence put waits, and the read, which finds no position and no
 /// cached head, waits for the namespace's head gate, which the open's claim
