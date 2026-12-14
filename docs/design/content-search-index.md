@@ -222,7 +222,7 @@ The continuation cursor records the scan's progress, including candidates that p
 
 Each page reports the namespace `head_seq` that it used. Every later page reads the namespace at the first page's `head_seq`, which the cursor records, so a search across several pages reads one consistent view ([`GET /grep`](../specs/api.md#618-get-grep)).
 
-Why does a page need a candidate budget as well as a match limit? A pattern with many false-positive candidates produces few matches, and it must not trigger an unlimited content scan just because of that.
+Why does a page need candidate budgets as well as a match limit? A pattern with many false-positive candidates produces few matches, and it must not trigger an unlimited content scan just because of that.
 
 ## Freshness and the unindexed tail
 
