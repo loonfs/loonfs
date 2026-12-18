@@ -366,7 +366,7 @@ A service-proxied content read fetching a single byte range via an HTTP `Range` 
 
 ### Node
 
-A process that embeds the LoonFS runtime, serves the API, and keeps no durable state, such as one reference server. A deployment can run several nodes over one store and send all of one namespace's requests to one node, whose [writer session](#writer-session) does the namespace's writer work, and it can replace any node at any time. See [A deployment of stateless nodes](../design/a-deployment-of-stateless-nodes.md).
+A process that embeds the LoonFS runtime, serves the API, and keeps no durable state, such as one reference server. A deployment can run several nodes over one store and send all requests for the namespaces of one [pool](#pool) to one node, whose [writer sessions](#writer-session) do those namespaces' writer work, and it can replace any node at any time. See [A deployment of stateless nodes](../design/a-deployment-of-stateless-nodes.md).
 
 ### Writer session
 
