@@ -1,12 +1,12 @@
 //! Shared fixtures for the crate's integration tests.
 
 use loonfs_core::content::prepare_existing_content_ref;
-use loonfs_core::publish::{CommitCandidate, CommitIntent, FilesystemOperation};
+use loonfs_core::publish::{CommitCandidate, CommitIntent, FilesystemOperation, PreparedContent};
 use loonfs_core::test_support::WriterAt;
 use loonfs_core::test_support::{namespace_store, NamespaceFixture};
 use loonfs_core::{CoreError, NamespaceWriterEngine, RuntimeReadContext};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
-use loonfs_objectstore::ObjectStore;
+use loonfs_objectstore::{ObjectStore, ObjectStoreExtension};
 use loonfs_test_support::ids::page_limit;
 use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
 use loonfs_types::{AbsolutePath, CommitId, CommitSeq, ContentRef, FilesystemEvent, NamespaceId};
@@ -66,6 +66,51 @@ pub(crate) async fn submit_commit<S: ObjectStore + ?Sized>(
         .into_iter()
         .next()
         .expect("single commit result")
+}
+
+/// Returns the keys of the content objects in the store's pools.
+pub(crate) async fn content_objects(store: &LocalFsStore) -> Vec<String> {
+    store
+        .list_prefix("pools/")
+        .await
+        .expect("list the pools")
+        .into_iter()
+        .filter(|key| key.contains("/content/"))
+        .collect()
+}
+
+/// Puts `bytes` at `path` in `namespace_id` as inline content, whose bytes
+/// stay pieces in the namespace's WAL tail until a fold.
+pub(crate) async fn put_inline<S: ObjectStore + ?Sized>(
+    store: &S,
+    namespace_id: &NamespaceId,
+    path: &str,
+    bytes: &[u8],
+    context: &WriterAt,
+) -> loonfs_types::Commit {
+    let inline = PreparedContent::inline(
+        bytes::Bytes::copy_from_slice(bytes),
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    );
+    let intent = CommitIntent::single(
+        CommitId::generate(),
+        loonfs_test_support::test_actor(),
+        None,
+        FilesystemOperation::PutFile {
+            path: AbsolutePath::parse(path).expect("path"),
+            content: loonfs_types::FileContent::Ref(inline.content_ref().clone()),
+            behavior: loonfs_types::DestinationBehavior::Replace,
+            expected_inode_id: None,
+            expected_revision_no: None,
+        },
+    );
+    NamespaceFixture::new(store, namespace_id, context)
+        .publish_candidates(vec![CommitCandidate::prepared(intent, vec![inline])])
+        .await
+        .into_iter()
+        .next()
+        .expect("single commit result")
+        .expect("put inline")
 }
 
 /// Publishes several mutation requests as one batch, so their outcomes
