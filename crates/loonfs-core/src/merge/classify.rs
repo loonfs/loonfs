@@ -62,6 +62,12 @@ pub(super) struct Classifier<'v, S: ObjectStore + ?Sized> {
     /// The subject's authority on the fork, which has to read each inode
     /// whose change the merge applies.
     pub(super) fork_authorizer: Authorizer<'v>,
+    /// The fork's state at the head that the plan read, where the subject
+    /// also needs `read` when the range ends below that head. When the plan
+    /// reads the fork through the snapshot that it took of the fork's folded
+    /// head, that head is the snapshot's. A range that ends at the head
+    /// reads nothing through it.
+    pub(super) fork_head: StateReader<'v, 'v, S>,
     pub(super) record: &'v MergeRecord,
     pub(super) fork_point_seq: CommitSeq,
     /// The memory that the plan uses, which the running size bound checks
@@ -123,6 +129,9 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
             return Ok(());
         };
         if source.is_visible() {
+            // The subject needs `read` at the end of the range and at the
+            // fork's head, so neither a grant revoked after the end nor one
+            // added after it lets the subject merge the change.
             require(
                 &self.fork_authorizer,
                 self.source.session(),
@@ -131,6 +140,16 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 Absence::Inode,
             )
             .await?;
+            if self.fork_head.view().visible_seq() > self.source.view().visible_seq() {
+                require(
+                    &self.fork_authorizer,
+                    self.fork_head.session(),
+                    inode_id,
+                    AccessRight::Read.into(),
+                    Absence::Inode,
+                )
+                .await?;
+            }
         }
         match self.target.state(inode_id).await? {
             None => self.plan_create(inode_id, &source).await,

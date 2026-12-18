@@ -2711,7 +2711,7 @@ The merge plans at most four times. If the fourth plan's commit fails with one o
 | `source` | Fork state at range end (absent for inodes deleted in the fork). |
 | `target` | Current target state (absent when deleted/hidden here, or the occupying inode for a `name` conflict). |
 
-- **Authorization.** Checked against the net change (not intermediate temporary-name moves) in this namespace's access rows during planning and commit. Subjects also need `read` on every changed fork inode so they can't merge unreadable fork changes.
+- **Authorization.** Checked against the net change (not intermediate temporary-name moves) in this namespace's access rows during planning and commit. Subjects also need `read` on every fork inode in the range's net change that is visible at the range end, in the fork's state at the range end and at the fork's head that the plan reads (read again when the merge plans again), so they can't merge unreadable fork changes.
 
 Merge-specific errors beyond ordinary commit errors:
 
