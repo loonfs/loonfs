@@ -221,24 +221,19 @@ async fn a_close_lets_a_fenced_host_claim_the_namespace_again() {
 /// session on this host another host fenced return `writer_fenced`, and that
 /// neither claims the namespace back, so the other host still writes it.
 ///
-/// A fork of the head folds its source first when this host's session of
-/// the source has a commit in its position, so the fork finds the other
-/// host's claim through that position, with no refused write before it. A
-/// merge folds its fork first when the fork's tail has a commit older than
-/// `MAX_TAIL_COMMIT_AGE_MS`. The fold runs as a writer session of that
-/// namespace in the host's runtime, which keeps the fenced session while the
-/// host's table has its handle.
+/// A fork of the head folds its source first, and a merge folds its fork
+/// first, when this host's session of that namespace has a commit in its
+/// position, so each finds the other host's claim through that position,
+/// with no refused write before it. The fold runs as a writer session of
+/// that namespace in the host's runtime, which keeps the fenced session
+/// while the host's table has its handle.
 #[tokio::test]
 async fn a_fork_and_a_merge_that_fold_a_fenced_namespace_return_writer_fenced() {
     let directory = tempdir().expect("tempdir");
-    let clock = Arc::new(loonfs_test_support::clock::ManualClock::at_system_time());
     let app = |writer_id| {
         test_app_with_sessions(
             test_options(directory.path(), writer_id),
-            TestAppOptions {
-                wall_clock: Some(clock.clone()),
-                ..TestAppOptions::default()
-            },
+            TestAppOptions::default(),
         )
     };
     let (router, state, namespaces) = app("first-host").await.expect("app");
@@ -262,9 +257,6 @@ async fn a_fork_and_a_merge_that_fold_a_fenced_namespace_return_writer_fenced() 
     let merge = format!(r#"{{"source_namespace_id":"{fork}","commit_id":"merge"}}"#);
     let merges = format!("/v0/namespaces/{main}/merges");
     for (uri, body) in [(forks(&fork), String::new()), (merges, merge)] {
-        if uri.ends_with("/merges") {
-            clock.advance_ms(loonfs_core::limits::MAX_TAIL_COMMIT_AGE_MS + 1);
-        }
         let (status, bytes) = send(&router, Method::POST, &uri, body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{uri}: {bytes:?}");
         assert_eq!(

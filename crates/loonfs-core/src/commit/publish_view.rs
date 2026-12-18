@@ -203,7 +203,7 @@ impl WriterPosition {
     /// WAL tail, or `None` when the tail has no commit, such as a tail of
     /// fences alone.
     pub fn wal_tail_oldest_commit_at_ms(&self) -> Option<u64> {
-        self.tail.oldest_commit_at_ms(self.read_basis().head.seq)
+        self.tail.oldest_commit_at_ms()
     }
 
     /// Returns the inline content bytes in the position's WAL tail.

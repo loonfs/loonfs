@@ -192,6 +192,12 @@ impl RuntimeReadContext {
         &self.boundary
     }
 
+    /// Returns whether this context reads the state that a snapshot kept,
+    /// with no WAL tail, as a context from [`Self::at_snapshot`] does.
+    pub(crate) fn reads_a_snapshot(&self) -> bool {
+        self.tail.is_none() && matches!(self.kept_by, KeptBy::Snapshot(_))
+    }
+
     /// Returns the sequence that reads of this context see.
     pub fn visible_seq(&self) -> CommitSeq {
         self.visible_seq.unwrap_or(self.read_basis.head.seq)
@@ -465,22 +471,6 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         let basis =
             initializing.with_head(NamespaceReadState::from(initializing.manifest().payload()));
         self.verify_administrator(&RuntimeReadContext::of_any_status(&basis, None))
-            .await
-    }
-
-    /// Checks, as [`Self::verify_administrator`] does, that this engine's
-    /// reader administers the namespace at the head of `manifest`, a
-    /// manifest that covers the namespace's head, such as the one that a fold
-    /// published or found current.
-    ///
-    /// A snapshot checks the manifest that it captures this way, so the
-    /// proof is for the head that the snapshot keeps.
-    pub async fn verify_administrator_at_manifest(
-        &self,
-        manifest: &Held<LoadedManifest>,
-    ) -> Result<Administrator> {
-        let head = manifest.with_head(NamespaceReadState::from(manifest.manifest().payload()));
-        self.verify_administrator(&RuntimeReadContext::new(&head, None)?)
             .await
     }
 

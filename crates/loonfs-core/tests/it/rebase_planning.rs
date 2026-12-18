@@ -159,8 +159,8 @@ impl Family {
     }
 
     /// Replays the fork into the new fork as the route does: the receipt
-    /// lookup, the checks, the plan from the fork's current manifest and WAL
-    /// tail, and the commit.
+    /// lookup, the checks, the plan through a snapshot of the fork's folded
+    /// head, and the commit.
     async fn replay(
         &self,
         commit_id: &str,
@@ -188,7 +188,7 @@ impl Family {
             .plan_replay(
                 &rebase_context,
                 &fork,
-                &read_context(&self.store, &self.fork).await,
+                &self.fixture(&self.fork).snapshot_read_context().await?,
                 &self.snapshot_context().await,
                 &request,
                 self.writer.now_ms,
@@ -257,10 +257,7 @@ impl Family {
     ) -> Result<MergePlan, CoreError> {
         let main = namespace_engine(&self.store, &self.main, &self.writer);
         let source_engine = namespace_engine(&self.store, source, &self.writer);
-        source_engine
-            .fold_in_new_session()
-            .await
-            .expect("fold the merged fork");
+        let source_context = self.fixture(source).snapshot_read_context().await?;
         let request = MergeRequest {
             source_namespace_id: source.clone(),
             ..self.request(commit_id, through_seq)
@@ -268,7 +265,7 @@ impl Family {
         main.plan_merge(
             &read_context(&self.store, &self.main).await,
             &source_engine,
-            &read_context(&self.store, source).await,
+            &source_context,
             &request,
             self.writer.now_ms,
             allowance,

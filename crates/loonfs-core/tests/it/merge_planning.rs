@@ -191,7 +191,7 @@ impl Family {
         {
             return Ok(merged.into_commit());
         }
-        let fork_context = read_context(&self.store, &self.fork).await;
+        let fork_context = self.fork().snapshot_read_context().await?;
         let candidate = main
             .plan_merge(
                 &main_context,
@@ -218,7 +218,7 @@ impl Family {
             .plan_merge(
                 &read_context(&self.store, &self.main).await,
                 &fork,
-                &read_context(&self.store, &self.fork).await,
+                &self.fork().snapshot_read_context().await?,
                 &self.request("plan", through_seq),
                 self.writer.now_ms,
                 self.allowance.clone(),
@@ -371,6 +371,48 @@ fn content(entry: &PathEntry) -> Option<&loonfs_types::ContentRef> {
         loonfs_types::PathEntryKind::File { content_ref, .. } => content_ref.as_ref(),
         _ => None,
     }
+}
+
+/// Plans a merge of `family`'s fork from a live read of the fork, after a
+/// commit in the fork's tail, and after a fold of that tail when `folded`.
+async fn plan_from_a_live_read(folded: bool) {
+    let family = Family::new().await;
+    family
+        .fork()
+        .write_file_bytes("/c.txt", b"c", None)
+        .await
+        .expect("a commit in the fork's tail");
+    let fork = namespace_engine(&family.store, &family.fork, &family.writer);
+    if folded {
+        fork.fold_in_new_session().await.expect("fold the fork");
+    }
+    let _ = namespace_engine(&family.store, &family.main, &family.writer)
+        .plan_merge(
+            &read_context(&family.store, &family.main).await,
+            &fork,
+            &read_context(&family.store, &family.fork).await,
+            &family.request("live", None),
+            family.writer.now_ms,
+            family.allowance.clone(),
+        )
+        .await;
+}
+
+/// Checks that a plan from a read of the fork's current manifest and WAL
+/// tail panics, because the read would give the merge layouts that no
+/// snapshot roots for pool collection.
+#[tokio::test]
+#[should_panic(expected = "a merge should read its fork through a snapshot")]
+async fn a_plan_from_a_read_of_the_forks_tail_panics() {
+    plan_from_a_live_read(false).await;
+}
+
+/// Checks that a plan from a read of the fork's folded current manifest,
+/// not through a snapshot, panics as well.
+#[tokio::test]
+#[should_panic(expected = "a merge should read its fork through a snapshot")]
+async fn a_plan_from_a_read_of_the_forks_current_manifest_panics() {
+    plan_from_a_live_read(true).await;
 }
 
 /// Checks that a merge applies the fork's creates, an edit, a move, and a
@@ -1248,7 +1290,11 @@ async fn the_plan_returns_the_writers_error_for_the_subjects_missing_rights() {
         .plan_merge(
             &read_context(&family.store, &family.main).await,
             &fork,
-            &read_context(&family.store, &family.fork).await,
+            &family
+                .fork()
+                .snapshot_read_context()
+                .await
+                .expect("read the fork through a snapshot"),
             &family.request("hidden", None),
             family.writer.now_ms,
             family.allowance.clone(),
@@ -2460,10 +2506,8 @@ async fn a_merge_below_either_floor_returns_below_retention_floor() {
 async fn a_namespace_that_isnt_a_fork_of_main_is_refused() {
     let family = Family::new().await;
     let other = namespace_id("other");
-    NamespaceFixture::new(&family.store, &other, &family.writer)
-        .create()
-        .await
-        .expect("create other");
+    let other_fixture = NamespaceFixture::new(&family.store, &other, &family.writer);
+    other_fixture.create().await.expect("create other");
     let request = MergeRequest {
         source_namespace_id: other.clone(),
         through_seq: None,
@@ -2477,7 +2521,10 @@ async fn a_namespace_that_isnt_a_fork_of_main_is_refused() {
         .plan_merge(
             &read_context(&family.store, &family.main).await,
             &namespace_engine(&family.store, &other, &family.writer),
-            &read_context(&family.store, &other).await,
+            &other_fixture
+                .snapshot_read_context()
+                .await
+                .expect("read other through a snapshot"),
             &request,
             family.writer.now_ms,
             family.allowance.clone(),

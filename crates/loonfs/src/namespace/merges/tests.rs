@@ -10,10 +10,8 @@ use crate::{
     MoveOptions, Namespace, NamespaceSessionStatus, Result, Writable,
 };
 use futures::future::BoxFuture;
-use loonfs_core::limits::MAX_TAIL_COMMIT_AGE_MS;
 use loonfs_core::MergeRequest;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
-use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_test_support::stores::{request_lines, KeyPredicate, RecordingStore};
 use loonfs_types::{
@@ -41,24 +39,13 @@ fn actor() -> ActorId {
 async fn family() -> Family {
     let directory = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-    family_on(directory, store, None).await
+    family_on(directory, store).await
 }
 
 /// Creates the family of [`family`] in a runtime on `store`, which stores
-/// its objects in `directory`, with `wall_clock` as the runtime's wall clock
-/// when it's set.
-async fn family_on(
-    directory: TempDir,
-    store: crate::SharedObjectStore,
-    wall_clock: Option<Arc<ManualClock>>,
-) -> Family {
-    family_with(
-        directory,
-        store,
-        wall_clock,
-        crate::RuntimeConfig::default(),
-    )
-    .await
+/// its objects in `directory`.
+async fn family_on(directory: TempDir, store: crate::SharedObjectStore) -> Family {
+    family_with(directory, store, crate::RuntimeConfig::default()).await
 }
 
 /// Creates the family of [`family`] in a runtime whose inline threshold is 0,
@@ -69,25 +56,19 @@ async fn family_folding_to_objects() -> Family {
     let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let mut config = crate::RuntimeConfig::default();
     config.inline_content.inline_content_threshold_bytes = 0;
-    family_with(directory, store, None, config).await
+    family_with(directory, store, config).await
 }
 
 /// Creates the family of [`family_on`] in a runtime with `config`.
 async fn family_with(
     directory: TempDir,
     store: crate::SharedObjectStore,
-    wall_clock: Option<Arc<ManualClock>>,
     config: crate::RuntimeConfig,
 ) -> Family {
     let main_id = namespace_id("main");
-    let builder = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+    let runtime = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .writer_id(writer_id("merge-writer"))
-        .config(config);
-    let builder = match wall_clock {
-        Some(clock) => builder.wall_clock(clock),
-        None => builder,
-    };
-    let runtime = builder
+        .config(config)
         .build()
         .await
         .expect("runtime")
@@ -500,7 +481,7 @@ async fn a_merge_whose_plan_memory_doesnt_fit_beside_other_reservations_is_busy(
 /// Checks that a merge after the caller dropped the fork's handle, right
 /// after a commit, merges that commit. The fork's session ends on the fork's
 /// first manifest, which folded none of the fork's commits, so the runtime
-/// keeps the fork's head on that manifest, and the merge has to read the
+/// keeps the fork's head on that manifest, and the merge has to fold the
 /// commit from the fork's WAL tail.
 #[tokio::test]
 async fn a_merge_after_the_forks_handle_is_dropped_merges_its_last_commit() {
@@ -529,13 +510,13 @@ async fn a_merge_after_the_forks_handle_is_dropped_merges_its_last_commit() {
     assert_eq!(file.bytes, b"c");
 }
 
-/// Checks that a merge reads the fork's WAL tail above a manifest that
-/// folded some of the fork's commits. A fold of the fork covers `/b.txt`,
-/// the fork then commits `/c.txt`, and its handle is dropped, so the runtime
-/// keeps the fork's head on that manifest. The merge applies both files,
-/// through the fork's head.
+/// Checks that a merge folds the fork's commits above a manifest that
+/// folded some of them. A fold of the fork covers `/b.txt`, the fork then
+/// commits `/c.txt`, and its handle is dropped, so the runtime keeps the
+/// fork's head on that manifest. The merge applies both files, through the
+/// fork's head.
 #[tokio::test]
-async fn a_merge_reads_the_forks_tail_above_a_folded_manifest() {
+async fn a_merge_folds_the_forks_commits_above_a_folded_manifest() {
     let Family {
         _directory: _store,
         runtime,
@@ -561,14 +542,14 @@ async fn a_merge_reads_the_forks_tail_above_a_folded_manifest() {
     }
 }
 
-/// Checks that a merge's plan takes a snapshot of the fork's current
-/// manifest, without folding the fork, and that the snapshot stays in the
-/// fork's snapshot listing after the merge commits, until it expires. The
-/// fork's `/b.txt` is in its WAL tail, so the snapshot's head is below the
-/// fork's head. The request's commit ID is the longest that the commit ID
+/// Checks that a merge's plan folds the fork, whose `/b.txt` is in its WAL
+/// tail, and takes a snapshot of the folded manifest, so the snapshot's head
+/// is the fork's head, and that the snapshot stays in the fork's snapshot
+/// listing after the merge commits, until it expires. The plan folds only
+/// the fork. The request's commit ID is the longest that the commit ID
 /// grammar accepts.
 #[tokio::test]
-async fn a_merge_leaves_the_snapshot_its_plan_took_on_the_fork_to_expire() {
+async fn a_merge_leaves_the_snapshot_its_plan_took_on_the_folded_fork_to_expire() {
     let family = family().await;
     let request = family.request(&"m".repeat(128));
     let manifests = family.manifest_nos().await;
@@ -580,10 +561,11 @@ async fn a_merge_leaves_the_snapshot_its_plan_took_on_the_fork_to_expire() {
         .expect("metadata")
         .head_seq;
     let planned = family.plan(&request).await;
-    assert_eq!(
-        family.manifest_nos().await,
-        manifests,
-        "the plan folds nothing"
+    let folded = family.manifest_nos().await;
+    assert_eq!(folded[0], manifests[0], "the plan doesn't fold main");
+    assert!(
+        folded[1] > manifests[1],
+        "the plan folds the fork: {folded:?}"
     );
     let page = family
         .fork
@@ -598,8 +580,8 @@ async fn a_merge_leaves_the_snapshot_its_plan_took_on_the_fork_to_expire() {
         );
     };
     assert_eq!(snapshot.name, None, "the plan's snapshot has no name");
-    assert_eq!(Some(snapshot.snapshot_id.manifest_no()), manifests[1]);
-    assert!(snapshot.captured_seq < fork_head, "{snapshot:?}");
+    assert_eq!(Some(snapshot.snapshot_id.manifest_no()), folded[1]);
+    assert_eq!(snapshot.captured_seq, fork_head, "{snapshot:?}");
     let mut replans = 0;
     family
         .commit(&request, planned, |request, reservation| {
@@ -701,7 +683,7 @@ async fn a_retry_of_a_merge_that_another_runtime_committed_finds_the_receipt_aft
     let directory = tempfile::tempdir().expect("tempdir");
     let store: crate::SharedObjectStore =
         Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-    let family = family_on(directory, store.clone(), None).await;
+    let family = family_on(directory, store.clone()).await;
     family.write_main("/later.txt").await;
     let other = LoonFs::builder_with_store(store, crate::Context::Service)
         .writer_id(writer_id("other-merge-writer"))
@@ -740,7 +722,9 @@ async fn a_retry_of_a_merge_that_another_runtime_committed_finds_the_receipt_aft
 /// Checks that a merge's delete of a file expects the file's revision. `main`
 /// writes `/a.txt`, which the fork deleted, between the plan and the commit,
 /// the commit fails with `stale_revision`, and the next plan reports the
-/// change as a `content` conflict.
+/// change as a `content` conflict. The fork commits again before the next
+/// plan, and that plan folds the fork before it finds the conflict, so the
+/// refused merge leaves the fork folded.
 #[tokio::test]
 async fn a_merge_that_deletes_a_file_plans_again_after_a_write() {
     let family = family().await;
@@ -770,6 +754,12 @@ async fn a_merge_that_deletes_a_file_plans_again_after_a_write() {
         .await
         .expect_err("the file changed");
     assert_eq!(error.code(), ErrorCode::StaleRevision);
+    family
+        .fork
+        .put_file("/later.txt", b"later")
+        .await
+        .expect("a later commit in the fork");
+    let before = family.manifest_nos().await;
     let Err(error) = family
         .main
         .plan_merge(&request, Some(planned.reservation))
@@ -781,6 +771,10 @@ async fn a_merge_that_deletes_a_file_plans_again_after_a_write() {
         error,
         crate::Error::Core(CoreError::MergeConflict { ref conflict, .. })
             if conflict.kind() == MergeConflictKind::Content
+    );
+    assert!(
+        family.manifest_nos().await[1] > before[1],
+        "the refused plan folded the fork"
     );
 }
 
@@ -1158,14 +1152,14 @@ async fn recorded_family() -> (Family, Arc<RecordingStore<LocalFsStore>>) {
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let family = family_on(directory, store.clone(), None).await;
+    let family = family_on(directory, store.clone()).await;
     store.reset();
     (family, store)
 }
 
 /// Checks the exact requests of a merge in a writer runtime with fresh
 /// positions on both namespaces. The fork's `/b.txt` is a piece in the
-/// fork's WAL tail, and the merge folds neither namespace.
+/// fork's WAL tail, so the merge folds the fork, and it doesn't fold `main`.
 #[tokio::test]
 async fn a_merge_with_fresh_positions_sends_these_requests_in_order() {
     let (family, store) = recorded_family().await;
@@ -1181,16 +1175,25 @@ async fn a_merge_with_fresh_positions_sends_these_requests_in_order() {
         // fork's position as it is and send no request.
         "head main MetadataManifest 00000000000000000005",
         "get main Boundary",
-        // The snapshot of the fork's current manifest 3, without a fold: the
-        // record write, then the verification that manifest 3 is still
-        // current. (The fork's snapshot of `main`'s head folded `main`'s
-        // tail, so `main` is at manifest 4.)
-        "put main-fork Snapshot",
-        "head main-fork MetadataManifest 00000000000000000004",
+        // The fold of the fork's tail through the session's position, which
+        // publishes the fork's manifest 4.
+        "put main-fork MetadataSegment",
+        "put main-fork MetadataSegment",
+        "put main-fork MetadataSegment",
+        "put main-fork MetadataSegment",
+        "put main-fork MetadataSegment",
+        "put main-fork MetadataSegment",
+        "put main-fork MetadataSegment",
+        "put main-fork MetadataManifest 00000000000000000004",
         "get main-fork Boundary",
-        // The plan writes `/b.txt`'s piece from the fork's tail as one
-        // extent under the pool's prefix, so the commit's reference has a
-        // layout.
+        // The snapshot of manifest 4: the record write, then the
+        // verification that manifest 4 is still current.
+        "put main-fork Snapshot",
+        "head main-fork MetadataManifest 00000000000000000005",
+        "get main-fork Boundary",
+        // The plan writes `/b.txt`'s inline extent from the fork's folded
+        // rows as one extent under the pool's prefix, so the commit's
+        // reference has a layout.
         "assemble pool ContentBlob",
         // The commit is one WAL put.
         "put main WalObject 00000000000000000005",
@@ -1245,12 +1248,12 @@ fn span_extents(layout: &ContentLayout) -> Vec<(ContentId, u64, u64, u64)> {
 }
 
 /// Checks that a merge of files whose bytes are pieces in the fork's WAL
-/// tail writes each chain's pieces as one extent and publishes no manifest
-/// of the fork. `main`'s view lists that extent under the fork as the
-/// chain's creator, and a reader with nothing cached reads the bytes in
-/// `main`.
+/// tail folds the fork first, so each file is an inline extent in the
+/// fork's folded manifest, and writes each inline extent's bytes as one
+/// extent. `main`'s view lists that extent under the fork as the chain's
+/// creator, and a reader with nothing cached reads the bytes in `main`.
 #[tokio::test]
-async fn a_merge_writes_the_pieces_in_the_forks_tail_without_folding_the_fork() {
+async fn a_merge_folds_the_fork_and_writes_the_forks_inline_extents() {
     let family = family().await;
     family
         .fork
@@ -1263,12 +1266,15 @@ async fn a_merge_writes_the_pieces_in_the_forks_tail_without_folding_the_fork() 
         .merge_fork(family.fork.id())
         .await
         .expect("the merge");
-    assert_eq!(
-        family.manifest_nos().await[1],
-        before[1],
-        "the fork publishes no manifest"
-    );
+    let after = family.manifest_nos().await;
+    assert!(after[1] > before[1], "the merge folds the fork: {after:?}");
     for (path, bytes) in [("/b.txt", &b"b"[..]), ("/c.txt", &b"cc"[..])] {
+        let (_, folded) = family.layout(&family.fork, path).await;
+        assert_eq!(
+            (folded.extents.as_slice(), folded.inline_extent_bytes),
+            (&[][..], u64::try_from(bytes.len()).expect("a small file")),
+            "{path}"
+        );
         let (content_id, layout) = family.layout(&family.main, path).await;
         let length = u64::try_from(bytes.len()).expect("a small file");
         assert_eq!(layout.creator_namespace_id, *family.fork.id(), "{path}");
@@ -1281,18 +1287,17 @@ async fn a_merge_writes_the_pieces_in_the_forks_tail_without_folding_the_fork() 
     }
 }
 
-/// Checks that the fork's own fold after a merge writes the fork's file to an
-/// inline extent of its own, while `main` keeps the span object that the merge
-/// wrote, and that a later merge of an append in the fork's tail writes the
-/// fork's inline extent and the appended pieces to one new span object, because a
-/// merge commit's layout never has an inline extent. Both namespaces read the
-/// same bytes at each step.
+/// Checks that a merge's fold of the fork writes the fork's file to an inline
+/// extent, while `main` gets a span object of those bytes, and that a later
+/// merge of an append in the fork's tail folds the append into the fork's
+/// inline extent and writes that inline extent to one new span object,
+/// because a merge commit's layout never has an inline extent. Both
+/// namespaces read the same bytes at each step.
 #[tokio::test]
-async fn a_merge_after_the_forks_fold_writes_the_forks_inline_extent_and_the_appended_pieces() {
+async fn a_merge_writes_the_forks_inline_extent_after_each_fold_of_the_fork() {
     let family = family().await;
     let merge = || family.main.merge_fork(family.fork.id());
     merge().await.expect("the first merge");
-    family.fork.fold_wal().await.expect("fold the fork");
     let (content_id, folded) = family.layout(&family.fork, "/b.txt").await;
     let (merged_id, merged) = family.layout(&family.main, "/b.txt").await;
     assert_eq!(merged_id, content_id);
@@ -1300,7 +1305,7 @@ async fn a_merge_after_the_forks_fold_writes_the_forks_inline_extent_and_the_app
     assert_eq!(
         span_extents(&merged),
         [(content_id.clone(), 1, 0, 1)],
-        "the merge writes the fork's pieces to a span object"
+        "the merge writes the fork's inline extent to a span object"
     );
     assert_eq!(
         (folded.extents.as_slice(), folded.inline_extent_bytes),
@@ -1330,36 +1335,88 @@ async fn a_merge_after_the_forks_fold_writes_the_forks_inline_extent_and_the_app
     }
 }
 
-/// Checks that a merge plans from the fork's WAL tail while the tail's
-/// oldest commit is at most [`MAX_TAIL_COMMIT_AGE_MS`] old, and folds the
-/// fork first once that commit is older. The runtime's wall
-/// clock is a manual clock, and the fork's `/b.txt` stays in the fork's tail
-/// through the first merge, so it's the tail's oldest commit at the second.
+/// Checks that a merge of a fork whose WAL tail has no commit takes its
+/// snapshot on the fork's current manifest, so it publishes no manifest of
+/// the fork.
 #[tokio::test]
-async fn a_merge_folds_a_fork_whose_tail_has_a_commit_older_than_the_max_age() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-    let clock = Arc::new(ManualClock::at_system_time());
-    let family = family_on(directory, store, Some(clock.clone())).await;
-    let merge = || family.main.merge_fork(family.fork.id());
+async fn a_merge_of_a_folded_fork_folds_nothing() {
+    let family = family().await;
+    family.fork.fold_wal().await.expect("fold the fork");
     let before = family.manifest_nos().await;
-    clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS);
-    merge().await.expect("the first merge");
-    assert_eq!(
-        family.manifest_nos().await[1],
-        before[1],
-        "a tail whose commits are at most the max age old isn't folded"
-    );
     family
+        .main
+        .merge_fork(family.fork.id())
+        .await
+        .expect("the merge");
+    assert_eq!(family.manifest_nos().await[1], before[1]);
+    assert_eq!(family.fresh_read(&family.main, "/b.txt").await, b"b");
+}
+
+/// Checks that a merge whose `through_seq` is at the start of its range is
+/// refused before it takes a snapshot of the fork, so it folds nothing,
+/// though the fork's tail has a commit.
+#[tokio::test]
+async fn a_merge_through_the_start_of_its_range_folds_nothing() {
+    let family = family().await;
+    let fork_point = family
+        .runtime
+        .maintenance()
+        .diagnostics(family.fork.id())
+        .await
+        .expect("diagnostics")
+        .fork_basis
+        .expect("a fork basis")
+        .fork_point_seq;
+    let before = family.manifest_nos().await;
+    let error = family
+        .main
+        .merge_fork_with_options(
+            family.fork.id(),
+            &MergeForkOptions {
+                through_seq: Some(fork_point),
+                ..MergeForkOptions::default()
+            },
+        )
+        .await
+        .expect_err("no commits through the range's start");
+    assert_matches!(
+        error,
+        crate::Error::Core(CoreError::InvalidMerge {
+            param: "source_through_seq",
+            ..
+        })
+    );
+    assert_eq!(family.manifest_nos().await, before);
+}
+
+/// Checks that a merge in a runtime with no session of the fork, while
+/// another runtime writes the fork, claims the fork to fold its tail, so the
+/// other runtime's next commit to the fork returns `writer_fenced`.
+#[tokio::test]
+async fn a_merge_claims_a_fork_that_another_runtime_writes() {
+    let family = family().await;
+    let merger = LoonFs::builder_with_store(family.store.clone(), crate::Context::Service)
+        .writer_id(writer_id("merging-process"))
+        .build()
+        .await
+        .expect("the merging runtime")
+        .with_actor(loonfs_test_support::test_actor());
+    let main = merger
+        .open_namespace(family.main.id())
+        .await
+        .expect("open main in the merging runtime");
+    main.merge_fork(family.fork.id()).await.expect("the merge");
+    let refused = family
         .fork
         .put_file("/c.txt", b"c")
         .await
-        .expect("write in the fork");
-    clock.advance_ms(1);
-    merge().await.expect("the second merge");
-    let after = family.manifest_nos().await;
-    assert!(after[1] > before[1], "the merge folds the fork: {after:?}");
-    assert_eq!(family.fresh_read(&family.main, "/c.txt").await, b"c");
+        .expect_err("the merge claimed the fork");
+    assert_eq!(refused.code(), ErrorCode::WriterFenced);
+    assert_eq!(family.fresh_read(&main, "/b.txt").await, b"b");
+    merger
+        .shutdown()
+        .await
+        .expect("shutdown the merging runtime");
 }
 
 /// Checks that a merge that folds its fork returns `writer_fenced` when
@@ -1367,8 +1424,8 @@ async fn a_merge_folds_a_fork_whose_tail_has_a_commit_older_than_the_max_age() {
 /// the snapshot was verified, and that the merge sent again takes the fork's
 /// snapshot, as the server's retry does.
 ///
-/// The fork's tail has a commit older than [`MAX_TAIL_COMMIT_AGE_MS`], so the
-/// merge folds the fork as the fork's writer session in this runtime. The
+/// The fork's tail has a commit, so the merge folds the fork as the fork's
+/// writer session in this runtime. The
 /// store blocks the snapshot record's write until a second runtime on the
 /// same store has claimed the fork and published an extension's entry on
 /// it. The verification then finds the newer manifests, so the fork's
@@ -1387,8 +1444,7 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
         OperationSelector::PutCreateIfAbsent,
     ));
     let store: crate::SharedObjectStore = blocking.clone();
-    let clock = Arc::new(ManualClock::at_system_time());
-    let family = family_on(directory, store.clone(), Some(clock.clone())).await;
+    let family = family_on(directory, store.clone()).await;
     let other = LoonFs::builder_with_store(store, crate::Context::Service)
         .writer_id(writer_id("other-process"))
         .build()
@@ -1416,7 +1472,6 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
         assert_matches!(published, crate::InstallOutcome::Installed { .. });
         blocking.release();
     };
-    clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS + 1);
     blocking.block_next();
     let (merged, ()) = tokio::join!(family.main.merge_fork(&fork_id), replace);
     assert_eq!(
@@ -1434,24 +1489,28 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
     other.shutdown().await.expect("shutdown the other process");
 }
 
-/// Checks that `main`'s fold keeps a file within the extent cap across fork,
-/// append, and merge cycles. `main` folds a 4 KiB file, and in each cycle a
-/// new fork appends 1 KiB, `main` merges it, appends 64 bytes, and folds. The
-/// merge writes the fork's bytes as one extent without combining, and the
-/// doubling rule can't merge it into the 64 bytes, so each cycle adds two
-/// extents. The cap fires at cycle 16, when no extent is as long as every
-/// extent after it, so the fold copies the file into one 21,504-byte extent.
-/// It fires again at cycle 32 and keeps that extent, which is longer than
-/// the 17,408 bytes after it.
+/// Checks that a file's layout in `main` keeps each extent longer than every
+/// extent after it across fork, append, and merge cycles, with every fold
+/// writing objects. `main` folds a 4 KiB file, and in each cycle a new fork
+/// appends 1 KiB, `main` merges it, appends 64 bytes, and folds. The merge
+/// folds the fork, whose append started a chain of its own, and the fork's
+/// fold, as that chain's creator, applies the doubling rule to the base
+/// extents that take their whole objects, so the merge takes a layout that
+/// the doubling rule already shaped.
 #[tokio::test]
-async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap() {
+async fn fork_append_merge_cycles_keep_mains_layout_doubling() {
     let family = family_folding_to_objects().await;
     let main = &family.main;
     let mut expected = vec![b'a'; 4096];
     main.put_file("/log", &expected).await.expect("the file");
     let fold_main = || main.fold_wal();
     fold_main().await.expect("fold main");
-    let mut extents = 1;
+    let doubling = |lengths: &[u64]| {
+        lengths
+            .iter()
+            .enumerate()
+            .all(|(index, length)| *length > lengths[index + 1..].iter().sum::<u64>())
+    };
     for cycle in 1..=32 {
         let fork_id = namespace_id(&format!("cycle-{cycle}"));
         family
@@ -1469,8 +1528,8 @@ async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap() {
             .expect("append in the fork");
         main.merge_fork(&fork_id).await.expect("merge");
         let (_, merged) = family.layout(main, "/log").await;
-        assert_eq!(merged.extents.len(), extents + 1, "cycle {cycle}");
-        assert!(merged.extents.len() <= 33, "cycle {cycle}");
+        let lengths: Vec<_> = merged.extents.iter().map(|extent| extent.length).collect();
+        assert!(doubling(&lengths), "cycle {cycle}: {lengths:?}");
         main.append_file("/log", &[b'm'; 64])
             .await
             .expect("append in main");
@@ -1478,21 +1537,15 @@ async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap() {
         expected.extend([b'f'; 1024]);
         expected.extend([b'm'; 64]);
         let (_, folded) = family.layout(main, "/log").await;
-        extents = folded.extents.len();
         let lengths: Vec<_> = folded.extents.iter().map(|extent| extent.length).collect();
-        match cycle {
-            16 => assert_eq!(lengths, [21_504]),
-            32 => assert_eq!(lengths, [21_504, 17_408]),
-            // The extent cap is 32.
-            _ => assert!(extents <= 32, "cycle {cycle}: {lengths:?}"),
-        }
+        assert!(doubling(&lengths), "cycle {cycle}: {lengths:?}");
     }
     assert_eq!(family.fresh_read(main, "/log").await, expected);
 }
 
 /// Checks that `main`'s folds keep a file within the extent cap across the
 /// fork, append, and merge cycles of
-/// [`fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap`], at
+/// [`fork_append_merge_cycles_keep_mains_layout_doubling`], at
 /// the default inline threshold. Each of `main`'s folds sees only its
 /// 64-byte append, which fits in an inline extent, so the fold would keep the
 /// layout's extents as they are. Once those extents reach the cap, the fold

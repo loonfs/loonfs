@@ -163,7 +163,6 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 &memory,
             ),
             before: StateReader::new(fork_view.metadata_view_at(source_after_seq), &memory),
-            fork_tail: &fork_view.wal_tail,
             fork_authorizer: Authorizer::for_request(fork.subject()),
             record: &record,
             fork_point_seq,
@@ -245,7 +244,6 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 main.head(),
             ),
             classifier.source.view(),
-            &fork_view.wal_tail,
             &applied,
         )
         .await?

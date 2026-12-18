@@ -19,7 +19,6 @@ use crate::error::{CoreError, Result};
 use crate::metadata::ancestry_allows_read;
 use crate::path::mutation_path::name_keys;
 use crate::path::read::LoadedMetadataView;
-use crate::wal::ProjectedWalTail;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::MergeRecord;
 use loonfs_types::options::ListDiffOptions;
@@ -54,9 +53,6 @@ pub(super) struct Classifier<'v, S: ObjectStore + ?Sized> {
     pub(super) base: StateReader<'v, 'v, S>,
     /// The fork's state at the end of the range.
     pub(super) source: StateReader<'v, 'v, S>,
-    /// The fork's WAL tail, whose pieces the merge writes for its content
-    /// references.
-    pub(super) fork_tail: &'v ProjectedWalTail,
     /// The fork's state at the start of the range.
     pub(super) before: StateReader<'v, 'v, S>,
     /// The subject's authority on the fork, which has to read each inode
@@ -377,13 +373,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// Returns the number of extents in the layout that the commit's proof
     /// of `content_ref` records (see [`fork_layout_extents`]).
     async fn layout_extents(&self, content_ref: &ContentRef) -> Result<usize> {
-        fork_layout_extents(
-            self.source.view(),
-            self.fork_tail,
-            &self.main.head().pool_id,
-            content_ref,
-        )
-        .await
+        fork_layout_extents(self.source.view(), &self.main.head().pool_id, content_ref).await
     }
 
     /// Returns whether the row committed at `seq` is the fork's own. A row is
