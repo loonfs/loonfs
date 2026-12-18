@@ -10,6 +10,7 @@ use super::view_session::{LeafRevisionPreload, MetadataViewSession};
 use super::visibility::{self, MetadataVisibilityReads, VisiblePathWalk};
 use crate::error::{CoreError, Result};
 use crate::heap_bytes::HeapBytes;
+use crate::limits::MAX_INODES_PER_LOAD;
 use crate::manifest::error::ManifestLoadError;
 use crate::metadata::{
     AccessRevisionRecord, CommitReceiptRecord, ContentLayoutRecord, DirentryBindingRecord,
@@ -645,7 +646,10 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// every view and every family (see
     /// [`VerifiedMetadataSegments::choose_key_blocks`]). It stops after the
     /// first step that takes the blocks that the views chose to at least the
-    /// smallest view's [`VerifiedMetadataSegments::key_load_limit`]. A block
+    /// smallest view's [`VerifiedMetadataSegments::key_load_limit`], or that
+    /// takes the inodes that it covered to [`MAX_INODES_PER_LOAD`], whichever
+    /// comes first. The count bounds a load of inodes that choose few or no
+    /// blocks, such as inodes whose rows are all in the WAL tail. A block
     /// that several views choose, because they read the same segments (as a
     /// fork's views and the namespace that it was forked from do), counts
     /// once (see [`KeyBlockLoad::add`]).
@@ -668,11 +672,10 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// without fetching the rest of the blocks that it chose. When a fetch
     /// fails, the blocks of the views fetched before it, and the blocks that
     /// its other GETs already fetched, can already be in the block cache. A
-    /// lookup that needs a
-    /// block that the load didn't fetch reads the block itself, and returns
-    /// the error of that read. The load's own errors don't go through the
-    /// read's segment keeper, so they can't change what a lookup's error
-    /// turns into.
+    /// lookup that needs a block that the load didn't fetch reads the block
+    /// itself, and returns the error of that read. The load's own errors
+    /// don't go through the read's segment keeper, so they can't change what
+    /// a lookup's error turns into.
     pub(crate) async fn load_inode_rows(
         views: &[Self],
         inode_ids: &[InodeId],
@@ -702,7 +705,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                     return covered;
                 }
             }
-            if decoded_bytes >= limit {
+            if decoded_bytes >= limit || covered >= MAX_INODES_PER_LOAD {
                 break;
             }
         }

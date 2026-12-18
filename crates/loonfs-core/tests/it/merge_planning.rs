@@ -3086,9 +3086,10 @@ async fn directories_family() -> (Family, std::collections::BTreeMap<String, (bo
 /// the directory's block alone, because the blocks around it are cached, so
 /// without the ancestors' loads the merge sends 210 GETs of the child
 /// binding segments' data blocks (220 of data blocks in all). A merge whose
-/// lookups each read ahead, with no loads, sends 16 (and 24 in all). The
-/// engines have the runtime's default block cache of 256 MiB, so each load's
-/// limit is the 32 MiB that it is in a runtime.
+/// lookups each read ahead, with no loads, sends 16 (and 24 in all), and
+/// so does this merge, from its loads. The engines have the runtime's
+/// default block cache of 256 MiB, so each load's limit is the 32 MiB that
+/// it is in a runtime.
 #[tokio::test]
 async fn a_merge_loads_the_rows_of_its_inodes_ancestors_too() {
     use loonfs_test_support::stores::RecordingStore;
@@ -3133,6 +3134,10 @@ async fn a_merge_loads_the_rows_of_its_inodes_ancestors_too() {
         })
         .collect();
     let binding_data_gets = data_gets.iter().filter(|bindings| **bindings).count();
+    assert!(
+        binding_data_gets > 0,
+        "the loads fetched the child binding segments' blocks"
+    );
     assert!(
         binding_data_gets <= 16,
         "{binding_data_gets} GETs of child binding data blocks"

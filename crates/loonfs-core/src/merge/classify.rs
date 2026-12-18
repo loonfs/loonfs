@@ -103,17 +103,19 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// checks the merge allowance against the plan's memory after each inode.
     ///
     /// Before it classifies the next inodes, it loads the blocks of their
-    /// rows in all four readers (see [`LoadedSteps`]). The base's reader is
-    /// one of them, because a conflict reads the base's state of its inode.
+    /// rows, and of their ancestors' rows, in all four readers (see
+    /// [`LoadedSteps`]). The fork's two readers are walked: the
+    /// classification reads every inode's state in them. The head and the
+    /// base are only loaded, because the classification reads an inode's
+    /// state in the head only when the fork changed it, and in the base only
+    /// for a conflict.
     pub(super) async fn classify(&mut self, touched: BTreeSet<InodeId>) -> Result<()> {
         let mut steps = LoadedSteps::new(touched.into_iter().collect());
         while let Some(step) = steps
-            .next(&mut [
-                &mut self.source,
-                &mut self.before,
-                &mut self.target,
-                &mut self.base,
-            ])
+            .next(
+                &mut [&mut self.source, &mut self.before],
+                &[self.target.view(), self.base.view()],
+            )
             .await
         {
             for &inode_id in step {

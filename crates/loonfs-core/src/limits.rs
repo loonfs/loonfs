@@ -114,16 +114,32 @@ pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
 /// A merge's loads can put more than this limit into the cache, for four
 /// reasons. After the load of a step of inodes, the merge loads their
 /// ancestors' rows one level at a time, each level in loads with a limit of
-/// their own, before it reads any of the rows, so a step and its ancestors
+/// their own. Between the levels it reads only the parent bindings (and the
+/// inode and trash rows) that find the next level's parents, and it reads
+/// the step's states only after the last level, so a step and its ancestors
 /// can take several limits. A load checks the limit after each step of
 /// inodes, so it can pass the limit by one step's blocks (see
-/// `INODES_PER_LOAD_STEP` in the metadata view). It counts each block's decoded bytes as the segment's index gives
-/// them, which is less than the cache charges for the decoded block. And it
+/// `INODES_PER_LOAD_STEP` in the metadata view). It counts each block's
+/// decoded bytes as the segment's index gives them, which is less than the
+/// cache charges for the decoded block. And it
 /// doesn't count the other data blocks of a segment small enough to be
 /// fetched whole, which the filter or index load inserts. The merge
 /// allowance doesn't count the loaded blocks either, because they're in the
 /// block cache, under the cache's own budget.
 pub const MAX_KEY_LOAD_DECODED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Most inodes that one load of the blocks of many inodes' rows covers.
+///
+/// A merge walk reads the states of the inodes that a load covered, and
+/// checks its memory as it reads them, before it loads the next ones. A
+/// load of inodes that choose few or no blocks, such as inodes whose rows
+/// are all in the WAL tail, never reaches
+/// [`MAX_KEY_LOAD_DECODED_BYTES`], so without this count one load, and the
+/// ancestor lookups that follow it, would run over every inode of the walk
+/// before its first memory check. The count bounds how far the loads and
+/// the ancestor lookups run ahead of those checks, and 16,384 keeps a dense
+/// merge of 100,000 inodes to a handful of loads.
+pub const MAX_INODES_PER_LOAD: usize = 16_384;
 
 /// Most decoded bytes that one operation's block memo keeps: the index,
 /// filter, and lookup blocks that the operation has read.

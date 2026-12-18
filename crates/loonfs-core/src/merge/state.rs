@@ -143,42 +143,65 @@ pub(super) struct StateReader<'a, 'store, S: ObjectStore + ?Sized> {
 /// If each lookup of a walk fetched its own block when it ran, the walk
 /// would wait for one GET after another. Before the walk reads the next
 /// inodes' states, [`Self::next`] loads the blocks of the rows that
-/// [`StateReader::state`] reads by inode ID for those inodes, in every
-/// reader that the walk reads them through (see
+/// [`StateReader::state`] reads by inode ID for those inodes (see
 /// [`MetadataView::load_inode_rows`]). It then loads the rows of their
-/// ancestors, one level at a time: it looks up, in each reader, the parent
-/// that `state`'s walk up from each inode of the level reads (see
-/// [`StateReader::next_ancestor`]), and loads every row family of the
-/// parents that the walk hasn't loaded yet. It stops at a level that adds no
-/// parent, and returns the inodes that the first load covered. A read of an
-/// inode that the walk finds some other way (the inode that has a name, a
-/// dependency's directory) fetches its own block.
+/// ancestors, one level at a time, until a level adds no parent, and
+/// returns the inodes that the first load covered.
 ///
-/// The walk keeps one set of the ancestors that it loaded, across its
-/// readers: each level's parents are those of every reader, and each load
-/// goes through every reader, so a directory that is the parent in one
-/// reader only, as the old and the new parent of a moved file are, is
-/// loaded in all of them.
+/// A walk names two groups of readers. The walked readers are those on
+/// which it calls `state` for every listed inode. The loaded views are the
+/// views of the other readers that it may call `state` on, for some of the
+/// inodes, as a classification reads the head for a changed inode and the
+/// namespace at the fork point for a conflict. The rule:
 ///
-/// The ancestor pass can't fail the walk. When a parent lookup fails, the
-/// pass ends for the step, and the walk's own `state` call meets the error.
-/// The pass makes only lookups that `state` makes, through the same session,
-/// so each answer that the session memoizes is the one that `state` would
-/// find. With a load limit of zero (see [`MetadataView::key_load_limit`]),
-/// a walk makes no pass and sends the requests that it would without one.
+/// - A load goes through every view of both groups, because a load never
+///   goes through a read's segment keeper or a session's memo, so it can't
+///   change what a later read finds.
+/// - The ancestor pass looks up parents only in the walked readers, so it
+///   makes no lookup that the walk doesn't make itself. In each walked
+///   reader, it looks up the parent of the listed inodes and then of that
+///   reader's own ancestors of them, and it stops where `state`'s walk up
+///   stops in that reader (see [`StateReader::next_ancestor`]). `state`'s
+///   visibility check walks every inode's ancestors up to that stop, through
+///   the session's memo, whatever it memoized for another inode, so each
+///   lookup of the pass is one that `state` makes for a listed inode in the
+///   same reader. Each reader keeps the ancestors whose parents it looked
+///   up, so it looks up each one once in the walk.
+/// - Each level loads the new parents of every walked reader through every
+///   view, and the walk keeps one set of the ancestors that it loaded, so a
+///   directory is loaded once, in every view.
+///
+/// Two consequences. A parent that only a loaded view has, such as a
+/// directory that the merged-into namespace moved an inode into, is found
+/// by no lookup of the pass, so the lookup that reads it fetches its own
+/// block. And a walk that ends early, at an error, a memory refusal, or a
+/// conflict that stops it, leaves the pass's lookups for the rest of its
+/// step without a matching `state` call. That's harmless: the lookups'
+/// answers, and a segment keeper's answer to a missing segment, live in the
+/// read's sessions and segments, which end with the walk. A missing segment
+/// can also make the keeper find that the namespace has a newer manifest,
+/// which drops the runtime's cached head, as any read that met the miss
+/// would, and the next read loads the newer head.
+///
+/// The pass can't fail the walk. When a parent lookup fails, the pass ends
+/// for the step, and the walk's own `state` call makes the same lookup. The
+/// error that `state` then reports can be the one that the pass met, from
+/// the session's or the keeper's memo. With a load limit of zero (see
+/// [`MetadataView::key_load_limit`]), a walk makes no pass and sends the
+/// requests that it would without one.
 ///
 /// The rule for which walks load: a walk over a known, sorted list of inode
-/// IDs that calls [`StateReader::state`] on those inodes loads first,
-/// through the readers that it calls `state` on. A walk that reads its
-/// inodes only through lookups that a session memoized in an earlier walk,
-/// or that rereads the state of an inode that an earlier walk loaded, as a
-/// conflict does, doesn't load.
+/// IDs that calls [`StateReader::state`] on those inodes loads first. A walk
+/// that reads its inodes only through lookups that a session memoized in an
+/// earlier walk, or that rereads the state of an inode that an earlier walk
+/// loaded, as a conflict does, doesn't load.
 pub(super) struct LoadedSteps {
     inode_ids: Vec<InodeId>,
     start: usize,
-    /// The inodes that the walk loaded so far, its own and their
-    /// ancestors, in every reader.
+    /// The ancestors that the walk loaded, in every view.
     loaded: HashSet<InodeId>,
+    /// For each walked reader, the ancestors whose parent it looked up.
+    looked_up: Vec<HashSet<InodeId>>,
 }
 
 impl LoadedSteps {
@@ -188,30 +211,41 @@ impl LoadedSteps {
             inode_ids,
             start: 0,
             loaded: HashSet::new(),
+            looked_up: Vec::new(),
         }
     }
 
     /// Loads the blocks of the rows of the next inodes and of their
-    /// ancestors through `readers`, and returns the inodes that the load
-    /// covered, or `None` after the last inode.
-    pub(super) async fn next<S: ObjectStore + ?Sized>(
+    /// ancestors, and returns the inodes that the load covered, or `None`
+    /// after the last inode. `walked` are the readers on which the walk
+    /// calls `state` for every listed inode, and `loaded` the views of the
+    /// other readers that it may call `state` on. A walk passes the same
+    /// readers to each call.
+    pub(super) async fn next<'a, 'store, S: ObjectStore + ?Sized>(
         &mut self,
-        readers: &mut [&mut StateReader<'_, '_, S>],
+        walked: &mut [&mut StateReader<'a, 'store, S>],
+        loaded: &[MetadataView<'a, 'store, S>],
     ) -> Option<&[InodeId]> {
         let rest = &self.inode_ids[self.start..];
         if rest.is_empty() {
             return None;
         }
-        let views: Vec<_> = readers.iter().map(|reader| reader.view).collect();
+        let views: Vec<_> = walked
+            .iter()
+            .map(|reader| reader.view)
+            .chain(loaded.iter().copied())
+            .collect();
         let covered = MetadataView::load_inode_rows(&views, rest, &InodeRowFamily::ALL).await;
         let step = self.start..self.start + covered;
         self.start = step.end;
         if MetadataView::key_load_limit(&views) > 0 {
+            self.looked_up.resize_with(walked.len(), HashSet::new);
             load_ancestors(
-                readers,
+                walked,
                 &views,
                 &self.inode_ids[step.clone()],
                 &mut self.loaded,
+                &mut self.looked_up,
             )
             .await;
         }
@@ -220,34 +254,52 @@ impl LoadedSteps {
 }
 
 /// Loads the rows of the ancestors of `step`, the inodes that a load just
-/// covered, one level at a time, through `views`, the views of `readers`,
-/// and adds the step and the ancestors to `loaded`, which has every inode
-/// that the walk loaded. A level whose load covers only some of its
-/// parents loads the rest before the next level. The pass ends at a level
-/// that adds no parent, or at a failed lookup.
+/// covered, one level at a time, through `views`, and adds them to `loaded`,
+/// the ancestors that the walk loaded.
+///
+/// Each reader of `walked` looks up the parents of its own frontier: first
+/// the step's inodes, then the parents that it found and hasn't looked up
+/// before, which `looked_up` keeps for each reader. Each level loads the
+/// parents that any reader found and that `loaded` doesn't have, in as many
+/// loads as they take. The pass ends when no reader has a frontier left, or
+/// at a failed lookup.
 async fn load_ancestors<S: ObjectStore + ?Sized>(
-    readers: &mut [&mut StateReader<'_, '_, S>],
+    walked: &mut [&mut StateReader<'_, '_, S>],
     views: &[MetadataView<'_, '_, S>],
     step: &[InodeId],
     loaded: &mut HashSet<InodeId>,
+    looked_up: &mut [HashSet<InodeId>],
 ) {
-    loaded.extend(step.iter().copied());
-    let mut level = step.to_vec();
+    let mut frontiers = vec![step.to_vec(); walked.len()];
     let mut listed = true;
-    while !level.is_empty() {
-        let mut parents = BTreeSet::new();
-        for reader in readers.iter_mut() {
-            for &inode_id in &level {
+    while frontiers.iter().any(|frontier| !frontier.is_empty()) {
+        let mut level = BTreeSet::new();
+        for ((reader, frontier), looked_up) in walked
+            .iter_mut()
+            .zip(&mut frontiers)
+            .zip(looked_up.iter_mut())
+        {
+            let mut parents = BTreeSet::new();
+            for &inode_id in frontier.iter() {
+                if !listed && !looked_up.insert(inode_id) {
+                    continue;
+                }
                 match reader.next_ancestor(inode_id, listed).await {
-                    Ok(Some(parent)) if !loaded.contains(&parent) => {
-                        parents.insert(parent);
+                    Ok(Some(parent)) => {
+                        if !looked_up.contains(&parent) {
+                            parents.insert(parent);
+                        }
+                        if !loaded.contains(&parent) {
+                            level.insert(parent);
+                        }
                     }
-                    Ok(_) => {}
+                    Ok(None) => {}
                     Err(_) => return,
                 }
             }
+            *frontier = parents.into_iter().collect();
         }
-        level = parents.into_iter().collect();
+        let level: Vec<_> = level.into_iter().collect();
         let mut start = 0;
         while start < level.len() {
             let covered =
@@ -257,7 +309,7 @@ async fn load_ancestors<S: ObjectStore + ?Sized>(
             }
             start += covered;
         }
-        loaded.extend(level.iter().copied());
+        loaded.extend(level);
         listed = false;
     }
 }
@@ -312,7 +364,9 @@ impl<'a, 'store, S: ObjectStore + ?Sized> StateReader<'a, 'store, S> {
     /// It makes the lookups that the visibility check of `state` makes for
     /// each inode on the way up (its deletion in the trash, then its current
     /// parent binding), through the reader's session, so their answers are
-    /// memoized as `state` would memoize them.
+    /// memoized as `state` would memoize them. That check walks up to the
+    /// same stops, so a pass that calls this for each parent that it found in
+    /// this reader looks no further than `state` would.
     async fn next_ancestor(&mut self, inode_id: InodeId, listed: bool) -> Result<Option<InodeId>> {
         if listed && self.session.inode_at_seq(inode_id).await?.is_none() {
             return Ok(None);
@@ -434,13 +488,15 @@ mod tests {
             .collect()
     }
 
-    /// Drains `steps` through `readers` and returns the inodes of every step.
-    async fn walk<S: ObjectStore + ?Sized>(
+    /// Drains `steps`, walking `readers` and loading `loaded` too, and
+    /// returns the inodes of every step.
+    async fn walk<'a, 'store, S: ObjectStore + ?Sized>(
         steps: &mut LoadedSteps,
-        readers: &mut [&mut StateReader<'_, '_, S>],
+        readers: &mut [&mut StateReader<'a, 'store, S>],
+        loaded: &[MetadataView<'a, 'store, S>],
     ) -> Vec<InodeId> {
         let mut walked = Vec::new();
-        while let Some(step) = steps.next(readers).await {
+        while let Some(step) = steps.next(readers, loaded).await {
             walked.extend_from_slice(step);
         }
         walked
@@ -498,9 +554,8 @@ mod tests {
         let mut reader = StateReader::new(loaded_view.metadata_view(), &memory());
         let mut steps = LoadedSteps::new(files.clone());
         INODES_EXAMINED.with(|examined| examined.set(0));
-        assert_eq!(walk(&mut steps, &mut [&mut reader]).await, files);
-        let expected: HashSet<InodeId> = files.iter().chain(&directories).copied().collect();
-        assert_eq!(steps.loaded, expected);
+        assert_eq!(walk(&mut steps, &mut [&mut reader], &[]).await, files);
+        assert_eq!(steps.loaded, directories.iter().copied().collect());
         assert_eq!(
             INODES_EXAMINED.with(std::cell::Cell::get),
             files.len() + directories.len(),
@@ -508,15 +563,15 @@ mod tests {
         );
     }
 
-    /// Checks that when a file's parent differs between two readers, as it
-    /// does before and after a move, the walk loads both parents.
-    #[tokio::test]
-    async fn a_walk_loads_the_parent_of_a_moved_file_in_each_reader() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store = LocalFsStore::new(temp.path()).expect("store");
-        let namespace_id = NamespaceId::parse("moved").expect("namespace");
+    /// The moved-file namespace: `/old/f` moved to `/new/f`, folded, with the
+    /// file's inode ID, the old and the new parent's, and the sequence before
+    /// the move.
+    async fn moved(
+        store: &LocalFsStore,
+        namespace_id: &NamespaceId,
+    ) -> (InodeId, InodeId, InodeId, CommitSeq) {
         let writer = writer_at("moved-writer", 1_000);
-        let fixture = NamespaceFixture::new(&store, &namespace_id, &writer);
+        let fixture = NamespaceFixture::new(store, namespace_id, &writer);
         fixture.create().await.expect("create the namespace");
         let (old_parent, _) = create_directory(&fixture, "/old").await;
         let (new_parent, _) = create_directory(&fixture, "/new").await;
@@ -524,12 +579,28 @@ mod tests {
             .write_file_bytes("/old/f", b"moved", None)
             .await
             .expect("write the file");
-        let (file, before_seq) = (created(&written)[0], written.committed_seq);
         fixture
             .move_path("/old/f", "/new/f", None)
             .await
             .expect("move the file");
         fixture.folded_manifest().await.expect("fold");
+        (
+            created(&written)[0],
+            old_parent,
+            new_parent,
+            written.committed_seq,
+        )
+    }
+
+    /// Checks that when a file's parent differs between two walked readers,
+    /// as it does before and after a move, the walk loads both parents, and
+    /// each load chooses the inodes' blocks in both views.
+    #[tokio::test]
+    async fn a_walk_loads_the_parent_of_a_moved_file_in_each_walked_reader() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = LocalFsStore::new(temp.path()).expect("store");
+        let namespace_id = NamespaceId::parse("moved").expect("namespace");
+        let (file, old_parent, new_parent, before_seq) = moved(&store, &namespace_id).await;
         let namespace =
             crate::test_support::namespace_store_with_segment_cache(&store, &namespace_id);
         let loaded_view = namespace
@@ -540,10 +611,16 @@ mod tests {
         let mut before = StateReader::new(loaded_view.metadata_view_at(before_seq), &memory);
         let mut after = StateReader::new(loaded_view.metadata_view(), &memory);
         let mut steps = LoadedSteps::new(vec![file]);
-        walk(&mut steps, &mut [&mut before, &mut after]).await;
+        INODES_EXAMINED.with(|examined| examined.set(0));
+        walk(&mut steps, &mut [&mut before, &mut after], &[]).await;
         assert_eq!(
             steps.loaded,
-            HashSet::from([file, old_parent, new_parent, ROOT_INODE_ID])
+            HashSet::from([old_parent, new_parent, ROOT_INODE_ID])
+        );
+        assert_eq!(
+            INODES_EXAMINED.with(std::cell::Cell::get),
+            2 * 4,
+            "both views chose the blocks of the file and its three ancestors"
         );
         let parent = |state: Option<InodeState>| {
             state
@@ -558,6 +635,134 @@ mod tests {
             parent(after.state(file).await.expect("state")),
             Some(new_parent)
         );
+    }
+
+    /// Checks that a view that the walk only loads gets the loads of the
+    /// walked readers' ancestors, and that the pass makes no lookup through
+    /// its reader, as the classification's pass makes none through the head
+    /// or the base, so a parent that only that view has isn't loaded.
+    #[tokio::test]
+    async fn a_walk_looks_up_no_parent_in_a_view_that_it_only_loads() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = LocalFsStore::new(temp.path()).expect("store");
+        let namespace_id = NamespaceId::parse("moved").expect("namespace");
+        let (file, old_parent, _, before_seq) = moved(&store, &namespace_id).await;
+        let namespace =
+            crate::test_support::namespace_store_with_segment_cache(&store, &namespace_id);
+        let loaded_view = namespace
+            .load_current_metadata_view()
+            .await
+            .expect("the namespace's view");
+        let memory = memory();
+        let mut before = StateReader::new(loaded_view.metadata_view_at(before_seq), &memory);
+        let after = StateReader::new(loaded_view.metadata_view(), &memory);
+        let mut steps = LoadedSteps::new(vec![file]);
+        INODES_EXAMINED.with(|examined| examined.set(0));
+        walk(&mut steps, &mut [&mut before], &[after.view()]).await;
+        assert_eq!(steps.loaded, HashSet::from([old_parent, ROOT_INODE_ID]));
+        assert_eq!(
+            INODES_EXAMINED.with(std::cell::Cell::get),
+            2 * 3,
+            "both views chose the blocks of the file and the walked ancestors"
+        );
+        let counters = after.session.counters();
+        assert_eq!(counters.current_parent_binding_calls, 0);
+        assert_eq!(counters.direntry_child_scan_calls, 0);
+        assert_eq!(counters.scan_prefix_calls, 0);
+    }
+
+    /// Checks that each walked reader walks only its own chain of ancestors.
+    /// Before the moves, `/t{k}/b{k}` for each `k`; after them, each `t{k}`
+    /// is inside `b{k+1}`, which is at the root. So `b0`'s ancestors are
+    /// `t0` before and `t0` and `b1` after, but following every reader's
+    /// parent of each ancestor would go on through `t1`, `b2`, and so on.
+    #[tokio::test]
+    async fn a_walk_follows_each_readers_own_ancestors() {
+        const PAIRS: usize = 6;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = LocalFsStore::new(temp.path()).expect("store");
+        let namespace_id = NamespaceId::parse("chain").expect("namespace");
+        let writer = writer_at("chain-writer", 1_000);
+        let fixture = NamespaceFixture::new(&store, &namespace_id, &writer);
+        fixture.create().await.expect("create the namespace");
+        let mut tops = Vec::new();
+        let mut bottoms = Vec::new();
+        let mut before_seq = CommitSeq(0);
+        for pair in 0..PAIRS {
+            tops.push(create_directory(&fixture, &format!("/t{pair}")).await.0);
+            let (bottom, seq) = create_directory(&fixture, &format!("/t{pair}/b{pair}")).await;
+            bottoms.push(bottom);
+            before_seq = seq;
+        }
+        for pair in 1..PAIRS {
+            fixture
+                .move_path(&format!("/t{pair}/b{pair}"), &format!("/b{pair}"), None)
+                .await
+                .expect("move the bottom directory to the root");
+            let above = pair - 1;
+            let from = if above == 0 {
+                "/t0".to_owned()
+            } else {
+                format!("/t{above}")
+            };
+            fixture
+                .move_path(&from, &format!("/b{pair}/t{above}"), None)
+                .await
+                .expect("move the top directory below it");
+        }
+        fixture.folded_manifest().await.expect("fold");
+        let namespace =
+            crate::test_support::namespace_store_with_segment_cache(&store, &namespace_id);
+        let loaded_view = namespace
+            .load_current_metadata_view()
+            .await
+            .expect("the namespace's view");
+        let memory = memory();
+        let mut before = StateReader::new(loaded_view.metadata_view_at(before_seq), &memory);
+        let mut after = StateReader::new(loaded_view.metadata_view(), &memory);
+        let mut steps = LoadedSteps::new(vec![bottoms[0]]);
+        INODES_EXAMINED.with(|examined| examined.set(0));
+        walk(&mut steps, &mut [&mut before, &mut after], &[]).await;
+        assert_eq!(
+            steps.loaded,
+            HashSet::from([tops[0], bottoms[1], ROOT_INODE_ID])
+        );
+        assert_eq!(INODES_EXAMINED.with(std::cell::Cell::get), 2 * 4);
+    }
+
+    /// Checks that a walk over more inodes than one load covers, whose
+    /// inodes choose no blocks, returns steps of at most
+    /// [`MAX_INODES_PER_LOAD`](crate::limits::MAX_INODES_PER_LOAD).
+    #[tokio::test]
+    async fn a_load_of_inodes_that_choose_no_blocks_covers_at_most_its_inode_count() {
+        use crate::limits::MAX_INODES_PER_LOAD;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = LocalFsStore::new(temp.path()).expect("store");
+        let namespace_id = NamespaceId::parse("empty").expect("namespace");
+        let writer = writer_at("empty-writer", 1_000);
+        NamespaceFixture::new(&store, &namespace_id, &writer)
+            .create()
+            .await
+            .expect("create the namespace");
+        let namespace =
+            crate::test_support::namespace_store_with_segment_cache(&store, &namespace_id);
+        let loaded_view = namespace
+            .load_current_metadata_view()
+            .await
+            .expect("the namespace's view");
+        let mut reader = StateReader::new(loaded_view.metadata_view(), &memory());
+        assert!(MetadataView::key_load_limit(&[reader.view()]) > 0);
+        let inode_ids: Vec<_> = (0..MAX_INODES_PER_LOAD + 1_000)
+            .map(|index| {
+                InodeId::generate(CommitSeq(1_000 + index as u64), std::num::NonZeroU32::MIN)
+            })
+            .collect();
+        let mut steps = LoadedSteps::new(inode_ids);
+        let mut sizes = Vec::new();
+        while let Some(step) = steps.next(&mut [&mut reader], &[]).await {
+            sizes.push(step.len());
+        }
+        assert_eq!(sizes, vec![MAX_INODES_PER_LOAD, 1_000]);
     }
 
     /// Checks that with a block cache that keeps nothing, so a load limit of
@@ -580,7 +785,7 @@ mod tests {
         assert_eq!(MetadataView::key_load_limit(&[reader.view()]), 0);
         store.reset();
         let mut steps = LoadedSteps::new(files.clone());
-        assert_eq!(walk(&mut steps, &mut [&mut reader]).await, files);
+        assert_eq!(walk(&mut steps, &mut [&mut reader], &[]).await, files);
         assert_eq!(store.take_gets(), Vec::new());
         assert!(steps.loaded.is_empty());
         reader.state(files[0]).await.expect("state");
