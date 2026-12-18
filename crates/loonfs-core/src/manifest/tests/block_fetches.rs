@@ -6,7 +6,7 @@
 use super::bounded_pages::rows;
 use super::*;
 use crate::segment::block_memo::SessionBlockMemo;
-use crate::segment::{LookupKey, RunsRead};
+use crate::segment::{KeyBlockLoad, LookupKey, RunsRead};
 use loonfs_types::format::segment_blocks::index_blocks_for_key_range;
 
 const FAMILY: ApiMetadataRowFamily = ApiMetadataRowFamily::DirentryBindings;
@@ -18,14 +18,26 @@ async fn segment_with_block_target(
     rows: &[MetadataRow],
     block_target_bytes: usize,
 ) -> (MetadataSegmentRef, Arc<Vec<SegmentIndexEntry>>) {
+    family_segment(store, FAMILY, rows, block_target_bytes).await
+}
+
+/// Writes `rows`, in `family`'s key order, into one segment of `family`
+/// whose data blocks close at `block_target_bytes` decoded, and returns the
+/// segment with its index.
+async fn family_segment(
+    store: &impl ObjectStore,
+    family: ApiMetadataRowFamily,
+    rows: &[MetadataRow],
+    block_target_bytes: usize,
+) -> (MetadataSegmentRef, Arc<Vec<SegmentIndexEntry>>) {
     let mut builder = SegmentBlocksBuilder::new(
         NonZeroUsize::new(block_target_bytes).expect("a positive block target"),
     );
     for row in rows {
         builder
             .push(
-                &row.row_key_for_family(FAMILY),
-                &row.filter_key_for_family(FAMILY),
+                &row.row_key_for_family(family),
+                &row.filter_key_for_family(family),
                 row,
             )
             .expect("encode fixture row");
@@ -34,7 +46,7 @@ async fn segment_with_block_target(
         store,
         &NamespaceId::parse("block-fetches").expect("namespace"),
     )
-    .write_manifest_segment(FAMILY, builder.build().expect("finish segment"))
+    .write_manifest_segment(family, builder.build().expect("finish segment"))
     .await
     .expect("write fixture segment");
     let index = index_block_load::load_segment_index(
@@ -674,16 +686,19 @@ fn data_ranges(
         .collect()
 }
 
-/// Loads the blocks of `keys` through `view`, and returns how many keys the
-/// load covered.
+/// Loads the blocks of `keys` through `view`.
 async fn load_keys<S: ObjectStore + ?Sized>(
     view: &scan::VerifiedMetadataSegments<'_, S>,
     keys: &[LookupKey],
     runs: RunsRead,
-) -> usize {
-    view.load_blocks_for_keys(FAMILY, keys, runs)
-        .await
-        .expect("load the blocks of the keys")
+) {
+    let mut load = KeyBlockLoad::default();
+    load.add(
+        view.choose_key_blocks(FAMILY, keys, runs)
+            .await
+            .expect("choose the blocks of the keys"),
+    );
+    load.finish(view).await.expect("load the chosen blocks");
 }
 
 /// Returns the stored bytes from the end of block `first` to the start of
@@ -711,7 +726,7 @@ async fn a_key_load_fetches_an_exact_keys_block_and_the_next_block_of_a_prefix_t
 
     store.reset();
     let keys = [block_key(&expected, &index, 20)];
-    assert_eq!(load_keys(&view, &keys, RunsRead::EveryAdmitted).await, 1);
+    load_keys(&view, &keys, RunsRead::EveryAdmitted).await;
     assert_eq!(
         data_gets(&store, &descriptor),
         vec![stored_range(&index, 20..21)]
@@ -738,7 +753,7 @@ async fn a_key_load_fetches_an_exact_keys_block_and_the_next_block_of_a_prefix_t
         prefix,
         expected[0].filter_key_for_family(FAMILY),
     )];
-    assert_eq!(load_keys(&view, &keys, RunsRead::EveryAdmitted).await, 1);
+    load_keys(&view, &keys, RunsRead::EveryAdmitted).await;
     assert_eq!(
         data_gets(&store, &descriptor),
         vec![stored_range(&index, block..block + 2)]
@@ -779,7 +794,7 @@ async fn a_key_load_fetches_each_block_once_and_skips_cached_blocks() {
         exact_key(in_block[0]),
         exact_key(in_block[1]),
     ];
-    assert_eq!(load_keys(&view, &keys, RunsRead::EveryAdmitted).await, 3);
+    load_keys(&view, &keys, RunsRead::EveryAdmitted).await;
     assert_eq!(
         data_gets(&store, &descriptor),
         vec![stored_range(&index, block..block + 1)]
@@ -790,7 +805,7 @@ async fn a_key_load_fetches_each_block_once_and_skips_cached_blocks() {
         .expect("a block past the gap limit");
     store.reset();
     let keys = [exact_key(in_block[0]), block_key(&expected, &index, far)];
-    assert_eq!(load_keys(&view, &keys, RunsRead::EveryAdmitted).await, 2);
+    load_keys(&view, &keys, RunsRead::EveryAdmitted).await;
     assert_eq!(
         data_gets(&store, &descriptor),
         vec![stored_range(&index, far..far + 1)],
@@ -828,7 +843,7 @@ async fn a_key_load_joins_blocks_across_a_gap_up_to_the_gap_limit() {
             block_key(&expected, &index, first),
             block_key(&expected, &index, last),
         ];
-        assert_eq!(load_keys(&view, &keys, RunsRead::EveryAdmitted).await, 2);
+        load_keys(&view, &keys, RunsRead::EveryAdmitted).await;
         let expected_gets = if joined {
             vec![(
                 index[first].block.offset,
@@ -865,29 +880,21 @@ async fn a_key_load_joins_blocks_across_a_gap_up_to_the_gap_limit() {
     }
 }
 
-/// Checks that a load of a key in each of a segment's first blocks, which
-/// take more than `MAX_SCAN_REFILL_BYTES` stored, fetches each block once,
-/// in GETs of at most that many stored bytes.
+/// Checks that a load of a key in every block of a segment of more than
+/// `MAX_SCAN_REFILL_BYTES` fetches each block once, in GETs of at most that
+/// many stored bytes.
 #[tokio::test]
 async fn a_key_load_fetches_at_most_the_refill_limit_in_one_get() {
-    use crate::limits::{MAX_KEY_LOAD_DECODED_BYTES, MAX_SCAN_REFILL_BYTES};
+    use crate::limits::MAX_SCAN_REFILL_BYTES;
 
     let temp = tempdir().expect("tempdir");
     let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
     let expected = rows(0, 8_192, 1);
     let (descriptor, index) = segment_with_block_target(&store, &expected, 12 * 1024).await;
-    // The blocks that one load takes.
-    let mut decoded_bytes = 0;
-    let blocks = index
-        .iter()
-        .take_while(|entry| {
-            decoded_bytes += entry.block.decoded_bytes as usize;
-            decoded_bytes < MAX_KEY_LOAD_DECODED_BYTES
-        })
-        .count();
+    let blocks = index.len();
     let (start, end) = stored_range(&index, 0..blocks);
     assert!(
-        end - start > MAX_SCAN_REFILL_BYTES,
+        end - start > 2 * MAX_SCAN_REFILL_BYTES,
         "the blocks take {} stored bytes",
         end - start
     );
@@ -901,13 +908,10 @@ async fn a_key_load_fetches_at_most_the_refill_limit_in_one_get() {
         .map(|block| block_key(&expected, &index, block))
         .collect();
     store.reset();
-    assert_eq!(
-        load_keys(&view, &keys, RunsRead::EveryAdmitted).await,
-        keys.len()
-    );
+    load_keys(&view, &keys, RunsRead::EveryAdmitted).await;
     let mut gets = data_gets(&store, &descriptor);
     gets.sort_unstable();
-    assert!(gets.len() > 1, "{gets:?}");
+    assert!(gets.len() > 2, "{gets:?}");
     assert_eq!(gets.first().map(|get| get.0), Some(start));
     assert_eq!(gets.last().map(|get| get.1), Some(end));
     assert!(
@@ -942,7 +946,7 @@ async fn a_key_load_reads_the_runs_that_the_lookups_read() {
         let cache = MetadataSegmentCache::unshared(usize::MAX);
         let view = scan::VerifiedMetadataSegments::from_runs(&store, &cache, runs());
         store.reset();
-        assert_eq!(load_keys(&view, &keys, read).await, 1);
+        load_keys(&view, &keys, read).await;
         let gets = store.take_gets();
         assert_eq!(
             data_ranges(&gets, &newer),
@@ -953,59 +957,8 @@ async fn a_key_load_reads_the_runs_that_the_lookups_read() {
     }
 }
 
-/// Checks that a load stops after the key whose blocks take it to its
-/// limit on decoded bytes, returns how many keys it covered, and that a
-/// second load from the next key covers the rest, so the two loads fetch
-/// every block once.
-#[tokio::test]
-async fn a_key_load_stops_at_its_decoded_limit_and_the_next_load_covers_the_rest() {
-    use crate::limits::MAX_KEY_LOAD_DECODED_BYTES;
-
-    let temp = tempdir().expect("tempdir");
-    let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
-    let expected = rows(0, 16_384, 1);
-    let (descriptor, index) = segment_with_block_target(&store, &expected, 64 * 1024).await;
-    let cache = MetadataSegmentCache::unshared(usize::MAX);
-    let view = scan::VerifiedMetadataSegments::from_runs(
-        &store,
-        &cache,
-        one_segment_runs(descriptor.clone()),
-    );
-    let mut decoded_bytes = 0;
-    let covered = 1 + index
-        .iter()
-        .position(|entry| {
-            decoded_bytes += entry.block.decoded_bytes as usize;
-            decoded_bytes >= MAX_KEY_LOAD_DECODED_BYTES
-        })
-        .expect("the segment has more decoded bytes than one load takes");
-    // Half as many blocks again, which the second load covers.
-    let all = covered + covered / 2;
-    assert!(all <= index.len(), "{all} of {} blocks", index.len());
-    let keys: Vec<_> = (0..all)
-        .map(|block| block_key(&expected, &index, block))
-        .collect();
-
-    for (keys, blocks) in [(&keys[..], 0..covered), (&keys[covered..], covered..all)] {
-        store.reset();
-        assert_eq!(
-            load_keys(&view, keys, RunsRead::EveryAdmitted).await,
-            blocks.len()
-        );
-        let mut gets = data_gets(&store, &descriptor);
-        gets.sort_unstable();
-        let (start, end) = stored_range(&index, blocks.clone());
-        assert_eq!(gets.first().map(|get| get.0), Some(start), "{blocks:?}");
-        assert_eq!(gets.last().map(|get| get.1), Some(end), "{blocks:?}");
-        assert!(
-            gets.windows(2).all(|pair| pair[0].1 == pair[1].0),
-            "the GETs cover blocks {blocks:?} once: {gets:?}"
-        );
-    }
-}
-
-/// Checks that a load without a block cache fetches nothing and covers
-/// every key, because nothing could keep the blocks for the lookups.
+/// Checks that a load without a block cache fetches nothing, because
+/// nothing could keep the blocks for the lookups.
 #[tokio::test]
 async fn a_key_load_without_a_block_cache_fetches_nothing() {
     let temp = tempdir().expect("tempdir");
@@ -1020,9 +973,81 @@ async fn a_key_load_without_a_block_cache_fetches_nothing() {
         .map(|block| block_key(&expected, &index, block))
         .collect();
     store.reset();
-    assert_eq!(
-        load_keys(&view, &keys, RunsRead::EveryAdmitted).await,
-        keys.len()
-    );
+    load_keys(&view, &keys, RunsRead::EveryAdmitted).await;
     assert_eq!(store.take_gets(), Vec::new());
+}
+
+/// Checks that a load of many inodes' rows stops after the step of inodes
+/// that takes its chosen blocks to its limit on decoded bytes, returns the
+/// inodes of the steps it chose blocks for, and that a second load from the
+/// next inode covers the rest, so the two loads fetch every block once.
+#[tokio::test]
+async fn an_inode_rows_load_stops_after_the_step_that_reaches_its_decoded_limit() {
+    use crate::limits::MAX_KEY_LOAD_DECODED_BYTES;
+    use crate::metadata::{InodeRowFamily, MetadataView, INODES_PER_LOAD_STEP};
+
+    let family = ApiMetadataRowFamily::DirentryBindingsByChild;
+    let temp = tempdir().expect("tempdir");
+    let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
+    let mut expected = rows(0, 20_000, 1);
+    expected.sort_by_key(|row| row.row_key_for_family(family));
+    let (descriptor, index) = family_segment(&store, family, &expected, 64 * 1024).await;
+    let child = |row: &MetadataRow| {
+        let MetadataRow::DirentryBinding(binding) = row else {
+            panic!("the fixture has binding rows only");
+        };
+        binding.child_inode_id
+    };
+    // The child of the first row of each block, so each inode's rows start a
+    // block of their own.
+    let inode_ids: Vec<InodeId> = (0..index.len())
+        .map(|block| {
+            child(if block == 0 {
+                &expected[0]
+            } else {
+                expected
+                    .iter()
+                    .find(|row| row.row_key_for_family(family) > index[block - 1].last_row_key)
+                    .expect("the block has a first row")
+            })
+        })
+        .collect();
+    let mut decoded_bytes = 0;
+    let mut covered = 0;
+    for step in index.chunks(INODES_PER_LOAD_STEP) {
+        decoded_bytes += step
+            .iter()
+            .map(|entry| entry.block.decoded_bytes as usize)
+            .sum::<usize>();
+        covered += step.len();
+        if decoded_bytes >= MAX_KEY_LOAD_DECODED_BYTES {
+            break;
+        }
+    }
+    let all = covered + 2 * INODES_PER_LOAD_STEP;
+    assert!(all <= inode_ids.len(), "{all} of {} blocks", index.len());
+
+    let cache = MetadataSegmentCache::unshared(usize::MAX);
+    let mut runs = one_segment_runs(descriptor.clone());
+    runs[0].segments[0].family = family;
+    let segments = scan::VerifiedMetadataSegments::from_runs(&store, &cache, runs);
+    let view = MetadataView::over_manifest_segments(&segments, CommitSeq(1));
+    for (start, blocks) in [(0, 0..covered), (covered, covered..all)] {
+        store.reset();
+        assert_eq!(
+            view.load_inode_rows(&inode_ids[start..all], &[InodeRowFamily::ParentBindings])
+                .await
+                .expect("load the inodes' rows"),
+            blocks.len()
+        );
+        let mut gets = data_gets(&store, &descriptor);
+        gets.sort_unstable();
+        let (first, end) = stored_range(&index, blocks.clone());
+        assert_eq!(gets.first().map(|get| get.0), Some(first), "{blocks:?}");
+        assert_eq!(gets.last().map(|get| get.1), Some(end), "{blocks:?}");
+        assert!(
+            gets.windows(2).all(|pair| pair[0].1 == pair[1].0),
+            "the GETs cover blocks {blocks:?} once: {gets:?}"
+        );
+    }
 }

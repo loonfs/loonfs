@@ -1,13 +1,14 @@
-//! Loading the data blocks of many keys of one row family into the block
-//! cache at once, before the lookups of those keys run one after another.
+//! Loading the data blocks of many keys into the block cache at once, before
+//! the lookups of those keys run one after another.
 
 use super::data_block_load::load_data_blocks_into_cache;
 use super::index_block_load::load_segment_index;
 use super::scan::{manifest_segment_for_family, segments_in_key_range, VerifiedMetadataSegments};
 use super::scan_load::ScanDescriptor;
 use crate::in_flight::STORE_READS_IN_FLIGHT;
-use crate::limits::MAX_KEY_LOAD_DECODED_BYTES;
-use futures::{stream, StreamExt};
+use crate::manifest::error::ManifestLoadError;
+use futures::{stream, StreamExt, TryStreamExt};
+use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{MetadataRowFamily, MetadataSegmentRef};
 use loonfs_types::format::segment_blocks::{string_prefix_upper_bound, SegmentIndexEntry};
@@ -61,76 +62,136 @@ pub(crate) enum RunsRead {
     EveryAdmitted,
 }
 
+/// The blocks that the lookups of one family's keys read in one segment,
+/// which [`VerifiedMetadataSegments::choose_key_blocks`] returns.
+pub(crate) struct ChosenSegmentBlocks<'a> {
+    descriptor: &'a MetadataSegmentRef,
+    index: Arc<Vec<SegmentIndexEntry>>,
+    /// Positions in `index`, in offset order.
+    blocks: BTreeSet<usize>,
+}
+
+/// The data blocks that a load of many keys has chosen so far, in every
+/// family, which [`Self::finish`] loads into the block cache together.
+///
+/// A caller adds the blocks of its keys in steps (see
+/// [`VerifiedMetadataSegments::choose_key_blocks`]), checks
+/// [`Self::decoded_bytes`] after each step to bound the load, and then
+/// finishes it. A block that two keys or two families choose is loaded once.
+#[derive(Default)]
+pub(crate) struct KeyBlockLoad<'a> {
+    /// The chosen blocks of each segment, by the segment's object key.
+    chosen: HashMap<String, ChosenSegmentBlocks<'a>>,
+    decoded_bytes: usize,
+}
+
+impl<'a> KeyBlockLoad<'a> {
+    /// Adds `chosen`, the blocks of one family's keys, to the load.
+    pub(crate) fn add(&mut self, chosen: Vec<ChosenSegmentBlocks<'a>>) {
+        for segment in chosen {
+            let entry = self
+                .chosen
+                .entry(metadata_segment_object_key(segment.descriptor))
+                .or_insert_with(|| ChosenSegmentBlocks {
+                    descriptor: segment.descriptor,
+                    index: Arc::clone(&segment.index),
+                    blocks: BTreeSet::new(),
+                });
+            for block in segment.blocks {
+                if entry.blocks.insert(block) {
+                    self.decoded_bytes += entry.index[block].block.decoded_bytes as usize;
+                }
+            }
+        }
+    }
+
+    /// Returns the decoded bytes of every block chosen so far, whether the
+    /// block cache has the block or not.
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        self.decoded_bytes
+    }
+
+    /// Fetches every chosen block that the block cache doesn't have, in
+    /// ranged GETs that join blocks across small gaps, with up to
+    /// [`STORE_READS_IN_FLIGHT`] GETs in flight for the whole load (see
+    /// [`load_data_blocks_into_cache`]).
+    pub(crate) async fn finish<S: ObjectStore + ?Sized>(
+        self,
+        segments: &VerifiedMetadataSegments<'_, S>,
+    ) -> crate::error::Result<()> {
+        let Some(segment_cache) = segments.segment_cache else {
+            return Ok(());
+        };
+        let chosen = self
+            .chosen
+            .into_values()
+            .map(|segment| {
+                let blocks = segment
+                    .blocks
+                    .into_iter()
+                    .map(|block| segment.index[block].clone())
+                    .collect();
+                (segment.descriptor, blocks)
+            })
+            .collect();
+        let loaded = load_data_blocks_into_cache(segments.store, segment_cache, chosen).await;
+        segments.kept(loaded).await
+    }
+}
+
 impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
-    /// Loads the data blocks that lookups of `keys`, sorted, in `family` read
-    /// into the block cache, and returns how many of the leading keys the
-    /// load covered.
+    /// Returns the data blocks that lookups of `keys`, sorted, in `family`
+    /// read, without fetching a data block, for a [`KeyBlockLoad`].
     ///
-    /// The load finds each key's blocks without fetching a data block. It
-    /// loads the filters of the segments whose key range meets a key, with
-    /// up to [`STORE_READS_IN_FLIGHT`] loads in flight, and tests each key
-    /// against them. In each segment that `runs` reads for a key and whose
-    /// filter admits the key, the key's block is the one where the key's
-    /// lower bound falls in the segment's index, and the block after it too
-    /// when the key's rows can continue past that block's last row. The load
-    /// then fetches the chosen blocks that the cache doesn't have, in ranged
-    /// GETs that join blocks across small gaps (see
-    /// [`load_data_blocks_into_cache`]), and fetches no other block. A lookup
-    /// that needs a block that the load didn't choose (for example, the rows
-    /// of a key that its filter admitted by a false positive) fetches it
-    /// itself.
-    ///
-    /// The load chooses blocks in key order, and stops after the key that
-    /// takes the decoded bytes of its chosen blocks to
-    /// [`MAX_KEY_LOAD_DECODED_BYTES`] or past, so it always covers at least
-    /// one key. The caller looks up the covered keys, and then loads the
-    /// rest. Without a block cache, nothing can keep the blocks for the
-    /// lookups, so the load fetches nothing and covers every key.
-    pub(crate) async fn load_blocks_for_keys(
+    /// The function loads the filters of the segments whose key range meets
+    /// a key, with up to [`STORE_READS_IN_FLIGHT`] loads in flight, and tests
+    /// every key against them before it chooses any block. In each segment
+    /// that `runs` reads for a key and whose filter admits the key, the
+    /// key's block is the one where the key's lower bound falls in the
+    /// segment's index, and the block after it too when the key's rows can
+    /// continue past that block's last row. A lookup that needs a block that
+    /// isn't chosen (for example, the rows of a key that its filter admitted
+    /// by a false positive) fetches it itself. Without a block cache, nothing
+    /// can keep the blocks for the lookups, so the function chooses none.
+    pub(crate) async fn choose_key_blocks(
         &self,
         family: MetadataRowFamily,
         keys: &[LookupKey],
         runs: RunsRead,
-    ) -> crate::error::Result<usize> {
+    ) -> crate::error::Result<Vec<ChosenSegmentBlocks<'_>>> {
         let Some(segment_cache) = self.segment_cache else {
-            return Ok(keys.len());
+            return Ok(Vec::new());
         };
         if keys.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let (candidates, key_candidates) = self.key_candidates(family, keys).await?;
         let filters = self.segment_filters(&candidates).await?;
-        let key_segments: Vec<Vec<usize>> = keys
-            .iter()
-            .zip(&key_candidates)
-            .map(|(key, runs_candidates)| {
-                let mut admitted = runs_candidates.iter().map(|run_candidates| {
-                    run_candidates
-                        .iter()
-                        .copied()
-                        .filter(|&candidate| filters[candidate].may_contain(&key.filter_probe))
-                        .collect::<Vec<_>>()
-                });
-                match runs {
-                    RunsRead::NewestAdmitted => admitted
-                        .find(|run_admitted| !run_admitted.is_empty())
-                        .unwrap_or_default(),
-                    RunsRead::EveryAdmitted => admitted.flatten().collect(),
-                }
-            })
-            .collect();
-
-        // The indexes load in the order that the keys need them, so the load
-        // reads at most `STORE_READS_IN_FLIGHT` indexes past the last key it
-        // covers.
-        let mut first_needed = Vec::new();
-        let mut needed = vec![false; candidates.len()];
-        for &candidate in key_segments.iter().flatten() {
-            if !std::mem::replace(&mut needed[candidate], true) {
-                first_needed.push(candidate);
+        let mut chosen: Vec<Option<BTreeSet<usize>>> = vec![None; candidates.len()];
+        let mut key_segments = Vec::with_capacity(keys.len());
+        for (key, runs_candidates) in keys.iter().zip(&key_candidates) {
+            let mut admitted = runs_candidates.iter().map(|run_candidates| {
+                run_candidates
+                    .iter()
+                    .copied()
+                    .filter(|&candidate| filters[candidate].may_contain(&key.filter_probe))
+                    .collect::<Vec<_>>()
+            });
+            let segments = match runs {
+                RunsRead::NewestAdmitted => admitted
+                    .find(|run_admitted| !run_admitted.is_empty())
+                    .unwrap_or_default(),
+                RunsRead::EveryAdmitted => admitted.flatten().collect(),
+            };
+            for &candidate in &segments {
+                chosen[candidate].get_or_insert_with(BTreeSet::new);
             }
+            key_segments.push(segments);
         }
-        let mut index_loads = stream::iter(first_needed)
+        let needed: Vec<usize> = (0..candidates.len())
+            .filter(|&candidate| chosen[candidate].is_some())
+            .collect();
+        let loaded = stream::iter(needed)
             .map(|candidate| {
                 let descriptor = candidates[candidate].descriptor;
                 async move {
@@ -140,54 +201,35 @@ impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
                         &self.block_memo,
                         descriptor,
                     )
-                    .await;
-                    (candidate, index)
+                    .await?;
+                    Ok::<_, ManifestLoadError>((candidate, index))
                 }
             })
-            .buffered(STORE_READS_IN_FLIGHT);
-        let mut indexes: HashMap<usize, Arc<Vec<SegmentIndexEntry>>> = HashMap::new();
-        let mut chosen: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-        let (mut decoded_bytes, mut covered) = (0, 0);
+            .buffer_unordered(STORE_READS_IN_FLIGHT)
+            .try_collect::<Vec<_>>()
+            .await;
+        let indexes: HashMap<usize, Arc<Vec<SegmentIndexEntry>>> =
+            self.kept(loaded).await?.into_iter().collect();
         for (key, segments) in keys.iter().zip(&key_segments) {
             for &candidate in segments {
-                while !indexes.contains_key(&candidate) {
-                    let (loaded, index) = index_loads
-                        .next()
-                        .await
-                        .expect("every needed index is in the stream");
-                    indexes.insert(loaded, self.kept(index).await?);
-                }
-                let index = &indexes[&candidate];
-                let blocks = chosen.entry(candidate).or_default();
-                for block in key_blocks(index, key) {
-                    if blocks.insert(block) {
-                        decoded_bytes += index[block].block.decoded_bytes as usize;
-                    }
-                }
-            }
-            covered += 1;
-            if decoded_bytes >= MAX_KEY_LOAD_DECODED_BYTES {
-                break;
+                let blocks = chosen[candidate]
+                    .as_mut()
+                    .expect("a key's segment has a set of chosen blocks");
+                blocks.extend(key_blocks(&indexes[&candidate], key));
             }
         }
-        drop(index_loads);
-
-        let segments: Vec<(&MetadataSegmentRef, Vec<SegmentIndexEntry>)> = chosen
+        Ok(chosen
             .into_iter()
-            .map(|(candidate, blocks)| {
-                let index = &indexes[&candidate];
-                (
-                    candidates[candidate].descriptor,
-                    blocks
-                        .into_iter()
-                        .map(|block| index[block].clone())
-                        .collect(),
-                )
+            .enumerate()
+            .filter_map(|(candidate, blocks)| {
+                let blocks = blocks?;
+                Some(ChosenSegmentBlocks {
+                    descriptor: candidates[candidate].descriptor,
+                    index: Arc::clone(&indexes[&candidate]),
+                    blocks,
+                })
             })
-            .collect();
-        let loaded = load_data_blocks_into_cache(self.store, segment_cache, segments).await;
-        self.kept(loaded).await?;
-        Ok(covered)
+            .collect())
     }
 
     /// Returns the segments of `family` whose key range meets a key of

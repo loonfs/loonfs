@@ -50,5 +50,5 @@ pub use self::segment_block_cache::{
 };
 
 pub(crate) use self::keeper::{KeptBy, SegmentKeeper};
-pub(crate) use self::key_block_load::{LookupKey, RunsRead};
+pub(crate) use self::key_block_load::{KeyBlockLoad, LookupKey, RunsRead};
 pub(crate) use self::scan::{BlocksPerRefill, PageBounds, VerifiedMetadataSegments};
