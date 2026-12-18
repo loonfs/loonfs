@@ -13,9 +13,10 @@ use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::namespace_id;
 use loonfs_types::options::StatOptions;
 use loonfs_types::{
-    Commit, CommitId, CommitSeq, InodeId, Merge, MergeConflict, MergeConflictKind,
-    MergeConflictRevision, MergeConflictVersion, MergeTargetConflict, NamespaceId,
-    NamespaceRebasedFrom, NextMergeRange, NextMergeRangeOutcome, PathEntry, PathEntryKind,
+    AccessGrants, AccessRight, AccessRights, Commit, CommitId, CommitSeq, InodeId, Merge,
+    MergeConflict, MergeConflictKind, MergeConflictRevision, MergeConflictVersion,
+    MergeTargetConflict, NamespaceId, NamespaceRebasedFrom, NextMergeRange, NextMergeRangeOutcome,
+    PathEntry, PathEntryKind, PrincipalId, PrincipalSet, Subject,
 };
 use std::assert_matches;
 use tempfile::TempDir;
@@ -166,9 +167,25 @@ impl Family {
         commit_id: &str,
         through_seq: Option<CommitSeq>,
     ) -> Result<Replay, CoreError> {
+        self.replay_as(commit_id, through_seq, None).await
+    }
+
+    /// Replays as [`Self::replay`] does, with the fork read as `subject`, or
+    /// in the service context when `subject` is `None`. The new fork is
+    /// written in the service context.
+    async fn replay_as(
+        &self,
+        commit_id: &str,
+        through_seq: Option<CommitSeq>,
+        subject: Option<&Subject>,
+    ) -> Result<Replay, CoreError> {
         let request = self.request(commit_id, through_seq);
         let rebase = namespace_engine(&self.store, &self.rebase, &self.writer);
         let fork = namespace_engine(&self.store, &self.fork, &self.writer);
+        let fork = match subject {
+            Some(subject) => fork.with_subject(subject.clone()),
+            None => fork,
+        };
         let rebase_context = read_context(&self.store, &self.rebase).await;
         if let Some(replay) = rebase
             .find_merge(&rebase_context, &request, MergeRoute::Replay)
@@ -1197,4 +1214,60 @@ async fn a_split_hint_through_a_piece_with_no_operation_is_admitted() {
             assert_eq!(split_at_seq, None, "{max_bytes}: {error:?}");
         }
     }
+}
+
+/// Checks that a replay through an earlier sequence of the fork needs the
+/// subject's `history` at the fork's head on a file whose revision it takes,
+/// when a later commit of the fork replaced that revision, as a merge does.
+/// The fork grants `prn_team` `read` on its root, writes `/docs/a.txt`, and
+/// writes it again. A replay that reads the fork as `prn_team` through the
+/// first write is refused, and commits once the fork also grants `history`.
+#[tokio::test]
+async fn a_replay_of_a_revision_that_the_fork_later_replaced_needs_history() {
+    let team = PrincipalId::parse("prn_team").expect("principal");
+    let grant = |rights: &[AccessRight]| {
+        AccessGrants::new(
+            [(
+                team.clone(),
+                AccessRights::from_iter(rights.iter().copied()),
+            )]
+            .into(),
+        )
+        .expect("grants")
+    };
+    let family = Family::new().await;
+    family
+        .fixture(&family.fork)
+        .set_root_access(grant(&[AccessRight::Read]))
+        .await
+        .expect("grant read in the fork");
+    let taken = family.write(&family.fork, "/docs/a.txt", b"taken").await;
+    family.write(&family.fork, "/docs/a.txt", b"later").await;
+    family.create_rebase().await;
+    let subject = Subject {
+        principals: PrincipalSet::new([team.clone()].into()).expect("principals"),
+    };
+
+    let file = family.inode(&family.fork, "/docs/a.txt").await;
+    let Err(error) = family
+        .replay_as("refused", Some(taken.committed_seq), Some(&subject))
+        .await
+    else {
+        panic!("the subject has no history on the replaced revision");
+    };
+    assert_matches!(error, CoreError::Forbidden { inode_id } if inode_id == file);
+
+    family
+        .fixture(&family.fork)
+        .set_root_access(grant(&[AccessRight::Read, AccessRight::History]))
+        .await
+        .expect("grant history in the fork");
+    family
+        .replay_as("granted", Some(taken.committed_seq), Some(&subject))
+        .await
+        .unwrap_or_else(|error| panic!("the replay with history: {error:?}"));
+    assert_eq!(
+        family.bytes(&family.rebase, "/docs/a.txt").await.as_deref(),
+        Some(&b"taken"[..])
+    );
 }
