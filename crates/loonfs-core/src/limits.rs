@@ -113,7 +113,9 @@ pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
 ///
 /// The limit bounds less than the cache spends on a load, in three ways. The
 /// load checks it after each step of inodes, so it can pass it by the blocks
-/// of one step (see `INODES_PER_LOAD_STEP` in the metadata view). It counts
+/// of one step: at most two blocks for each inode, family, view, and run
+/// that the family's lookup reads (see `INODES_PER_LOAD_STEP` in the
+/// metadata view). It counts
 /// each block's decoded bytes as the segment's index gives them, which is
 /// less than the cache charges for the decoded block. And it doesn't count
 /// the other data blocks of a segment small enough to be fetched whole,

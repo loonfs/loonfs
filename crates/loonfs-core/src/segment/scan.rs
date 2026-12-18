@@ -27,7 +27,7 @@ use loonfs_types::format::manifest::{
     MetadataRow, MetadataRowFamily, MetadataSegmentRef, NamespaceManifestEnvelope,
 };
 use loonfs_types::format::segment_blocks::string_prefix_upper_bound;
-use loonfs_types::format::segment_blocks::{DecodedDataBlock, SegmentFilter, SegmentIndexEntry};
+use loonfs_types::format::segment_blocks::{DecodedDataBlock, SegmentIndexEntry};
 use loonfs_types::CommitSeq;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -237,10 +237,7 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
 
     /// Returns `result`, a load of these segments, with its error replaced as
     /// [`SegmentKeeper::load_error`] replaces it.
-    pub(super) async fn kept<T>(
-        &self,
-        result: Result<T, ManifestLoadError>,
-    ) -> crate::error::Result<T> {
+    async fn kept<T>(&self, result: Result<T, ManifestLoadError>) -> crate::error::Result<T> {
         match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self
@@ -470,18 +467,25 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         self.scan_runs.iter().all(|run| run.run_seq <= visible_seq)
     }
 
-    /// Whether a lookup should touch a segment whose bloom filter is
-    /// `filter` at all: false only when the filter proves the probe key
-    /// absent. A skipped segment costs one tiny cached filter read instead of
-    /// index and data fetches.
-    fn segment_filter_admits(&self, filter: &SegmentFilter, filter_probe: &str) -> bool {
+    /// Whether a lookup should touch this segment at all: false only when
+    /// the segment's bloom filter proves the probe key absent. A skipped
+    /// segment costs one tiny cached filter read instead of index and data
+    /// fetches.
+    async fn segment_filter_admits(
+        &self,
+        descriptor: &MetadataSegmentRef,
+        filter_probe: &str,
+    ) -> Result<bool, ManifestLoadError> {
+        let filter =
+            load_segment_filter(self.store, self.segment_cache, &self.block_memo, descriptor)
+                .await?;
         if filter.may_contain(filter_probe) {
-            return true;
+            return Ok(true);
         }
         if let Some(cache) = self.segment_cache {
             cache.record_filter_skip();
         }
-        false
+        Ok(false)
     }
 
     /// Counts a segment whose filter admitted the probe but whose rows had
@@ -744,29 +748,18 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         descriptors: &[ScanDescriptor<'_>],
         filter_probe: &str,
     ) -> crate::error::Result<Vec<bool>> {
-        Ok(self
-            .segment_filters(descriptors)
-            .await?
-            .iter()
-            .map(|filter| self.segment_filter_admits(filter, filter_probe))
-            .collect())
-    }
-
-    /// Loads the bloom filter of each descriptor, in order, with up to
-    /// [`STORE_READS_IN_FLIGHT`] loads in flight.
-    pub(super) async fn segment_filters(
-        &self,
-        descriptors: &[ScanDescriptor<'_>],
-    ) -> crate::error::Result<Vec<Arc<SegmentFilter>>> {
-        let filters = stream::iter(0..descriptors.len())
+        let admissions = stream::iter(0..descriptors.len())
             .map(|index| {
-                let descriptor = descriptors[index].descriptor;
-                load_segment_filter(self.store, self.segment_cache, &self.block_memo, descriptor)
+                let descriptor = descriptors[index];
+                async move {
+                    self.segment_filter_admits(descriptor.descriptor, filter_probe)
+                        .await
+                }
             })
             .buffered(STORE_READS_IN_FLIGHT)
             .try_collect()
             .await;
-        self.kept(filters).await
+        self.kept(admissions).await
     }
 }
 

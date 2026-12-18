@@ -8,6 +8,7 @@
 
 use super::classify::Classifier;
 use super::operations::{BindingChange, Skip};
+use super::state::LoadedSteps;
 use crate::error::{CoreError, Result};
 use crate::metadata::AncestorWalk;
 use loonfs_objectstore::ObjectStore;
@@ -66,21 +67,27 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
             holders: HashMap::new(),
             depends_on: HashMap::new(),
         };
-        for index in 0..self.plans.len() {
-            let inode_id = self.plans[index].inode_id;
-            let mut directories = Vec::new();
-            match self.check_plan(&rebound, index, &mut directories).await? {
-                Ok(None) => {}
-                Ok(Some(holder)) => {
-                    targets.holders.insert(inode_id, holder);
+        // The plans are in inode ID order, and the checks don't add or drop
+        // any.
+        let mut steps = LoadedSteps::new(self.plans.iter().map(|plan| plan.inode_id).collect());
+        let mut index = 0;
+        while let Some(step) = steps.next(&[&self.target]).await {
+            for &inode_id in step {
+                let mut directories = Vec::new();
+                match self.check_plan(&rebound, index, &mut directories).await? {
+                    Ok(None) => {}
+                    Ok(Some(holder)) => {
+                        targets.holders.insert(inode_id, holder);
+                    }
+                    Err((kind, target)) => {
+                        let skip = self.plans[index].skip();
+                        self.target_conflict(inode_id, skip, kind, target).await?;
+                    }
                 }
-                Err((kind, target)) => {
-                    let skip = self.plans[index].skip();
-                    self.target_conflict(inode_id, skip, kind, target).await?;
+                if !directories.is_empty() {
+                    targets.depends_on.insert(inode_id, directories);
                 }
-            }
-            if !directories.is_empty() {
-                targets.depends_on.insert(inode_id, directories);
+                index += 1;
             }
         }
         self.block_takers(&targets.holders).await?;

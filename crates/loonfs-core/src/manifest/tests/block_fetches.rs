@@ -957,6 +957,61 @@ async fn a_key_load_reads_the_runs_that_the_lookups_read() {
     }
 }
 
+/// Checks that a load of a prefix whose rows continue from one segment of a
+/// run into the next chooses blocks only in the segment where the rows
+/// start, where a lookup starts reading: the block where the prefix starts
+/// and the next one. The rows in the next segment are the lookup's to fetch.
+#[tokio::test]
+async fn a_key_load_chooses_blocks_only_in_the_segment_where_a_prefix_starts() {
+    use loonfs_types::format::manifest::lookup_keys;
+
+    let family = ApiMetadataRowFamily::DirentryBindingsByChild;
+    let temp = tempdir().expect("tempdir");
+    let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
+    // One child's binding history, long enough to fill two segments.
+    let child = InodeId(u128::from(7_u64));
+    let mut history = rows(0, 8_192, 1);
+    for row in &mut history {
+        let MetadataRow::DirentryBinding(binding) = row else {
+            panic!("the fixture has binding rows only");
+        };
+        binding.child_inode_id = child;
+    }
+    history.sort_by_key(|row| row.row_key_for_family(family));
+    let (first_half, second_half) = history.split_at(history.len() / 2);
+    let (first, first_index) = family_segment(&store, family, first_half, 12 * 1024).await;
+    let (second, _) = family_segment(&store, family, second_half, 12 * 1024).await;
+    let runs = vec![MetadataRunManifest {
+        run_no: RunNo(1),
+        run_seq: CommitSeq(1),
+        tier: RunTier::Delta,
+        segments: vec![MetadataFamilySegments {
+            family,
+            segments: vec![first.clone(), second.clone()],
+        }],
+    }];
+    let cache = MetadataSegmentCache::unshared(usize::MAX);
+    let view = scan::VerifiedMetadataSegments::from_runs(&store, &cache, runs);
+    let key = LookupKey::prefix(
+        lookup_keys::direntry_child_prefix(child),
+        lookup_keys::direntry_child_probe(child),
+    );
+    store.reset();
+    let mut load = KeyBlockLoad::default();
+    load.add(
+        view.choose_key_blocks(family, &[key], RunsRead::EveryAdmitted)
+            .await
+            .expect("choose the blocks of the key"),
+    );
+    load.finish(&view).await.expect("load the chosen blocks");
+    let gets = store.take_gets();
+    assert_eq!(
+        data_ranges(&gets, &first),
+        vec![stored_range(&first_index, 0..2)]
+    );
+    assert_eq!(data_ranges(&gets, &second), Vec::new());
+}
+
 /// Checks that a load without a block cache fetches nothing, because
 /// nothing could keep the blocks for the lookups.
 #[tokio::test]
@@ -1025,7 +1080,7 @@ async fn inode_rows_segment(
 /// view whose manifest has none of the rows loads with it.
 async fn check_inode_rows_load_steps(with_empty_view: bool) {
     use crate::limits::MAX_KEY_LOAD_DECODED_BYTES;
-    use crate::metadata::{InodeRowFamily, MetadataView, INODES_PER_LOAD_STEP};
+    use crate::metadata::{InodeRowFamily, MetadataView, INODES_EXAMINED, INODES_PER_LOAD_STEP};
 
     let temp = tempdir().expect("tempdir");
     let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
@@ -1062,6 +1117,7 @@ async fn check_inode_rows_load_steps(with_empty_view: bool) {
     if with_empty_view {
         views.push(MetadataView::over_manifest_segments(&empty, CommitSeq(1)));
     }
+    INODES_EXAMINED.with(|examined| examined.set(0));
     for (start, blocks) in [(0, 0..covered), (covered, covered..all)] {
         store.reset();
         assert_eq!(
@@ -1083,6 +1139,11 @@ async fn check_inode_rows_load_steps(with_empty_view: bool) {
             "the GETs cover blocks {blocks:?} once: {gets:?}"
         );
     }
+    assert_eq!(
+        INODES_EXAMINED.with(std::cell::Cell::get),
+        views.len() * all,
+        "each view examined each inode once"
+    );
 }
 
 /// Checks that a load of many inodes' rows stops after the step that takes
@@ -1094,8 +1155,8 @@ async fn an_inode_rows_load_stops_after_the_step_that_reaches_its_decoded_limit(
 
 /// Checks that a view that has none of the inodes' rows, as the target of a
 /// merge has none of the inodes that the fork created, doesn't change where
-/// a load stops: the load covers every inode that it examined, so a caller's
-/// loads examine each inode once.
+/// a load stops: the load covers every inode that it examined, so two loads
+/// that cover all the inodes examine each inode once in each view.
 #[tokio::test]
 async fn a_view_without_the_inodes_rows_doesnt_change_where_a_load_stops() {
     check_inode_rows_load_steps(true).await;

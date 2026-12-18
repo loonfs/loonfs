@@ -10,6 +10,7 @@ use super::view_session::{LeafRevisionPreload, MetadataViewSession};
 use super::visibility::{self, MetadataVisibilityReads, VisiblePathWalk};
 use crate::error::{CoreError, Result};
 use crate::heap_bytes::HeapBytes;
+use crate::manifest::error::ManifestLoadError;
 use crate::metadata::{
     AccessRevisionRecord, CommitReceiptRecord, ContentLayoutRecord, DirentryBindingRecord,
     InodeRecord, MetadataState, ResolvedVisiblePath, SubtreeTombstoneRecord,
@@ -25,9 +26,11 @@ use loonfs_types::format::manifest::{
 use loonfs_types::format::segment_blocks::string_prefix_upper_bound;
 use loonfs_types::format::wal::WalCommitPayload;
 use loonfs_types::{AbsolutePath, CommitId, CommitSeq, InodeId, NameKey, NamespaceId};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub(crate) struct MetadataSourceStack<'a, 'store, S: ObjectStore + ?Sized> {
@@ -60,16 +63,17 @@ enum LoadedRowsUse<'a> {
 /// A load checks its limit after each step, so it can pass the limit by the
 /// blocks of one step. A step chooses, for each of its inodes, in each view
 /// and each family, at most two blocks in each run that the family's lookup
-/// rule reads: the block where the inode's key falls, and the next one when
-/// the key's rows can continue past it. So a step is small: 16 inodes whose
+/// rule reads: the block where the inode's key falls, in the segment where
+/// its rows start, and the next block of that segment when the key's rows
+/// can continue past it. So a step is small: 16 inodes whose
 /// rows are each in a block of their own in six families choose 96 blocks in
 /// one run of one view, about 6 MiB at the 64 KiB data-block target, while
 /// 64 such inodes would choose 24 MiB. A view whose lookups read every run
 /// can choose that much again in each run. Each step finds its filters and
 /// indexes in the read's memo after the first step that reads them, so small
 /// steps cost little: in a warm plan of a merge of 4,000 scattered files, the
-/// loads in four views took about 16% of the plan, and the plan was about 8%
-/// faster than with lookups that each read ahead.
+/// loads in four views took about 12% of the plan, and the plan was about
+/// 12% faster than with lookups that each read ahead.
 pub(crate) const INODES_PER_LOAD_STEP: usize = 16;
 
 /// A row family whose keys start with an inode ID, so the rows of inodes in
@@ -652,10 +656,12 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// WAL tail has, because a lookup of that row doesn't read the manifest.
     ///
     /// The load only saves the lookups their GETs, so it doesn't fail: at
-    /// the first error it stops choosing and fetching, and returns the
-    /// inodes it covered so far. A lookup that needs a block that the load
-    /// didn't fetch reads the block itself, and returns the error of that
-    /// read.
+    /// its first error it returns the inodes of the steps it examined
+    /// without fetching the blocks that it chose. A lookup that needs a
+    /// block that the load didn't fetch reads the block itself, and returns
+    /// the error of that read. The load's own errors don't go through the
+    /// read's segment keeper, so they can't change what a lookup's error
+    /// turns into.
     pub(crate) async fn load_inode_rows(
         views: &[Self],
         inode_ids: &[InodeId],
@@ -672,12 +678,16 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         let mut loads: Vec<KeyBlockLoad<'a>> =
             views.iter().map(|_| KeyBlockLoad::default()).collect();
         let mut covered = 0;
-        'steps: for step in inode_ids.chunks(INODES_PER_LOAD_STEP) {
+        for step in inode_ids.chunks(INODES_PER_LOAD_STEP) {
             covered += step.len();
+            let keys: Vec<Vec<LookupKey>> = families
+                .iter()
+                .map(|family| step.iter().map(|&id| family.lookup_key(id)).collect())
+                .collect();
             for (view, load) in views.iter().zip(&mut loads) {
-                if let Err(error) = view.choose_inode_rows(step, families, load).await {
-                    tracing::debug!(%error, "a load of inode rows stopped");
-                    break 'steps;
+                if let Err(error) = view.choose_inode_rows(step, families, &keys, load).await {
+                    log_dropped_load_error(&error);
+                    return covered;
                 }
             }
             if loads.iter().map(KeyBlockLoad::decoded_bytes).sum::<usize>() >= limit {
@@ -686,7 +696,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         }
         for (view, load) in views.iter().zip(loads) {
             if let Err(error) = load.finish(view.manifest_segments()).await {
-                tracing::debug!(%error, "a load of inode rows stopped");
+                log_dropped_load_error(&error);
                 break;
             }
         }
@@ -695,32 +705,41 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
 
     /// Adds the blocks that this view's lookups of the rows of `step`, sorted,
     /// in `families` read to `load`, with the families' blocks chosen
-    /// together.
+    /// together. `keys` has the lookup key of each inode of `step` in each
+    /// family. The view leaves out the key of an inode row that its overlay,
+    /// durable cache, or WAL tail has, because a lookup of that row doesn't
+    /// read the manifest.
     async fn choose_inode_rows(
         &self,
         step: &[InodeId],
         families: &[InodeRowFamily],
+        keys: &[Vec<LookupKey>],
         load: &mut KeyBlockLoad<'a>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), ManifestLoadError> {
+        #[cfg(test)]
+        INODES_EXAMINED.with(|examined| examined.set(examined.get() + step.len()));
         let segments = self.manifest_segments();
         let prefix_runs = if segments.every_row_is_visible_at(self.visible_seq) {
             RunsRead::NewestAdmitted
         } else {
             RunsRead::EveryAdmitted
         };
-        let choices = families.iter().map(|&family| {
-            let keys: Vec<LookupKey> = step
-                .iter()
-                .filter(|&&inode_id| {
-                    family != InodeRowFamily::Inodes
-                        || (self.overlay_or_cached_inode(inode_id).is_none()
-                            && self.tail_inode(inode_id).is_none())
-                })
-                .map(|&inode_id| family.lookup_key(inode_id))
-                .collect();
-            let runs = match family {
-                InodeRowFamily::Inodes => RunsRead::EveryAdmitted,
-                _ => prefix_runs,
+        let choices = families.iter().zip(keys).map(|(&family, keys)| {
+            let (keys, runs) = match family {
+                InodeRowFamily::Inodes => (
+                    Cow::Owned(
+                        step.iter()
+                            .zip(keys)
+                            .filter(|&(&inode_id, _)| {
+                                self.overlay_or_cached_inode(inode_id).is_none()
+                                    && self.tail_inode(inode_id).is_none()
+                            })
+                            .map(|(_, key)| key.clone())
+                            .collect::<Vec<_>>(),
+                    ),
+                    RunsRead::EveryAdmitted,
+                ),
+                _ => (Cow::Borrowed(keys.as_slice()), prefix_runs),
             };
             async move {
                 segments
@@ -975,4 +994,27 @@ pub(crate) fn newest<T, K: Ord>(
     key: impl Fn(&T) -> K,
 ) -> Option<T> {
     row.into_iter().chain(manifest).max_by_key(key)
+}
+
+/// Whether a load of inode rows has logged a dropped error at warn level.
+static LOAD_ERROR_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Logs an error that a load of inode rows dropped: the first at warn level,
+/// and later ones at debug.
+fn log_dropped_load_error(error: &ManifestLoadError) {
+    if LOAD_ERROR_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::debug!(%error, "a load of inode rows stopped");
+    } else {
+        tracing::warn!(
+            %error,
+            "a load of inode rows stopped, and later stops are logged at debug"
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The inodes that loads of inode rows on this thread examined, once for
+    /// each view, for a test that checks that loads examine each inode once.
+    pub(crate) static INODES_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

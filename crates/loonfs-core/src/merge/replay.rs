@@ -409,28 +409,32 @@ impl<'v, S: ObjectStore + ?Sized> Classifier<'v, S> {
             .filter(|inode_id| !examined.contains(*inode_id))
             .copied()
             .collect();
-        for inode_id in skipped {
-            examined.insert(inode_id);
-            let Some(dependency) = self
-                .source
-                .state(inode_id)
-                .await?
-                .and_then(|state| state.conflict_version())
-            else {
-                continue;
-            };
-            let mut walk = AncestorWalk::new(inode_id);
-            while let Some(ancestor) = walk.next(self.target.session()).await? {
-                if deleted_directories.contains(&ancestor) && !self.skipped.contains_key(&ancestor)
-                {
-                    self.target_conflict(
-                        ancestor,
-                        Skip::Whole,
-                        MergeConflictKind::Dependency,
-                        Some(dependency.clone()),
-                    )
-                    .await?;
-                    recorded += 1;
+        let mut steps = LoadedSteps::new(skipped.into_iter().collect());
+        while let Some(step) = steps.next(&[&self.source]).await {
+            for &inode_id in step {
+                examined.insert(inode_id);
+                let Some(dependency) = self
+                    .source
+                    .state(inode_id)
+                    .await?
+                    .and_then(|state| state.conflict_version())
+                else {
+                    continue;
+                };
+                let mut walk = AncestorWalk::new(inode_id);
+                while let Some(ancestor) = walk.next(self.target.session()).await? {
+                    if deleted_directories.contains(&ancestor)
+                        && !self.skipped.contains_key(&ancestor)
+                    {
+                        self.target_conflict(
+                            ancestor,
+                            Skip::Whole,
+                            MergeConflictKind::Dependency,
+                            Some(dependency.clone()),
+                        )
+                        .await?;
+                        recorded += 1;
+                    }
                 }
             }
         }

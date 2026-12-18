@@ -2,9 +2,8 @@
 //! the lookups of those keys run one after another.
 
 use super::data_block_load::load_data_blocks_into_cache;
-use super::index_block_load::load_segment_index;
+use super::index_block_load::{load_segment_filter, load_segment_index};
 use super::scan::{manifest_segment_for_family, segments_in_key_range, VerifiedMetadataSegments};
-use super::scan_load::ScanDescriptor;
 use crate::in_flight::STORE_READS_IN_FLIGHT;
 use crate::limits::MAX_KEY_LOAD_DECODED_BYTES;
 use crate::manifest::error::ManifestLoadError;
@@ -132,7 +131,7 @@ impl<'a> KeyBlockLoad<'a> {
     pub(crate) async fn finish<S: ObjectStore + ?Sized>(
         self,
         segments: &VerifiedMetadataSegments<'_, S>,
-    ) -> crate::error::Result<()> {
+    ) -> Result<(), ManifestLoadError> {
         let Some(segment_cache) = segments.segment_cache else {
             return Ok(());
         };
@@ -148,8 +147,7 @@ impl<'a> KeyBlockLoad<'a> {
                 (segment.descriptor, blocks)
             })
             .collect();
-        let loaded = load_data_blocks_into_cache(segments.store, segment_cache, chosen).await;
-        segments.kept(loaded).await
+        load_data_blocks_into_cache(segments.store, segment_cache, chosen).await
     }
 }
 
@@ -166,51 +164,69 @@ impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
     }
 
     /// Returns the data blocks that lookups of `keys`, sorted, in `family`
-    /// read, without fetching a data block, for a [`KeyBlockLoad`].
+    /// read first, without fetching a data block, for a [`KeyBlockLoad`].
     ///
-    /// The function loads the filters of the segments whose key range meets
-    /// a key, with up to [`STORE_READS_IN_FLIGHT`] loads in flight, and tests
-    /// every key against them before it chooses any block. It then loads the
-    /// indexes of the admitted segments, again with up to
-    /// [`STORE_READS_IN_FLIGHT`] in flight. These limits are the call's own:
-    /// they don't count the GETs of another family's call or of
-    /// [`KeyBlockLoad::finish`]. In each segment
+    /// A lookup reads a key's rows forward from the key's lower bound, so in
+    /// each run, the function considers only the segment where the key's
+    /// rows start: the first segment whose key range meets the key's. It
+    /// loads the filters of those segments, with up to
+    /// [`STORE_READS_IN_FLIGHT`] loads in flight, and tests every key against
+    /// them before it chooses any block. It then loads the indexes of the
+    /// admitted segments, again with up to [`STORE_READS_IN_FLIGHT`] in
+    /// flight. These limits are the call's own: they don't count the GETs of
+    /// another family's call or of [`KeyBlockLoad::finish`]. In each segment
     /// that `runs` reads for a key and whose filter admits the key, the
     /// key's block is the one where the key's lower bound falls in the
-    /// segment's index, and the block after it too when the key's rows can
-    /// continue past that block's last row. A lookup that needs a block that
-    /// isn't chosen (for example, the rows of a key that its filter admitted
-    /// by a false positive) fetches it itself. Without a block cache, nothing
-    /// can keep the blocks for the lookups, so the function chooses none.
+    /// segment's index, and the next block of that segment too when the
+    /// key's rows can continue past that block's last row. So a key chooses
+    /// at most two blocks in each run that `runs` reads. A lookup that needs
+    /// a block that isn't chosen (for example, the rows of a key that
+    /// continue into the run's next segment, or of a key that its filter
+    /// admitted by a false positive) fetches it itself. Without a block
+    /// cache, nothing can keep the blocks for the lookups, so the function
+    /// chooses none.
+    ///
+    /// The load's errors are dropped, so they're returned as they are,
+    /// without the checks of the read's segment keeper that a lookup's
+    /// errors go through.
     pub(crate) async fn choose_key_blocks(
         &self,
         family: MetadataRowFamily,
         keys: &[LookupKey],
         runs: RunsRead,
-    ) -> crate::error::Result<Vec<ChosenSegmentBlocks<'_>>> {
+    ) -> Result<Vec<ChosenSegmentBlocks<'_>>, ManifestLoadError> {
         let Some(segment_cache) = self.segment_cache else {
             return Ok(Vec::new());
         };
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let (candidates, key_candidates) = self.key_candidates(family, keys).await?;
-        let filters = self.segment_filters(&candidates).await?;
+        let (candidates, key_candidates) = self.key_candidates(family, keys)?;
+        // The closures take an index, not a descriptor, because the compiler
+        // can't prove that a caller's boxed future is `Send` when the
+        // closure's argument has a lifetime.
+        let filters: Vec<_> = stream::iter(0..candidates.len())
+            .map(|candidate| {
+                load_segment_filter(
+                    self.store,
+                    Some(segment_cache),
+                    &self.block_memo,
+                    candidates[candidate],
+                )
+            })
+            .buffered(STORE_READS_IN_FLIGHT)
+            .try_collect()
+            .await?;
         let mut chosen: Vec<Option<BTreeSet<usize>>> = vec![None; candidates.len()];
         let mut key_segments = Vec::with_capacity(keys.len());
         for (key, runs_candidates) in keys.iter().zip(&key_candidates) {
-            let mut admitted = runs_candidates.iter().map(|run_candidates| {
-                run_candidates
-                    .iter()
-                    .copied()
-                    .filter(|&candidate| filters[candidate].may_contain(&key.filter_probe))
-                    .collect::<Vec<_>>()
-            });
-            let segments = match runs {
-                RunsRead::NewestAdmitted => admitted
-                    .find(|run_admitted| !run_admitted.is_empty())
-                    .unwrap_or_default(),
-                RunsRead::EveryAdmitted => admitted.flatten().collect(),
+            let mut admitted = runs_candidates
+                .iter()
+                .copied()
+                .filter(|&candidate| filters[candidate].may_contain(&key.filter_probe));
+            let segments: Vec<usize> = match runs {
+                RunsRead::NewestAdmitted => admitted.next().into_iter().collect(),
+                RunsRead::EveryAdmitted => admitted.collect(),
             };
             for &candidate in &segments {
                 chosen[candidate].get_or_insert_with(BTreeSet::new);
@@ -220,9 +236,9 @@ impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
         let needed: Vec<usize> = (0..candidates.len())
             .filter(|&candidate| chosen[candidate].is_some())
             .collect();
-        let loaded = stream::iter(needed)
+        let indexes: HashMap<usize, Arc<Vec<SegmentIndexEntry>>> = stream::iter(needed)
             .map(|candidate| {
-                let descriptor = candidates[candidate].descriptor;
+                let descriptor = candidates[candidate];
                 async move {
                     let index = load_segment_index(
                         self.store,
@@ -235,10 +251,8 @@ impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
                 }
             })
             .buffer_unordered(STORE_READS_IN_FLIGHT)
-            .try_collect::<Vec<_>>()
-            .await;
-        let indexes: HashMap<usize, Arc<Vec<SegmentIndexEntry>>> =
-            self.kept(loaded).await?.into_iter().collect();
+            .try_collect()
+            .await?;
         for (key, segments) in keys.iter().zip(&key_segments) {
             for &candidate in segments {
                 let blocks = chosen[candidate]
@@ -253,7 +267,7 @@ impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
             .filter_map(|(candidate, blocks)| {
                 let blocks = blocks?;
                 Some(ChosenSegmentBlocks {
-                    descriptor: candidates[candidate].descriptor,
+                    descriptor: candidates[candidate],
                     index: Arc::clone(&indexes[&candidate]),
                     blocks,
                 })
@@ -261,46 +275,41 @@ impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
             .collect())
     }
 
-    /// Returns the segments of `family` whose key range meets a key of
-    /// `keys`, and for each key, the positions of its segments in that list,
-    /// for each run in the order of `scan_runs`, newest first.
+    /// Returns the segments of `family` where the rows of a key of `keys`
+    /// start in some run, and for each key, the positions in that list of
+    /// its segment in each run that has one, newest run first.
     #[allow(
         clippy::type_complexity,
-        reason = "the candidates and each key's candidates in each run are returned together"
+        reason = "the candidates and each key's candidates are returned together"
     )]
-    async fn key_candidates(
+    fn key_candidates(
         &self,
         family: MetadataRowFamily,
         keys: &[LookupKey],
-    ) -> crate::error::Result<(Vec<ScanDescriptor<'_>>, Vec<Vec<Vec<usize>>>)> {
-        let mut candidates: Vec<ScanDescriptor<'_>> = Vec::new();
+    ) -> Result<(Vec<&MetadataSegmentRef>, Vec<Vec<usize>>), ManifestLoadError> {
+        let mut candidates: Vec<&MetadataSegmentRef> = Vec::new();
         let mut key_candidates = vec![Vec::with_capacity(self.scan_runs.len()); keys.len()];
         for run in self.scan_runs.iter() {
             let family_segments =
-                manifest_segment_for_family(&self.manifest_object_key, &run.segments, family);
-            let family_segments = self.kept(family_segments).await?;
-            // The keys are sorted, so a segment that two keys meet is the
-            // last one that the run added.
+                manifest_segment_for_family(&self.manifest_object_key, &run.segments, family)?;
             let run_start = candidates.len();
             for (key, runs_candidates) in keys.iter().zip(&mut key_candidates) {
-                let mut run_candidates = Vec::new();
-                for descriptor in segments_in_key_range(
+                let Some(descriptor) = segments_in_key_range(
                     &family_segments.segments,
                     &key.lower_bound,
                     key.upper_bound.as_deref(),
-                ) {
-                    let added = candidates.len() > run_start
-                        && std::ptr::eq(candidates[candidates.len() - 1].descriptor, descriptor);
-                    if !added {
-                        candidates.push(ScanDescriptor {
-                            descriptor,
-                            max_seq: run.run_seq,
-                        });
-                    }
-                    let position = candidates.len() - 1;
-                    run_candidates.push(position);
+                )
+                .first() else {
+                    continue;
+                };
+                // The keys are sorted, so a segment that two keys start in is
+                // the last one that the run added.
+                let added = candidates.len() > run_start
+                    && std::ptr::eq(candidates[candidates.len() - 1], descriptor);
+                if !added {
+                    candidates.push(descriptor);
                 }
-                runs_candidates.push(run_candidates);
+                runs_candidates.push(candidates.len() - 1);
             }
         }
         Ok((candidates, key_candidates))

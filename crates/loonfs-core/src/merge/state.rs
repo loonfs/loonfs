@@ -145,9 +145,9 @@ pub(super) struct StateReader<'a, 'store, S: ObjectStore + ?Sized> {
 /// [`StateReader::state`] reads by inode ID for those inodes, in every
 /// reader that the walk reads them through (see
 /// [`MetadataView::load_inode_rows`]), and returns the inodes that the load
-/// covered. The rows of the inodes' ancestors, whose IDs the lookups find as
-/// they run, aren't loaded, so each lookup of an ancestor's row fetches its
-/// block when it runs.
+/// covered. It covers the reads of the listed inodes' own rows by their IDs;
+/// a read of an inode that the walk finds as it runs (an ancestor, a name's
+/// holder, a dependency's directory) fetches its own block when it runs.
 pub(super) struct LoadedSteps {
     inode_ids: Vec<InodeId>,
     start: usize,
