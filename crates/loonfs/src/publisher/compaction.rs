@@ -154,9 +154,11 @@ impl NamespacePublisher {
     /// The unit waits for the lock before it plans, so two units of the
     /// namespace in this runtime never plan from the same manifest, and no
     /// commit waits for a unit, and a fold waits for one only while the
-    /// unit publishes. Under the lock, [`Self::find_outcome_before_unit`]
-    /// checks whether a unit is due. The unit waits for a
-    /// compaction permit from the runtime's execution budget, and
+    /// unit's install keeps the lane, which includes the install's wait for
+    /// a commit unit's WAL put. Under the lock,
+    /// [`Self::find_outcome_before_unit`] checks whether a unit is due. The
+    /// unit waits for a compaction permit from the runtime's execution
+    /// budget, and
     /// `cancellation` ends either wait or stops the build at its next block.
     /// The build plans from the manifest of the session's position (see
     /// [`Self::writer_position`]), and writes its output outside the session's
@@ -169,9 +171,10 @@ impl NamespacePublisher {
     /// [`Self::install_verified`]). A unit's refusal isn't confirmed by the
     /// session's check, because the loop that runs the unit returns only how
     /// many units published.
-    /// `cancellation` ends those HEADs and the wait for the lane too, so a
-    /// unit cancelled before its turn returns `Cancelled` without waiting for
-    /// a slow store or for the session's other publications. In its turn,
+    /// `cancellation` ends those HEADs and the waits for the lane and the
+    /// engine too, so a unit cancelled before its turn returns `Cancelled`
+    /// without waiting for a slow store, for the session's other
+    /// publications or for a commit unit. In its turn,
     /// the install checks `cancellation` once more before it publishes, and
     /// a publication that has started runs to its end.
     pub(super) async fn compact_once(
