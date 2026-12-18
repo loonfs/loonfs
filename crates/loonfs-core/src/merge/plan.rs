@@ -238,9 +238,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             .map(|first| (u64_from_usize(classifier.conflicted.len()), first));
         // A replay commit leaves out the plans that it skips, and each
         // proof goes with a content reference that an operation writes. A
-        // merge with a conflict is refused, so it writes no content, and the
-        // size check below counts its layouts by the classification's upper
-        // bounds on their extent counts instead of by the proofs.
+        // merge with a conflict is refused, so its plan writes none of the
+        // fork's pending pieces, and the size check below counts its layouts
+        // by the classification's upper bounds on their extent counts instead
+        // of by the proofs.
         let submitted = first_conflict.is_none() || classifier.replay.is_some();
         let unwritten_layout_bytes = if submitted {
             0
