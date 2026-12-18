@@ -132,7 +132,7 @@ LoonFS authorizes a commit's operations in request order, against the tentative 
 
 Trash and grep pages can be shorter than their limit and still include a cursor. A short page reveals that hidden entries exist. (Grep's candidate budget already reveals the same information.)
 
-A presigned download URL stays valid for its whole lifetime after it's issued, and a stream that's in progress can't be retracted. Both are stated limits of the design.
+A presigned download URL can't be revoked after it's issued (it works until it expires, unless its object is deleted first, as [Publication and collection timing](../specs/format.md#c1-publication-and-collection-timing) describes), and a stream that's in progress can't be retracted. Both are stated limits of the design.
 
 ## Moves and relocation
 
