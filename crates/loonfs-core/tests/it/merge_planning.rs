@@ -2492,3 +2492,135 @@ async fn a_namespace_that_isnt_a_fork_of_main_is_refused() {
         }
     );
 }
+
+/// A store over the family's directory that records the metadata segment
+/// reads of one namespace's engine and the most of them in flight at once.
+type WatchedStore = loonfs_test_support::stores::ConcurrencyWatchStore<
+    loonfs_test_support::stores::RecordingStore<LocalFsStore>,
+>;
+
+/// Checks that a merge of files spread over the inode ID range, planned on
+/// cold caches, keeps several segment reads in flight while it classifies the
+/// inodes, fetches no segment byte twice for one engine, and sends no more
+/// GETs of data blocks than a plan whose lookups read ahead one after
+/// another, which sends 28. The files are created between commits of many
+/// directories, so their rows are spread over the blocks of each family.
+#[tokio::test]
+async fn a_merge_loads_the_rows_of_its_inodes_together() {
+    use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
+    use std::collections::BTreeMap;
+    const COMMITS: usize = 8;
+    const DIRECTORIES_PER_COMMIT: usize = 4_000;
+    const FILES_PER_COMMIT: usize = 32;
+
+    let family = Family::empty(None);
+    family.main().create().await.expect("create main");
+    let mut files = Vec::new();
+    for commit in 0..COMMITS {
+        let directories = (0..DIRECTORIES_PER_COMMIT)
+            .map(|index| create_directory(&format!("/c{commit}/d{index}")))
+            .collect();
+        family
+            .commit_all(&family.main, directories)
+            .await
+            .expect("create directories");
+        let paths: Vec<String> = (0..FILES_PER_COMMIT)
+            .map(|index| format!("/c{commit}/f{index}.txt"))
+            .collect();
+        family
+            .main()
+            .write_files_bytes(&paths, b"main")
+            .await
+            .expect("create files");
+        files.extend(paths);
+    }
+    family.main().folded_manifest().await.expect("fold main");
+    family.fork_main().await;
+    family
+        .fork()
+        .write_files_bytes(&files, b"fork")
+        .await
+        .expect("rewrite in the fork");
+    family
+        .fork()
+        .folded_manifest()
+        .await
+        .expect("fold the fork");
+
+    // Each segment's data blocks end where its filter and index blocks
+    // start.
+    let mut data_ends = BTreeMap::new();
+    for namespace_id in [&family.main, &family.fork] {
+        let manifest = loonfs_core::test_support::namespace_store(&family.store, namespace_id)
+            .load_current_manifest()
+            .await
+            .expect("load the manifest");
+        for segment in manifest.payload().runs.iter().flat_map(|run| &run.segments) {
+            data_ends.insert(
+                loonfs_objectstore::keys::metadata_segment_object_key(segment),
+                segment.index_block.offset.min(segment.filter_block.offset),
+            );
+        }
+    }
+    let watched = || -> WatchedStore {
+        WatchedStore::new(
+            RecordingStore::metadata_segments(
+                LocalFsStore::new(family._directory.path()).expect("store"),
+            ),
+            KeyPredicate::metadata_segment(),
+        )
+    };
+    let (main_store, fork_store) = (watched(), watched());
+    let engine = |store, namespace_id| {
+        NamespaceWriterEngine::writer(
+            namespace_store_with_segment_cache(store, namespace_id),
+            family.writer.writer_id.clone(),
+        )
+    };
+    let plan = engine(&main_store, &family.main)
+        .plan_merge(
+            &read_context(&family.store, &family.main).await,
+            &engine(&fork_store, &family.fork),
+            &read_context(&family.store, &family.fork).await,
+            &family.request("plan", None),
+            family.writer.now_ms,
+            family.allowance.clone(),
+        )
+        .await
+        .expect("plan");
+    plan.into_candidate().expect("no conflict");
+
+    let (mut data_gets, mut data_bytes) = (0, 0);
+    for store in [&main_store, &fork_store] {
+        let peak_in_flight = store.reads().peak_in_flight;
+        let mut gets = store.inner().take_gets();
+        gets.sort();
+        for pair in gets.windows(2) {
+            let ((key, earlier), (next_key, later)) = (&pair[0], &pair[1]);
+            let (Some(earlier), Some(later)) = (earlier, later) else {
+                panic!("a whole-object read of {key}");
+            };
+            assert!(
+                key != next_key || earlier.1 <= later.0,
+                "{key} read twice: {earlier:?} and {later:?}"
+            );
+        }
+        for (key, range) in &gets {
+            let (start, end) = range.expect("a ranged read");
+            if data_ends.get(key).is_some_and(|data_end| start < *data_end) {
+                data_gets += 1;
+                data_bytes += end - start;
+            }
+        }
+        eprintln!(
+            "segment GETs: {}, bytes: {}, peak in flight: {peak_in_flight}",
+            gets.len(),
+            gets.iter()
+                .map(|(_, range)| range.map_or(0, |(start, end)| end - start))
+                .sum::<u64>()
+        );
+        assert!(peak_in_flight > 1, "{:?}", store.reads());
+    }
+    eprintln!("data GETs: {data_gets}, data bytes: {data_bytes}");
+    assert!(data_gets <= 28, "{data_gets} GETs of data blocks");
+}
