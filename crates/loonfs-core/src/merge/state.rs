@@ -148,6 +148,13 @@ pub(super) struct StateReader<'a, 'store, S: ObjectStore + ?Sized> {
 /// covered. The load covers only the listed inodes' own rows. A read of an
 /// inode that the walk finds as it runs (an ancestor, the inode that has a
 /// name, a dependency's directory) fetches its own block.
+///
+/// The rule for which walks load: a walk over a known, sorted list of inode
+/// IDs that calls [`StateReader::state`] on those inodes loads first,
+/// through the readers that it calls `state` on. A walk that reads its
+/// inodes only through lookups that a session memoized in an earlier walk,
+/// or that rereads the state of an inode that an earlier walk loaded, as a
+/// conflict does, doesn't load.
 pub(super) struct LoadedSteps {
     inode_ids: Vec<InodeId>,
     start: usize,

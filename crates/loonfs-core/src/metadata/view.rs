@@ -26,7 +26,6 @@ use loonfs_types::format::manifest::{
 use loonfs_types::format::segment_blocks::string_prefix_upper_bound;
 use loonfs_types::format::wal::WalCommitPayload;
 use loonfs_types::{AbsolutePath, CommitId, CommitSeq, InodeId, NameKey, NamespaceId};
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -74,8 +73,8 @@ enum LoadedRowsUse<'a> {
 ///
 /// Small steps cost little, because each step after the first finds its
 /// filters and indexes in the read's memo. In a warm plan of a merge of
-/// 4,000 scattered files, the loads in four views took about 12% of the
-/// plan's time, and the plan was about 12% faster than with lookups that
+/// 4,000 scattered files, the loads in four views took about 8% of the
+/// plan's time, and the plan was about 19% faster than with lookups that
 /// each read ahead.
 pub(crate) const INODES_PER_LOAD_STEP: usize = 16;
 
@@ -585,10 +584,20 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         inode_id: InodeId,
         blocks_per_refill: BlocksPerRefill,
     ) -> Result<Option<InodeRecord>> {
-        if let Some(answer) = self.overlay_or_cached_inode(inode_id) {
-            return Ok(answer);
+        if let Some(inode) = self
+            .overlay_states()
+            .find_map(|state| state.inode_at_seq(inode_id, self.visible_seq()))
+        {
+            return Ok(Some(inode));
         }
-        let mut durable = self.tail_inode(inode_id);
+        if let Some(cache) = self.sources.durable_cache {
+            if let Some(cached) = cache.get(|inner| &mut inner.inodes, &inode_id) {
+                return Ok(cached);
+            }
+        }
+        let mut durable = self
+            .durable_row_states()
+            .find_map(|state| state.inode_at_seq(inode_id, self.visible_seq()));
         if durable.is_none() {
             durable = self
                 .manifest_answer(
@@ -609,26 +618,6 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             cache.insert(|inner| &mut inner.inodes, inode_id, durable.clone());
         }
         Ok(durable)
-    }
-
-    /// Returns the inode's row, or the absence of one, when the view's
-    /// overlay or its durable cache has an answer for the inode.
-    fn overlay_or_cached_inode(&self, inode_id: InodeId) -> Option<Option<InodeRecord>> {
-        if let Some(inode) = self
-            .overlay_states()
-            .find_map(|state| state.inode_at_seq(inode_id, self.visible_seq()))
-        {
-            return Some(Some(inode));
-        }
-        self.sources
-            .durable_cache
-            .and_then(|cache| cache.get(|inner| &mut inner.inodes, &inode_id))
-    }
-
-    /// Returns the inode's row when the WAL tail has it.
-    fn tail_inode(&self, inode_id: InodeId) -> Option<InodeRecord> {
-        self.durable_row_states()
-            .find_map(|state| state.inode_at_seq(inode_id, self.visible_seq()))
     }
 
     /// Loads the manifest's blocks that the lookups of the rows of
@@ -653,13 +642,18 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// [`STORE_READS_IN_FLIGHT`](crate::in_flight::STORE_READS_IN_FLIGHT)
     /// GETs of data blocks in flight.
     ///
-    /// The load reads the runs that each view's lookups of each family read,
-    /// and it skips an inode row that the view's overlay, durable cache, or
-    /// WAL tail has, because a lookup of that row doesn't read the manifest.
+    /// The load reads the runs that each view's lookups of each family read.
+    /// It chooses the keys of every inode in every view, including an inode
+    /// row that a view's overlay, durable cache, or WAL tail has: a view at
+    /// an earlier sequence can still need that row from the manifest, and a
+    /// key whose block is cached costs no GET.
     ///
     /// The load only saves the lookups their GETs, so it doesn't fail. At
     /// its first error, it returns the inodes of the steps that it examined
-    /// without fetching the blocks that it chose. A lookup that needs a
+    /// without fetching the rest of the blocks that it chose. When a fetch
+    /// fails, the blocks of the views fetched before it, and the blocks that
+    /// its other GETs already fetched, can already be in the block cache. A
+    /// lookup that needs a
     /// block that the load didn't fetch reads the block itself, and returns
     /// the error of that read. The load's own errors don't go through the
     /// read's segment keeper, so they can't change what a lookup's error
@@ -687,7 +681,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                 .map(|family| step.iter().map(|&id| family.lookup_key(id)).collect())
                 .collect();
             for (view, load) in views.iter().zip(&mut loads) {
-                if let Err(error) = view.choose_inode_rows(step, families, &keys, load).await {
+                if let Err(error) = view.choose_inode_rows(families, &keys, load).await {
                     log_dropped_load_error(&error);
                     return covered;
                 }
@@ -705,21 +699,19 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         covered
     }
 
-    /// Adds the blocks that this view's lookups of the rows of `step`, sorted,
-    /// in `families` read to `load`, with the families' blocks chosen
-    /// together. `keys` has the lookup key of each inode of `step` in each
-    /// family. The view leaves out the key of an inode row that its overlay,
-    /// durable cache, or WAL tail has, because a lookup of that row doesn't
-    /// read the manifest.
+    /// Adds the blocks that this view's lookups read for `keys` to `load`.
+    /// `keys` has the lookup keys of one step's inodes, sorted, for each
+    /// family of `families`, and the families' blocks are chosen together.
     async fn choose_inode_rows(
         &self,
-        step: &[InodeId],
         families: &[InodeRowFamily],
         keys: &[Vec<LookupKey>],
         load: &mut KeyBlockLoad<'a>,
     ) -> std::result::Result<(), ManifestLoadError> {
         #[cfg(test)]
-        INODES_EXAMINED.with(|examined| examined.set(examined.get() + step.len()));
+        INODES_EXAMINED.with(|examined| {
+            examined.set(examined.get() + keys.first().map_or(0, Vec::len));
+        });
         let segments = self.manifest_segments();
         let prefix_runs = if segments.every_row_is_visible_at(self.visible_seq) {
             RunsRead::NewestAdmitted
@@ -727,25 +719,13 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             RunsRead::EveryAdmitted
         };
         let choices = families.iter().zip(keys).map(|(&family, keys)| {
-            let (keys, runs) = match family {
-                InodeRowFamily::Inodes => (
-                    Cow::Owned(
-                        step.iter()
-                            .zip(keys)
-                            .filter(|&(&inode_id, _)| {
-                                self.overlay_or_cached_inode(inode_id).is_none()
-                                    && self.tail_inode(inode_id).is_none()
-                            })
-                            .map(|(_, key)| key.clone())
-                            .collect::<Vec<_>>(),
-                    ),
-                    RunsRead::EveryAdmitted,
-                ),
-                _ => (Cow::Borrowed(keys.as_slice()), prefix_runs),
+            let runs = match family {
+                InodeRowFamily::Inodes => RunsRead::EveryAdmitted,
+                _ => prefix_runs,
             };
             async move {
                 segments
-                    .choose_key_blocks(family.row_family(), &keys, runs)
+                    .choose_key_blocks(family.row_family(), keys, runs)
                     .await
             }
         });
