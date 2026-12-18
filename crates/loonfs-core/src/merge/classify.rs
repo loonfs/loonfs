@@ -58,13 +58,13 @@ pub(super) struct Classifier<'v, S: ObjectStore + ?Sized> {
     /// The subject's authority on the fork, which has to read each inode
     /// whose change the merge applies.
     pub(super) fork_authorizer: Authorizer<'v>,
-    /// The fork's state at the head that the plan read, where the subject
-    /// also needs `read` when the range ends below that head, and `history`
-    /// on a file whose revision that the merge takes is no longer the
-    /// file's current one there. When the plan
-    /// reads the fork through the snapshot that it took of the fork's folded
-    /// head, that head is the snapshot's. A range that ends at the head
-    /// reads nothing through it.
+    /// The fork's state at the head that the plan read. When the range ends
+    /// below that head, the subject also needs `read` in this state, and
+    /// `history` on a file that a change creates or whose content it changes
+    /// when the file's revision at the range's end isn't its current revision
+    /// at the head. When the plan reads the fork through the snapshot that it
+    /// took of the fork's folded head, that head is the snapshot's. A range
+    /// that ends at the head reads nothing through it.
     pub(super) fork_head: StateReader<'v, 'v, S>,
     pub(super) record: &'v MergeRecord,
     pub(super) fork_point_seq: CommitSeq,
@@ -161,13 +161,14 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         }
     }
 
-    /// Requires `history` at the fork's head on a file whose change creates
-    /// it or changes its content, when the file's revision at the range's
-    /// end isn't its current revision at the head (a later commit of the fork
-    /// replaced the revision or deleted the file), as a direct read of that
-    /// revision does. The check runs whether or not the change then
-    /// conflicts, as the `read` checks do, because a conflict reports the
-    /// fork's revision.
+    /// Requires `history` at the fork's head on a file that the change
+    /// creates or whose content it changes, when the file's revision at the
+    /// range's end isn't its current revision at the head. That happens when
+    /// a later commit of the fork replaced the revision, or deleted the file
+    /// or a directory above it, and a direct read of that revision needs
+    /// `history` too. The check runs whether or not the change then
+    /// conflicts, as the `read` checks do, because a conflict report includes
+    /// the fork's revision.
     async fn require_history(
         &mut self,
         inode_id: InodeId,
