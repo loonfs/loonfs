@@ -620,6 +620,18 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         Ok(durable)
     }
 
+    /// Returns the decoded bytes that one [`Self::load_inode_rows`] through
+    /// `views` chooses before it stops: the smallest view's
+    /// [`VerifiedMetadataSegments::key_load_limit`], or zero without views. A
+    /// limit of zero means that a load fetches nothing.
+    pub(crate) fn key_load_limit(views: &[Self]) -> usize {
+        views
+            .iter()
+            .map(|view| view.manifest_segments().key_load_limit())
+            .min()
+            .unwrap_or(0)
+    }
+
     /// Loads the manifest's blocks that the lookups of the rows of
     /// `inode_ids`, sorted, in `families` read through each view of `views`
     /// into the block cache, and returns how many of the leading inodes the
@@ -666,11 +678,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         inode_ids: &[InodeId],
         families: &[InodeRowFamily],
     ) -> usize {
-        let limit = views
-            .iter()
-            .map(|view| view.manifest_segments().key_load_limit())
-            .min()
-            .unwrap_or(0);
+        let limit = Self::key_load_limit(views);
         if limit == 0 {
             return inode_ids.len();
         }

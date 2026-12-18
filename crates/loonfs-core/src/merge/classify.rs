@@ -108,7 +108,12 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     pub(super) async fn classify(&mut self, touched: BTreeSet<InodeId>) -> Result<()> {
         let mut steps = LoadedSteps::new(touched.into_iter().collect());
         while let Some(step) = steps
-            .next(&[&self.source, &self.before, &self.target, &self.base])
+            .next(&mut [
+                &mut self.source,
+                &mut self.before,
+                &mut self.target,
+                &mut self.base,
+            ])
             .await
         {
             for &inode_id in step {

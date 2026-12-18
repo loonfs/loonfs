@@ -273,7 +273,7 @@ impl<'v, S: ObjectStore + ?Sized> Classifier<'v, S> {
         let mut snapshot_paths = Vec::with_capacity(checks.len());
         let mut steps = LoadedSteps::new(checks.iter().map(|check| check.directory).collect());
         let mut index = 0;
-        while let Some(step) = steps.next(&[&snapshot_head]).await {
+        while let Some(step) = steps.next(&mut [&mut snapshot_head]).await {
             for &directory in step {
                 let path = snapshot_head
                     .state(directory)
@@ -410,7 +410,7 @@ impl<'v, S: ObjectStore + ?Sized> Classifier<'v, S> {
             .copied()
             .collect();
         let mut steps = LoadedSteps::new(skipped.into_iter().collect());
-        while let Some(step) = steps.next(&[&self.source]).await {
+        while let Some(step) = steps.next(&mut [&mut self.source]).await {
             for &inode_id in step {
                 examined.insert(inode_id);
                 let Some(dependency) = self

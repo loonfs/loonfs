@@ -402,8 +402,21 @@ pub fn namespace_store_with_segment_cache<S>(
     store: S,
     namespace_id: &NamespaceId,
 ) -> NamespaceStore<S> {
+    namespace_store_with_segment_cache_bytes(store, namespace_id, TEST_SEGMENT_CACHE_BYTES)
+}
+
+/// Returns the components of [`namespace_store`] with an empty segment
+/// cache of `max_bytes` in place of the cache that keeps nothing.
+///
+/// It's for a test whose reads depend on the cache's budget, as the size of
+/// a merge's loads does.
+pub fn namespace_store_with_segment_cache_bytes<S>(
+    store: S,
+    namespace_id: &NamespaceId,
+    max_bytes: usize,
+) -> NamespaceStore<S> {
     NamespaceStore {
-        segment_cache: Arc::new(segment_cache()),
+        segment_cache: Arc::new(MetadataSegmentCache::unshared(max_bytes)),
         ..namespace_store(store, namespace_id)
     }
 }

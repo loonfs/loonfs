@@ -3006,3 +3006,140 @@ async fn a_failed_fetch_of_a_load_changes_nothing_unless_a_lookup_fails_too() {
         .expect_err("a lookup's read fails");
     assert_eq!(error.code(), ErrorCode::StoragePermissionDenied, "{error}");
 }
+
+/// Returns a family shaped like the lab's clean merge at a fifth of its
+/// size, and, by each segment's object key, whether the segment has child
+/// binding rows and where its data blocks end. `main` has 20,000 files, 100 to a directory, written 1,000 to a
+/// commit, which create their directories as they go, and folds after every
+/// 5,000 files, so each fold's segment of child binding rows is too large to
+/// fetch whole. The fork rewrites the first file of each even directory and
+/// creates a file in each odd one, in one commit that isn't folded.
+///
+/// A directory's binding row is next to its first file's, so the even
+/// directories' rows are in blocks that the rewritten files' rows load. The
+/// odd directories' rows are in blocks between those.
+async fn directories_family() -> (Family, std::collections::BTreeMap<String, (bool, u64)>) {
+    const FILES: usize = 20_000;
+    const PER_DIRECTORY: usize = 100;
+    const PER_FOLD: usize = 5_000;
+    let family = Family::empty(None);
+    family.main().create().await.expect("create main");
+    let path = |index: usize| {
+        format!(
+            "/d{:03}/f{:03}.txt",
+            index / PER_DIRECTORY,
+            index % PER_DIRECTORY
+        )
+    };
+    for start in (0..FILES).step_by(1_000) {
+        let paths: Vec<String> = (start..start + 1_000).map(path).collect();
+        family
+            .main()
+            .write_files_bytes(&paths, b"main")
+            .await
+            .expect("write files");
+        if (start + 1_000) % PER_FOLD == 0 {
+            family.main().folded_manifest().await.expect("fold main");
+        }
+    }
+    family.fork_main().await;
+    let changed: Vec<String> = (0..FILES / PER_DIRECTORY)
+        .map(|directory| {
+            if directory % 2 == 0 {
+                path(directory * PER_DIRECTORY)
+            } else {
+                format!("/d{directory:03}/new.txt")
+            }
+        })
+        .collect();
+    family
+        .fork()
+        .write_files_bytes(&changed, b"fork")
+        .await
+        .expect("write in the fork");
+    let mut data_ends = std::collections::BTreeMap::new();
+    for namespace_id in [&family.main, &family.fork] {
+        let manifest = loonfs_core::test_support::namespace_store(&family.store, namespace_id)
+            .load_current_manifest()
+            .await
+            .expect("load the manifest");
+        for segment in manifest.payload().runs.iter().flat_map(|run| &run.segments) {
+            data_ends.insert(
+                loonfs_objectstore::keys::metadata_segment_object_key(segment),
+                (
+                    segment.family
+                        == loonfs_types::format::manifest::MetadataRowFamily::DirentryBindingsByChild,
+                    segment.index_block.offset.min(segment.filter_block.offset),
+                ),
+            );
+        }
+    }
+    (family, data_ends)
+}
+
+/// Checks that a cold merge loads the rows of its inodes' ancestors with
+/// their own rows, so the lookups of the ancestors that the merge's state
+/// reads make find their blocks in the cache.
+///
+/// The merge reads the fork's 200 changed files and, on the way up, their
+/// 200 directories. A lookup of an odd directory's binding row would fetch
+/// the directory's block alone, because the blocks around it are cached, so
+/// without the ancestors' loads the merge sends 210 GETs of the child
+/// binding segments' data blocks (220 of data blocks in all). A merge whose
+/// lookups each read ahead, with no loads, sends 16 (and 24 in all). The
+/// engines have the runtime's default block cache of 256 MiB, so each load's
+/// limit is the 32 MiB that it is in a runtime.
+#[tokio::test]
+async fn a_merge_loads_the_rows_of_its_inodes_ancestors_too() {
+    use loonfs_test_support::stores::RecordingStore;
+    const RUNTIME_SEGMENT_CACHE_BYTES: usize = 256 * 1024 * 1024;
+    let (family, data_ends) = directories_family().await;
+    let store = || {
+        RecordingStore::metadata_segments(
+            LocalFsStore::new(family._directory.path()).expect("store"),
+        )
+    };
+    let (main_store, fork_store) = (store(), store());
+    let engine = |store, namespace_id| {
+        NamespaceWriterEngine::writer(
+            loonfs_core::test_support::namespace_store_with_segment_cache_bytes(
+                store,
+                namespace_id,
+                RUNTIME_SEGMENT_CACHE_BYTES,
+            ),
+            family.writer.writer_id.clone(),
+        )
+    };
+    engine(&main_store, &family.main)
+        .plan_merge(
+            &read_context(&family.store, &family.main).await,
+            &engine(&fork_store, &family.fork),
+            &read_context(&family.store, &family.fork).await,
+            &family.request("plan", None),
+            family.writer.now_ms,
+            family.allowance.clone(),
+        )
+        .await
+        .expect("plan")
+        .into_candidate()
+        .expect("no conflict");
+    // Whether each GET of data blocks alone was of a child binding segment.
+    let data_gets: Vec<bool> = [&main_store, &fork_store]
+        .into_iter()
+        .flat_map(|store| store.take_gets())
+        .filter_map(|(key, range)| {
+            let (bindings, data_end) = data_ends.get(&key)?;
+            (range?.1 <= *data_end).then_some(*bindings)
+        })
+        .collect();
+    let binding_data_gets = data_gets.iter().filter(|bindings| **bindings).count();
+    assert!(
+        binding_data_gets <= 16,
+        "{binding_data_gets} GETs of child binding data blocks"
+    );
+    assert!(
+        data_gets.len() <= 24,
+        "{} GETs of data blocks",
+        data_gets.len()
+    );
+}

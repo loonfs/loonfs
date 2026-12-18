@@ -111,10 +111,13 @@ pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
 /// cache evicts the first blocks of a load before the lookups read them, and
 /// the lookups fetch them again.
 ///
-/// A load can put more than this limit into the cache, for three reasons.
-/// The load checks the limit after each step of inodes, so it can pass the
-/// limit by one step's blocks (see `INODES_PER_LOAD_STEP` in the metadata
-/// view). It counts each block's decoded bytes as the segment's index gives
+/// A merge's loads can put more than this limit into the cache, for four
+/// reasons. After the load of a step of inodes, the merge loads their
+/// ancestors' rows one level at a time, each level in loads with a limit of
+/// their own, before it reads any of the rows, so a step and its ancestors
+/// can take several limits. A load checks the limit after each step of
+/// inodes, so it can pass the limit by one step's blocks (see
+/// `INODES_PER_LOAD_STEP` in the metadata view). It counts each block's decoded bytes as the segment's index gives
 /// them, which is less than the cache charges for the decoded block. And it
 /// doesn't count the other data blocks of a segment small enough to be
 /// fetched whole, which the filter or index load inserts. The merge
