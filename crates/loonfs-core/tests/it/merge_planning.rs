@@ -2502,9 +2502,10 @@ type WatchedStore = loonfs_test_support::stores::ConcurrencyWatchStore<
 /// Checks that a merge of files spread over the inode ID range, planned on
 /// cold caches, keeps several segment reads in flight while it classifies the
 /// inodes, fetches no segment byte twice for one engine, and sends no more
-/// GETs of data blocks than a plan whose lookups read ahead one after
-/// another, which sends 28. The files are created between commits of many
-/// directories, so their rows are spread over the blocks of each family.
+/// GETs of data blocks than a plan whose lookups each read ahead when they
+/// run, which sends 22 (and 28 GETs of segments in all). The files are
+/// created between commits of many directories, so their rows are spread
+/// over the blocks of each family.
 #[tokio::test]
 async fn a_merge_loads_the_rows_of_its_inodes_together() {
     use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
@@ -2590,9 +2591,9 @@ async fn a_merge_loads_the_rows_of_its_inodes_together() {
         .expect("plan");
     plan.into_candidate().expect("no conflict");
 
-    let (mut data_gets, mut data_bytes) = (0, 0);
+    let mut data_gets = 0;
     for store in [&main_store, &fork_store] {
-        let peak_in_flight = store.reads().peak_in_flight;
+        assert!(store.reads().peak_in_flight > 1, "{:?}", store.reads());
         let mut gets = store.inner().take_gets();
         gets.sort();
         for pair in gets.windows(2) {
@@ -2605,22 +2606,13 @@ async fn a_merge_loads_the_rows_of_its_inodes_together() {
                 "{key} read twice: {earlier:?} and {later:?}"
             );
         }
-        for (key, range) in &gets {
-            let (start, end) = range.expect("a ranged read");
-            if data_ends.get(key).is_some_and(|data_end| start < *data_end) {
-                data_gets += 1;
-                data_bytes += end - start;
-            }
-        }
-        eprintln!(
-            "segment GETs: {}, bytes: {}, peak in flight: {peak_in_flight}",
-            gets.len(),
-            gets.iter()
-                .map(|(_, range)| range.map_or(0, |(start, end)| end - start))
-                .sum::<u64>()
-        );
-        assert!(peak_in_flight > 1, "{:?}", store.reads());
+        data_gets += gets
+            .iter()
+            .filter(|(key, range)| {
+                let start = range.expect("a ranged read").0;
+                data_ends.get(key).is_some_and(|data_end| start < *data_end)
+            })
+            .count();
     }
-    eprintln!("data GETs: {data_gets}, data bytes: {data_bytes}");
-    assert!(data_gets <= 28, "{data_gets} GETs of data blocks");
+    assert!(data_gets <= 22, "{data_gets} GETs of data blocks");
 }

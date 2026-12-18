@@ -14,7 +14,7 @@ use crate::metadata::{
     AccessRevisionRecord, CommitReceiptRecord, ContentLayoutRecord, DirentryBindingRecord,
     InodeRecord, MetadataState, ResolvedVisiblePath, SubtreeTombstoneRecord,
 };
-use crate::segment::{BlocksPerRefill, VerifiedMetadataSegments};
+use crate::segment::{BlocksPerRefill, LookupKey, RunsRead, VerifiedMetadataSegments};
 use crate::wal::ProjectedWalTail;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{
@@ -50,6 +50,73 @@ enum LoadedRowsUse<'a> {
     /// when the rows have one, and otherwise keeps the answer that it reads
     /// in the rows. A request's load fills its rows this way.
     Fill(&'a LoadedRows),
+}
+
+/// A row family whose keys start with an inode ID, so the rows of inodes in
+/// ID order are in key order (see [`MetadataView::load_inode_rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InodeRowFamily {
+    /// The inode's row, looked up by its exact key.
+    Inodes,
+    /// The inode's binding rows in its parents, under the inode's prefix of
+    /// the `direntry_bindings_by_child` family.
+    ParentBindings,
+    /// The tombstone events of the subtree that the inode is the root of.
+    Tombstones,
+    FileRevisions,
+    AttributesRevisions,
+    AccessRevisions,
+}
+
+impl InodeRowFamily {
+    /// The families whose rows a merge reads for one inode's state.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Inodes,
+        Self::ParentBindings,
+        Self::Tombstones,
+        Self::FileRevisions,
+        Self::AttributesRevisions,
+        Self::AccessRevisions,
+    ];
+
+    fn row_family(self) -> MetadataRowFamily {
+        match self {
+            Self::Inodes => MetadataRowFamily::Inodes,
+            Self::ParentBindings => MetadataRowFamily::DirentryBindingsByChild,
+            Self::Tombstones => MetadataRowFamily::Tombstones,
+            Self::FileRevisions => MetadataRowFamily::FileRevisions,
+            Self::AttributesRevisions => MetadataRowFamily::AttributesRevisions,
+            Self::AccessRevisions => MetadataRowFamily::AccessRevisions,
+        }
+    }
+
+    /// Returns the key that a lookup of `inode_id`'s rows in this family
+    /// reads.
+    fn lookup_key(self, inode_id: InodeId) -> LookupKey {
+        match self {
+            Self::Inodes => LookupKey::exact(lookup_keys::inode_key(inode_id)),
+            Self::ParentBindings => LookupKey::prefix(
+                lookup_keys::direntry_child_prefix(inode_id),
+                lookup_keys::direntry_child_probe(inode_id),
+            ),
+            Self::Tombstones => LookupKey::prefix(
+                lookup_keys::tombstone_prefix(inode_id),
+                lookup_keys::tombstone_probe(inode_id),
+            ),
+            Self::FileRevisions => LookupKey::prefix(
+                lookup_keys::revision_prefix(inode_id),
+                lookup_keys::revision_probe(inode_id),
+            ),
+            Self::AttributesRevisions => LookupKey::prefix(
+                lookup_keys::attributes_prefix(inode_id),
+                lookup_keys::attributes_probe(inode_id),
+            ),
+            Self::AccessRevisions => LookupKey::prefix(
+                lookup_keys::access_prefix(inode_id),
+                lookup_keys::access_probe(inode_id),
+            ),
+        }
+    }
 }
 
 pub(crate) struct MetadataView<'a, 'store, S: ObjectStore + ?Sized> {
@@ -425,10 +492,10 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// Opens a fresh session whose lookups of an inode's rows fetch the
     /// manifest's blocks in refills of `blocks_per_refill`.
     ///
-    /// A diff page and a merge plan open their sessions with
-    /// [`BlocksPerRefill::ReadAhead`], because they look up the rows of each
-    /// inode that their commits touch, and the inodes that consecutive
-    /// commits touch often have their rows in the blocks that follow.
+    /// A diff page opens its session with [`BlocksPerRefill::ReadAhead`],
+    /// because it looks up the rows of each inode that its commits touch,
+    /// and the inodes that consecutive commits touch often have their rows in
+    /// the blocks that follow.
     pub(crate) fn session_with(
         self,
         blocks_per_refill: BlocksPerRefill,
@@ -491,20 +558,10 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         inode_id: InodeId,
         blocks_per_refill: BlocksPerRefill,
     ) -> Result<Option<InodeRecord>> {
-        if let Some(inode) = self
-            .overlay_states()
-            .find_map(|state| state.inode_at_seq(inode_id, self.visible_seq()))
-        {
-            return Ok(Some(inode));
+        if let Some(answer) = self.overlay_or_cached_inode(inode_id) {
+            return Ok(answer);
         }
-        if let Some(cache) = self.sources.durable_cache {
-            if let Some(cached) = cache.get(|inner| &mut inner.inodes, &inode_id) {
-                return Ok(cached);
-            }
-        }
-        let mut durable = self
-            .durable_row_states()
-            .find_map(|state| state.inode_at_seq(inode_id, self.visible_seq()));
+        let mut durable = self.tail_inode(inode_id);
         if durable.is_none() {
             durable = self
                 .manifest_answer(
@@ -525,6 +582,79 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             cache.insert(|inner| &mut inner.inodes, inode_id, durable.clone());
         }
         Ok(durable)
+    }
+
+    /// Returns the inode's row, or the absence of one, when the view's
+    /// overlay or its durable cache has an answer for the inode.
+    fn overlay_or_cached_inode(&self, inode_id: InodeId) -> Option<Option<InodeRecord>> {
+        if let Some(inode) = self
+            .overlay_states()
+            .find_map(|state| state.inode_at_seq(inode_id, self.visible_seq()))
+        {
+            return Some(Some(inode));
+        }
+        self.sources
+            .durable_cache
+            .and_then(|cache| cache.get(|inner| &mut inner.inodes, &inode_id))
+    }
+
+    /// Returns the inode's row when the WAL tail has it.
+    fn tail_inode(&self, inode_id: InodeId) -> Option<InodeRecord> {
+        self.durable_row_states()
+            .find_map(|state| state.inode_at_seq(inode_id, self.visible_seq()))
+    }
+
+    /// Loads the manifest's blocks that this view's lookups of the rows of
+    /// `inode_ids`, sorted, in `families` read into the block cache, and
+    /// returns how many of the leading inodes the load covered in every
+    /// family.
+    ///
+    /// A caller that looks up the rows of many inodes in turn calls this
+    /// first, so that the lookups' blocks are fetched together (see
+    /// [`VerifiedMetadataSegments::load_blocks_for_keys`]), then looks up
+    /// the rows of the covered inodes, and then loads the rest. The load
+    /// reads the runs that this view's lookups of each family read, and it
+    /// skips an inode row that the view's overlay, durable cache, or WAL
+    /// tail has, because a lookup of that row doesn't read the manifest. The
+    /// families load together, and blocks that a family loaded past the
+    /// returned count stay in the block cache for the next load.
+    pub(crate) async fn load_inode_rows(
+        &self,
+        inode_ids: &[InodeId],
+        families: &[InodeRowFamily],
+    ) -> Result<usize> {
+        let segments = self.manifest_segments();
+        let prefix_runs = if segments.every_row_is_visible_at(self.visible_seq) {
+            RunsRead::NewestAdmitted
+        } else {
+            RunsRead::EveryAdmitted
+        };
+        let loads = families.iter().map(|&family| async move {
+            // The positions in `inode_ids` of the inodes whose keys load.
+            let (positions, keys): (Vec<usize>, Vec<LookupKey>) = inode_ids
+                .iter()
+                .enumerate()
+                .filter(|&(_, &inode_id)| {
+                    family != InodeRowFamily::Inodes
+                        || (self.overlay_or_cached_inode(inode_id).is_none()
+                            && self.tail_inode(inode_id).is_none())
+                })
+                .map(|(position, &inode_id)| (position, family.lookup_key(inode_id)))
+                .unzip();
+            let runs = match family {
+                InodeRowFamily::Inodes => RunsRead::EveryAdmitted,
+                _ => prefix_runs,
+            };
+            let covered = segments
+                .load_blocks_for_keys(family.row_family(), &keys, runs)
+                .await?;
+            Ok::<_, CoreError>(positions.get(covered).copied().unwrap_or(inode_ids.len()))
+        });
+        Ok(futures::future::try_join_all(loads)
+            .await?
+            .into_iter()
+            .min()
+            .unwrap_or(inode_ids.len()))
     }
 
     /// Returns up to `limit` of the view's inode rows after the inode

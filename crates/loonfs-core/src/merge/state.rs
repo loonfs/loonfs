@@ -5,11 +5,10 @@ use super::memory::PlanningMemory;
 use crate::error::Result;
 use crate::heap_bytes::HeapBytes;
 use crate::metadata::{
-    AccessRevisionRecord, AttributesRevisionRecord, MetadataView, MetadataViewSession,
-    RevisionRecord,
+    AccessRevisionRecord, AttributesRevisionRecord, InodeRowFamily, MetadataView,
+    MetadataViewSession, RevisionRecord,
 };
 use crate::path::read::{resolve_visible_inode, AncestorPaths};
-use crate::segment::BlocksPerRefill;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::DeltaPosition;
 use loonfs_types::{
@@ -161,7 +160,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> StateReader<'a, 'store, S> {
     pub(super) fn new(view: MetadataView<'a, 'store, S>, memory: &Arc<PlanningMemory>) -> Self {
         Self {
             view,
-            session: view.session_with(BlocksPerRefill::ReadAhead),
+            session: view.session(),
             paths: MeasuredPaths {
                 paths: HashMap::new(),
                 memory: Arc::clone(memory),
@@ -177,19 +176,26 @@ impl<'a, 'store, S: ObjectStore + ?Sized> StateReader<'a, 'store, S> {
         &mut self.session
     }
 
+    /// Loads the blocks of the rows that [`Self::state`] reads by inode ID
+    /// for the inodes of `inode_ids`, sorted, into the block cache, and
+    /// returns how many of the leading inodes the load covered (see
+    /// [`MetadataView::load_inode_rows`]).
+    ///
+    /// A plan reads the state of every inode that the fork's commits touch,
+    /// in inode ID order. If each lookup fetched its own block when it ran,
+    /// the plan would wait for one GET after another. After this load, the
+    /// lookups of the covered inodes' rows find their blocks in the block
+    /// cache. The rows of the inodes' ancestors, whose IDs the lookups find
+    /// as they run, aren't loaded.
+    pub(super) async fn load(&self, inode_ids: &[InodeId]) -> Result<usize> {
+        self.view
+            .load_inode_rows(inode_ids, &InodeRowFamily::ALL)
+            .await
+    }
+
     /// Reads `inode_id`'s state, or `None` when the inode doesn't exist at
     /// this sequence. The read checks the merge allowance when the plan's
     /// path caches have grown by 1 MiB since the last check.
-    ///
-    /// A plan reads the state of every inode that the fork's commits touch,
-    /// in inode ID order. The inodes that consecutive commits touch often
-    /// have their rows in the blocks that follow, so each lookup reads ahead
-    /// past the inode's rows (see [`BlocksPerRefill::ReadAhead`]). That
-    /// includes the revision, attribute, and access lookups in this function,
-    /// and the inode, parent binding, and subtree tombstone lookups through
-    /// the session that [`Self::new`] opens. If each lookup fetched only the
-    /// block with the inode's rows, the plan would send a GET for each block
-    /// of rows that it reaches.
     pub(super) async fn state(&mut self, inode_id: InodeId) -> Result<Option<InodeState>> {
         let Some(inode) = self.session.inode_at_seq(inode_id).await? else {
             return Ok(None);
@@ -225,13 +231,8 @@ impl<'a, 'store, S: ObjectStore + ?Sized> StateReader<'a, 'store, S> {
                 (None, edge)
             }
         };
-        let refill = BlocksPerRefill::ReadAhead;
         let revision = match inode.inode_kind {
-            InodeKind::File => {
-                self.view
-                    .latest_revision_record_with(inode_id, refill)
-                    .await?
-            }
+            InodeKind::File => self.view.latest_revision_record(inode_id).await?,
             InodeKind::Directory => None,
         };
         Ok(Some(InodeState {
@@ -239,14 +240,8 @@ impl<'a, 'store, S: ObjectStore + ?Sized> StateReader<'a, 'store, S> {
             edge,
             path,
             revision,
-            attributes: self
-                .view
-                .latest_attributes_revision_with(inode_id, refill)
-                .await?,
-            access: self
-                .view
-                .latest_access_revision_with(inode_id, refill)
-                .await?,
+            attributes: self.view.latest_attributes_revision(inode_id).await?,
+            access: self.view.latest_access_revision(inode_id).await?,
         }))
     }
 }

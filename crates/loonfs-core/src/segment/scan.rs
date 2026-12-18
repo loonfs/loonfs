@@ -27,7 +27,7 @@ use loonfs_types::format::manifest::{
     MetadataRow, MetadataRowFamily, MetadataSegmentRef, NamespaceManifestEnvelope,
 };
 use loonfs_types::format::segment_blocks::string_prefix_upper_bound;
-use loonfs_types::format::segment_blocks::{DecodedDataBlock, SegmentIndexEntry};
+use loonfs_types::format::segment_blocks::{DecodedDataBlock, SegmentFilter, SegmentIndexEntry};
 use loonfs_types::CommitSeq;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -71,11 +71,9 @@ pub(crate) enum BlocksPerRefill {
     /// within the same caps as `KeyRange`. A scan of one directory's children
     /// uses this mode, because a recursive listing scans a tree's directories
     /// one after another and the next directory's rows are often in the
-    /// blocks that follow. A diff page and a merge plan use this mode too
-    /// when they look up an inode's rows, because the inodes that a series of
-    /// commits touches often have their rows in the blocks that follow, and a
-    /// merge plan looks up the inodes that the fork's commits touch in ID
-    /// order (see [What a read fetches](https://github.com/loonfs/loonfs/blob/main/docs/design/block-cache.md#what-a-read-fetches)).
+    /// blocks that follow. A diff page uses this mode too when it looks up an
+    /// inode's rows, because the inodes that a series of commits touches
+    /// often have their rows in the blocks that follow (see [What a read fetches](https://github.com/loonfs/loonfs/blob/main/docs/design/block-cache.md#what-a-read-fetches)).
     /// The scan keeps a refill's blocks as it does for `KeyRange`, and the
     /// refill inserts every block that it fetches into the block cache.
     /// Without a block cache, a scan in this mode reads no further than a
@@ -133,6 +131,14 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         scan_runs: Vec<MetadataRunManifest>,
     ) -> Self {
         Self::with_initial_manifest(store, Some(segment_cache), scan_runs)
+    }
+
+    /// Returns the segments of `scan_runs` without a block cache.
+    pub(crate) fn from_runs_without_cache(
+        store: &'a S,
+        scan_runs: Vec<MetadataRunManifest>,
+    ) -> Self {
+        Self::with_initial_manifest(store, None, scan_runs)
     }
 }
 
@@ -231,7 +237,10 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
 
     /// Returns `result`, a load of these segments, with its error replaced as
     /// [`SegmentKeeper::load_error`] replaces it.
-    async fn kept<T>(&self, result: Result<T, ManifestLoadError>) -> crate::error::Result<T> {
+    pub(super) async fn kept<T>(
+        &self,
+        result: Result<T, ManifestLoadError>,
+    ) -> crate::error::Result<T> {
         match result {
             Ok(value) => Ok(value),
             Err(error) => Err(self
@@ -461,25 +470,18 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         self.scan_runs.iter().all(|run| run.run_seq <= visible_seq)
     }
 
-    /// Whether a lookup should touch this segment at all: false only when
-    /// the segment's bloom filter proves the probe key absent. A skipped
-    /// segment costs one tiny cached filter read instead of index and data
-    /// fetches.
-    async fn segment_filter_admits(
-        &self,
-        descriptor: &MetadataSegmentRef,
-        filter_probe: &str,
-    ) -> Result<bool, ManifestLoadError> {
-        let filter =
-            load_segment_filter(self.store, self.segment_cache, &self.block_memo, descriptor)
-                .await?;
+    /// Whether a lookup should touch a segment whose bloom filter is
+    /// `filter` at all: false only when the filter proves the probe key
+    /// absent. A skipped segment costs one tiny cached filter read instead of
+    /// index and data fetches.
+    fn segment_filter_admits(&self, filter: &SegmentFilter, filter_probe: &str) -> bool {
         if filter.may_contain(filter_probe) {
-            return Ok(true);
+            return true;
         }
         if let Some(cache) = self.segment_cache {
             cache.record_filter_skip();
         }
-        Ok(false)
+        false
     }
 
     /// Counts a segment whose filter admitted the probe but whose rows had
@@ -742,18 +744,29 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         descriptors: &[ScanDescriptor<'_>],
         filter_probe: &str,
     ) -> crate::error::Result<Vec<bool>> {
-        let admissions = stream::iter(0..descriptors.len())
+        Ok(self
+            .segment_filters(descriptors)
+            .await?
+            .iter()
+            .map(|filter| self.segment_filter_admits(filter, filter_probe))
+            .collect())
+    }
+
+    /// Loads the bloom filter of each descriptor, in order, with up to
+    /// [`STORE_READS_IN_FLIGHT`] loads in flight.
+    pub(super) async fn segment_filters(
+        &self,
+        descriptors: &[ScanDescriptor<'_>],
+    ) -> crate::error::Result<Vec<Arc<SegmentFilter>>> {
+        let filters = stream::iter(0..descriptors.len())
             .map(|index| {
-                let descriptor = descriptors[index];
-                async move {
-                    self.segment_filter_admits(descriptor.descriptor, filter_probe)
-                        .await
-                }
+                let descriptor = descriptors[index].descriptor;
+                load_segment_filter(self.store, self.segment_cache, &self.block_memo, descriptor)
             })
             .buffered(STORE_READS_IN_FLIGHT)
             .try_collect()
             .await;
-        self.kept(admissions).await
+        self.kept(filters).await
     }
 }
 
@@ -764,7 +777,7 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
 /// `validate_segment_key_ranges` rejects a manifest in which a segment of a
 /// run and family has no rows or starts at or below the previous segment's
 /// last key, so both the first keys and the last keys of `segments` rise.
-fn segments_in_key_range<'a>(
+pub(super) fn segments_in_key_range<'a>(
     segments: &'a [MetadataSegmentRef],
     lower_bound: &str,
     upper_bound: Option<&str>,

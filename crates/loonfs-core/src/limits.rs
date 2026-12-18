@@ -87,6 +87,34 @@ pub const MAX_SCAN_REFILL_BYTES: u64 = 1024 * 1024;
 /// ([`MAX_BLOCK_MEMO_BYTES`]).
 pub const MAX_SCAN_DECODED_BYTES: usize = 2 * 1024 * 1024;
 
+/// Most stored bytes between two data blocks that a load of the blocks of
+/// many keys fetches in one ranged GET.
+///
+/// The load sorts the blocks it fetches from a segment by offset, and joins
+/// two blocks into one GET when the blocks between them take at most this
+/// many stored bytes, up to [`MAX_SCAN_REFILL_BYTES`] for the GET. The bytes
+/// between the two blocks are fetched and dropped. A GET of 256 KiB more
+/// takes about as long as a GET without them, because the tail latency of a
+/// GET from an object store is nearly flat up to about 1 MiB, while a second
+/// GET costs another request. A merge of 256 files spread among 32,000
+/// directories has its files' rows about 150 KB apart in a segment, so at
+/// 128 KiB the merge sent more GETs than lookups that read ahead one after
+/// another.
+pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
+
+/// Most decoded bytes of data blocks that one load of the blocks of many
+/// keys chooses in one row family.
+///
+/// A merge loads the blocks of its next inodes' rows before it looks the rows
+/// up, in three views and six families, so one batch of the merge loads up to
+/// 18 times this many bytes into the block cache. That has to stay a small
+/// part of the default 256 MiB block cache, or the cache evicts a batch's
+/// first blocks before the lookups read them, and the lookups fetch them
+/// again. A load stops choosing blocks once its blocks reach this many
+/// decoded bytes, and its caller loads the remaining keys after it has read
+/// the rows of the keys that the load covered.
+pub const MAX_KEY_LOAD_DECODED_BYTES: usize = 4 * 1024 * 1024;
+
 /// Most decoded bytes that one operation's block memo keeps: the index,
 /// filter, and lookup blocks that the operation has read.
 ///

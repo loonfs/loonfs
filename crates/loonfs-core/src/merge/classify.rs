@@ -30,6 +30,18 @@ use loonfs_types::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+/// Most inodes whose rows one load before the classification builds keys for
+/// and tests against the segments' filters.
+///
+/// A load usually stops earlier, at its limit on decoded bytes
+/// ([`MAX_KEY_LOAD_DECODED_BYTES`](crate::limits::MAX_KEY_LOAD_DECODED_BYTES)),
+/// and the plan loads the rest after it classifies the inodes that the load
+/// covered. Without this bound, each load would build keys for every inode
+/// left in a large merge, though it covers a small part of them. Inode rows
+/// of directories created together fill a 64 KiB block with about 400
+/// inodes, so 16,384 inodes' rows fill about 40 blocks, within the byte limit.
+const MAX_INODES_PER_LOAD: usize = 16_384;
+
 /// A directory that the fork deleted or moved, whose subtree in the
 /// merged-into namespace a merge checks for changes that aren't the fork's
 /// own, with the versions that a `subtree` conflict reports.
@@ -101,10 +113,26 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// Classifies each inode in `touched`, the inodes that the fork's commits
     /// in the range touched (see [`range_commits`]), in inode ID order, and
     /// checks the merge allowance against the plan's memory after each inode.
+    ///
+    /// Before it classifies the next inodes, the fork's readers and the
+    /// target load the blocks of those inodes' rows (see
+    /// [`StateReader::load`]), and the plan classifies the inodes that all
+    /// three loads covered. The base isn't loaded, because a merge reads it
+    /// only for a conflict.
     pub(super) async fn classify(&mut self, touched: BTreeSet<InodeId>) -> Result<()> {
-        for inode_id in touched {
-            self.classify_inode(inode_id).await?;
-            self.memory.check()?;
+        let touched: Vec<InodeId> = touched.into_iter().collect();
+        let mut start = 0;
+        while start < touched.len() {
+            let next = &touched[start..touched.len().min(start + MAX_INODES_PER_LOAD)];
+            let mut covered = next.len();
+            for reader in [&self.source, &self.before, &self.target] {
+                covered = covered.min(reader.load(next).await?);
+            }
+            for &inode_id in &next[..covered] {
+                self.classify_inode(inode_id).await?;
+                self.memory.check()?;
+            }
+            start += covered;
         }
         self.check_subtrees().await
     }
