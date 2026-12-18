@@ -319,6 +319,12 @@ impl MetadataSegmentCache {
         )
     }
 
+    /// Returns the budget of the data, index, and filter blocks that the
+    /// cache keeps in memory, which an SSD tier doesn't change.
+    pub(crate) fn max_memory_block_bytes(&self) -> usize {
+        self.shared.blocks.max_decoded_bytes()
+    }
+
     /// Returns the block cache that every read of a data, index, or filter
     /// block goes through.
     pub(super) fn blocks(&self) -> &dyn SegmentBlockCache {

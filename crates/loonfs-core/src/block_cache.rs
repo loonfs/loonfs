@@ -260,6 +260,11 @@ impl<K: DecodedBlockKey, V: DecodedBlock> DecodedBlockCache<K, V> {
         }
     }
 
+    /// Returns the budget that the cache charges its entries against.
+    pub(crate) fn max_decoded_bytes(&self) -> usize {
+        self.config.max_decoded_bytes
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner<K, V>> {
         self.inner
             .lock()

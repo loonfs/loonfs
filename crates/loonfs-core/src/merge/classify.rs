@@ -12,7 +12,7 @@ use super::operations::{
     revision_update, BindingChange, InodePlan, Skip,
 };
 use super::replay::Replay;
-use super::state::{InodeState, StateReader};
+use super::state::{InodeState, LoadedSteps, StateReader};
 use crate::authorize::{require, Absence, Authorizer};
 use crate::commit::wal_size::{conflict_bytes, merge_operation_bytes};
 use crate::error::{CoreError, Result};
@@ -102,25 +102,19 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// in the range touched (see [`range_commits`]), in inode ID order, and
     /// checks the merge allowance against the plan's memory after each inode.
     ///
-    /// Before it classifies the next inodes, the fork's readers and the
-    /// target load the blocks of those inodes' rows (see
-    /// [`StateReader::load`]), and the plan classifies the inodes that all
-    /// three loads covered. The base isn't loaded, because a merge reads it
-    /// only for a conflict.
+    /// Before it classifies the next inodes, it loads the blocks of their
+    /// rows in all four readers (see [`LoadedSteps`]), the base's too,
+    /// because a conflict reads the base's state of its inode.
     pub(super) async fn classify(&mut self, touched: BTreeSet<InodeId>) -> Result<()> {
-        let touched: Vec<InodeId> = touched.into_iter().collect();
-        let mut start = 0;
-        while start < touched.len() {
-            let next = &touched[start..];
-            let mut covered = next.len();
-            for reader in [&self.source, &self.before, &self.target] {
-                covered = covered.min(reader.load(next).await?);
-            }
-            for &inode_id in &next[..covered] {
+        let mut steps = LoadedSteps::new(touched.into_iter().collect());
+        while let Some(step) = steps
+            .next(&[&self.source, &self.before, &self.target, &self.base])
+            .await
+        {
+            for &inode_id in step {
                 self.classify_inode(inode_id).await?;
                 self.memory.check()?;
             }
-            start += covered;
         }
         self.check_subtrees().await
     }

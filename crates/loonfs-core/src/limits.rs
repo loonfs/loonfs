@@ -99,18 +99,28 @@ pub const MAX_SCAN_DECODED_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
 
 /// Most decoded bytes of data blocks that one load of the blocks of many
-/// inodes' rows chooses, across its families.
+/// inodes' rows chooses, across its views and families, with a block cache
+/// that keeps at least eight times as much in memory.
 ///
-/// A merge loads the blocks of its next inodes' rows before it looks the rows
-/// up, with one load in each of three views, so one batch of the merge loads
-/// about 48 MiB into the block cache, and at most one step of each load more
-/// (see `INODES_PER_LOAD_STEP` in the metadata view). That has to stay a
-/// small part of the default 256 MiB block cache, or the cache evicts a
-/// batch's first blocks before the lookups read them, and the lookups fetch
-/// them again. A load stops choosing blocks after the step that takes its
-/// blocks to this many decoded bytes, and its caller loads the remaining
-/// inodes after it has read the rows of the inodes that the load covered.
-pub const MAX_KEY_LOAD_DECODED_BYTES: usize = 16 * 1024 * 1024;
+/// A merge loads the blocks of its next inodes' rows in every view that it
+/// reads before it looks the rows up, and it reads the rows of the inodes
+/// that the load covered before it loads the next ones. The load's limit is
+/// the smaller of this and an eighth of what the block cache keeps in
+/// memory, so 32 MiB of the default 256 MiB cache, and zero for a cache that
+/// keeps nothing. The blocks have to stay a small part of the cache, or the
+/// cache evicts the first blocks of a load before the lookups read them, and
+/// the lookups fetch them again.
+///
+/// The limit bounds less than the cache spends on a load, in three ways. The
+/// load checks it after each step of inodes, so it can pass it by the blocks
+/// of one step (see `INODES_PER_LOAD_STEP` in the metadata view). It counts
+/// each block's decoded bytes as the segment's index gives them, which is
+/// less than the cache charges for the decoded block. And it doesn't count
+/// the other data blocks of a segment small enough to be fetched whole,
+/// which the filter or index load inserts. The merge allowance doesn't count
+/// the loaded blocks either, because they're the block cache's, under its
+/// own budget.
+pub const MAX_KEY_LOAD_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Most decoded bytes that one operation's block memo keeps: the index,
 /// filter, and lookup blocks that the operation has read.

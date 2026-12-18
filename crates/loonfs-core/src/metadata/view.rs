@@ -10,7 +10,6 @@ use super::view_session::{LeafRevisionPreload, MetadataViewSession};
 use super::visibility::{self, MetadataVisibilityReads, VisiblePathWalk};
 use crate::error::{CoreError, Result};
 use crate::heap_bytes::HeapBytes;
-use crate::limits::MAX_KEY_LOAD_DECODED_BYTES;
 use crate::metadata::{
     AccessRevisionRecord, CommitReceiptRecord, ContentLayoutRecord, DirentryBindingRecord,
     InodeRecord, MetadataState, ResolvedVisiblePath, SubtreeTombstoneRecord,
@@ -58,14 +57,19 @@ enum LoadedRowsUse<'a> {
 /// Inodes whose rows' blocks [`MetadataView::load_inode_rows`] chooses in
 /// one step, before it checks its limit on decoded bytes.
 ///
-/// A load can pass its limit by the blocks of one step, so a step is small:
-/// 16 inodes whose rows are each in a block of their own in six families
-/// choose 96 blocks, about 6 MiB of the 64 KiB data-block target, while 64
-/// such inodes would choose 24 MiB, more than the limit itself. Each step
-/// finds its filters and indexes in the read's memo after the first step
-/// that reads them, so small steps cost little: in a warm plan of a merge of
-/// 4,000 scattered files, the loads took about 15% of the plan, and the plan
-/// was about 10% faster than with lookups that each read ahead.
+/// A load checks its limit after each step, so it can pass the limit by the
+/// blocks of one step. A step chooses, for each of its inodes, in each view
+/// and each family, at most two blocks in each run that the family's lookup
+/// rule reads: the block where the inode's key falls, and the next one when
+/// the key's rows can continue past it. So a step is small: 16 inodes whose
+/// rows are each in a block of their own in six families choose 96 blocks in
+/// one run of one view, about 6 MiB at the 64 KiB data-block target, while
+/// 64 such inodes would choose 24 MiB. A view whose lookups read every run
+/// can choose that much again in each run. Each step finds its filters and
+/// indexes in the read's memo after the first step that reads them, so small
+/// steps cost little: in a warm plan of a merge of 4,000 scattered files, the
+/// loads in four views took about 16% of the plan, and the plan was about 8%
+/// faster than with lookups that each read ahead.
 pub(crate) const INODES_PER_LOAD_STEP: usize = 16;
 
 /// A row family whose keys start with an inode ID, so the rows of inodes in
@@ -620,66 +624,114 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             .find_map(|state| state.inode_at_seq(inode_id, self.visible_seq()))
     }
 
-    /// Loads the manifest's blocks that this view's lookups of the rows of
-    /// `inode_ids`, sorted, in `families` read into the block cache, and
-    /// returns how many of the leading inodes the load covered.
+    /// Loads the manifest's blocks that the lookups of the rows of
+    /// `inode_ids`, sorted, in `families` read through each view of `views`
+    /// into the block cache, and returns how many of the leading inodes the
+    /// load covered: at least one step of them, and all of them when the
+    /// load's limit is zero.
     ///
     /// A caller that looks up the rows of many inodes in turn calls this
     /// first, so that the lookups' blocks are fetched together, then looks
     /// up the rows of the covered inodes, and then loads the rest. The load
     /// chooses the blocks of [`INODES_PER_LOAD_STEP`] inodes at a time, in
-    /// every family together (see
+    /// every view and every family (see
     /// [`VerifiedMetadataSegments::choose_key_blocks`]), and stops after the
-    /// step that takes the chosen blocks to [`MAX_KEY_LOAD_DECODED_BYTES`]
-    /// or past. It then fetches the chosen blocks that the block cache
-    /// doesn't have (see [`KeyBlockLoad::finish`]). The load reads the runs
-    /// that this view's lookups of each family read, and it skips an inode
-    /// row that the view's overlay, durable cache, or WAL tail has, because a
-    /// lookup of that row doesn't read the manifest.
+    /// step that takes the blocks that every view chose to the smallest
+    /// view's [`VerifiedMetadataSegments::key_load_limit`] or past. Each
+    /// inode of the steps it examined is covered, whatever each view chose
+    /// for it, so a caller's loads examine each inode once. The load then
+    /// fetches each view's chosen blocks that the block cache doesn't have
+    /// (see [`KeyBlockLoad::finish`]), one view after another, so the whole
+    /// call has at most
+    /// [`STORE_READS_IN_FLIGHT`](crate::in_flight::STORE_READS_IN_FLIGHT)
+    /// GETs of data blocks in
+    /// flight.
+    ///
+    /// The load reads the runs that each view's lookups of each family read,
+    /// and it skips an inode row that the view's overlay, durable cache, or
+    /// WAL tail has, because a lookup of that row doesn't read the manifest.
+    ///
+    /// The load only saves the lookups their GETs, so it doesn't fail: at
+    /// the first error it stops choosing and fetching, and returns the
+    /// inodes it covered so far. A lookup that needs a block that the load
+    /// didn't fetch reads the block itself, and returns the error of that
+    /// read.
     pub(crate) async fn load_inode_rows(
-        &self,
+        views: &[Self],
         inode_ids: &[InodeId],
         families: &[InodeRowFamily],
-    ) -> Result<usize> {
+    ) -> usize {
+        let limit = views
+            .iter()
+            .map(|view| view.manifest_segments().key_load_limit())
+            .min()
+            .unwrap_or(0);
+        if limit == 0 {
+            return inode_ids.len();
+        }
+        let mut loads: Vec<KeyBlockLoad<'a>> =
+            views.iter().map(|_| KeyBlockLoad::default()).collect();
+        let mut covered = 0;
+        'steps: for step in inode_ids.chunks(INODES_PER_LOAD_STEP) {
+            covered += step.len();
+            for (view, load) in views.iter().zip(&mut loads) {
+                if let Err(error) = view.choose_inode_rows(step, families, load).await {
+                    tracing::debug!(%error, "a load of inode rows stopped");
+                    break 'steps;
+                }
+            }
+            if loads.iter().map(KeyBlockLoad::decoded_bytes).sum::<usize>() >= limit {
+                break;
+            }
+        }
+        for (view, load) in views.iter().zip(loads) {
+            if let Err(error) = load.finish(view.manifest_segments()).await {
+                tracing::debug!(%error, "a load of inode rows stopped");
+                break;
+            }
+        }
+        covered
+    }
+
+    /// Adds the blocks that this view's lookups of the rows of `step`, sorted,
+    /// in `families` read to `load`, with the families' blocks chosen
+    /// together.
+    async fn choose_inode_rows(
+        &self,
+        step: &[InodeId],
+        families: &[InodeRowFamily],
+        load: &mut KeyBlockLoad<'a>,
+    ) -> Result<()> {
         let segments = self.manifest_segments();
         let prefix_runs = if segments.every_row_is_visible_at(self.visible_seq) {
             RunsRead::NewestAdmitted
         } else {
             RunsRead::EveryAdmitted
         };
-        let mut load = KeyBlockLoad::default();
-        let mut covered = 0;
-        for step in inode_ids.chunks(INODES_PER_LOAD_STEP) {
-            let choices = families.iter().map(|&family| {
-                let keys: Vec<LookupKey> = step
-                    .iter()
-                    .filter(|&&inode_id| {
-                        family != InodeRowFamily::Inodes
-                            || (self.overlay_or_cached_inode(inode_id).is_none()
-                                && self.tail_inode(inode_id).is_none())
-                    })
-                    .map(|&inode_id| family.lookup_key(inode_id))
-                    .collect();
-                let runs = match family {
-                    InodeRowFamily::Inodes => RunsRead::EveryAdmitted,
-                    _ => prefix_runs,
-                };
-                async move {
-                    segments
-                        .choose_key_blocks(family.row_family(), &keys, runs)
-                        .await
-                }
-            });
-            for chosen in futures::future::try_join_all(choices).await? {
-                load.add(chosen);
+        let choices = families.iter().map(|&family| {
+            let keys: Vec<LookupKey> = step
+                .iter()
+                .filter(|&&inode_id| {
+                    family != InodeRowFamily::Inodes
+                        || (self.overlay_or_cached_inode(inode_id).is_none()
+                            && self.tail_inode(inode_id).is_none())
+                })
+                .map(|&inode_id| family.lookup_key(inode_id))
+                .collect();
+            let runs = match family {
+                InodeRowFamily::Inodes => RunsRead::EveryAdmitted,
+                _ => prefix_runs,
+            };
+            async move {
+                segments
+                    .choose_key_blocks(family.row_family(), &keys, runs)
+                    .await
             }
-            covered += step.len();
-            if load.decoded_bytes() >= MAX_KEY_LOAD_DECODED_BYTES {
-                break;
-            }
+        });
+        for chosen in futures::future::try_join_all(choices).await? {
+            load.add(chosen);
         }
-        load.finish(segments).await?;
-        Ok(covered)
+        Ok(())
     }
 
     /// Returns up to `limit` of the view's inode rows after the inode

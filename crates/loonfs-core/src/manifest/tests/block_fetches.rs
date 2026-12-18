@@ -977,30 +977,32 @@ async fn a_key_load_without_a_block_cache_fetches_nothing() {
     assert_eq!(store.take_gets(), Vec::new());
 }
 
-/// Checks that a load of many inodes' rows stops after the step of inodes
-/// that takes its chosen blocks to its limit on decoded bytes, returns the
-/// inodes of the steps it chose blocks for, and that a second load from the
-/// next inode covers the rest, so the two loads fetch every block once.
-#[tokio::test]
-async fn an_inode_rows_load_stops_after_the_step_that_reaches_its_decoded_limit() {
-    use crate::limits::MAX_KEY_LOAD_DECODED_BYTES;
-    use crate::metadata::{InodeRowFamily, MetadataView, INODES_PER_LOAD_STEP};
+/// The budget of the block cache of the inode rows load tests, whose eighth
+/// is the loads' limit.
+const INODE_ROWS_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Writes a segment of binding rows with 64 KiB data blocks, and returns the
+/// segment, its index, and one inode for each block: the child of the
+/// block's first row, so each inode's rows start a block of their own.
+async fn inode_rows_segment(
+    store: &RecordingStore<LocalFsStore>,
+) -> (
+    MetadataSegmentRef,
+    Arc<Vec<SegmentIndexEntry>>,
+    Vec<InodeId>,
+) {
     let family = ApiMetadataRowFamily::DirentryBindingsByChild;
-    let temp = tempdir().expect("tempdir");
-    let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
     let mut expected = rows(0, 20_000, 1);
     expected.sort_by_key(|row| row.row_key_for_family(family));
-    let (descriptor, index) = family_segment(&store, family, &expected, 64 * 1024).await;
+    let (mut descriptor, index) = family_segment(store, family, &expected, 64 * 1024).await;
+    descriptor.family = family;
     let child = |row: &MetadataRow| {
         let MetadataRow::DirentryBinding(binding) = row else {
             panic!("the fixture has binding rows only");
         };
         binding.child_inode_id
     };
-    // The child of the first row of each block, so each inode's rows start a
-    // block of their own.
-    let inode_ids: Vec<InodeId> = (0..index.len())
+    let inode_ids = (0..index.len())
         .map(|block| {
             child(if block == 0 {
                 &expected[0]
@@ -1012,6 +1014,31 @@ async fn an_inode_rows_load_stops_after_the_step_that_reaches_its_decoded_limit(
             })
         })
         .collect();
+    (descriptor, index, inode_ids)
+}
+
+/// Checks that a load of many inodes' rows through `views` stops after the
+/// step of inodes that takes its chosen blocks to its limit, an eighth of
+/// the block cache, returns the inodes of the steps that it examined, and
+/// that a second load from the next inode covers the rest, so the two loads
+/// fetch every block of the segment's view once. With `with_empty_view`, a
+/// view whose manifest has none of the rows loads with it.
+async fn check_inode_rows_load_steps(with_empty_view: bool) {
+    use crate::limits::MAX_KEY_LOAD_DECODED_BYTES;
+    use crate::metadata::{InodeRowFamily, MetadataView, INODES_PER_LOAD_STEP};
+
+    let temp = tempdir().expect("tempdir");
+    let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
+    let (descriptor, index, inode_ids) = inode_rows_segment(&store).await;
+    let cache = MetadataSegmentCache::unshared(INODE_ROWS_CACHE_BYTES);
+    let mut runs = one_segment_runs(descriptor.clone());
+    runs[0].segments[0].family = descriptor.family;
+    let segments = scan::VerifiedMetadataSegments::from_runs(&store, &cache, runs);
+    let limit = segments.key_load_limit();
+    assert_eq!(
+        limit,
+        MAX_KEY_LOAD_DECODED_BYTES.min(INODE_ROWS_CACHE_BYTES / 8)
+    );
     let mut decoded_bytes = 0;
     let mut covered = 0;
     for step in index.chunks(INODES_PER_LOAD_STEP) {
@@ -1020,24 +1047,30 @@ async fn an_inode_rows_load_stops_after_the_step_that_reaches_its_decoded_limit(
             .map(|entry| entry.block.decoded_bytes as usize)
             .sum::<usize>();
         covered += step.len();
-        if decoded_bytes >= MAX_KEY_LOAD_DECODED_BYTES {
+        if decoded_bytes >= limit {
             break;
         }
     }
     let all = covered + 2 * INODES_PER_LOAD_STEP;
     assert!(all <= inode_ids.len(), "{all} of {} blocks", index.len());
 
-    let cache = MetadataSegmentCache::unshared(usize::MAX);
-    let mut runs = one_segment_runs(descriptor.clone());
-    runs[0].segments[0].family = family;
-    let segments = scan::VerifiedMetadataSegments::from_runs(&store, &cache, runs);
-    let view = MetadataView::over_manifest_segments(&segments, CommitSeq(1));
+    let empty = scan::VerifiedMetadataSegments::from_runs(&store, &cache, Vec::new());
+    let mut views = vec![MetadataView::over_manifest_segments(
+        &segments,
+        CommitSeq(1),
+    )];
+    if with_empty_view {
+        views.push(MetadataView::over_manifest_segments(&empty, CommitSeq(1)));
+    }
     for (start, blocks) in [(0, 0..covered), (covered, covered..all)] {
         store.reset();
         assert_eq!(
-            view.load_inode_rows(&inode_ids[start..all], &[InodeRowFamily::ParentBindings])
-                .await
-                .expect("load the inodes' rows"),
+            MetadataView::load_inode_rows(
+                &views,
+                &inode_ids[start..all],
+                &[InodeRowFamily::ParentBindings]
+            )
+            .await,
             blocks.len()
         );
         let mut gets = data_gets(&store, &descriptor);
@@ -1050,4 +1083,44 @@ async fn an_inode_rows_load_stops_after_the_step_that_reaches_its_decoded_limit(
             "the GETs cover blocks {blocks:?} once: {gets:?}"
         );
     }
+}
+
+/// Checks that a load of many inodes' rows stops after the step that takes
+/// its chosen blocks to its limit, and that the next load covers the rest.
+#[tokio::test]
+async fn an_inode_rows_load_stops_after_the_step_that_reaches_its_decoded_limit() {
+    check_inode_rows_load_steps(false).await;
+}
+
+/// Checks that a view that has none of the inodes' rows, as the target of a
+/// merge has none of the inodes that the fork created, doesn't change where
+/// a load stops: the load covers every inode that it examined, so a caller's
+/// loads examine each inode once.
+#[tokio::test]
+async fn a_view_without_the_inodes_rows_doesnt_change_where_a_load_stops() {
+    check_inode_rows_load_steps(true).await;
+}
+
+/// Checks that with a block cache that keeps nothing, a load of many inodes'
+/// rows has a limit of zero, covers every inode, and sends no GET, so a
+/// caller's lookups send what they would without the load.
+#[tokio::test]
+async fn an_inode_rows_load_with_a_cache_that_keeps_nothing_sends_no_get() {
+    use crate::metadata::{InodeRowFamily, MetadataView};
+
+    let temp = tempdir().expect("tempdir");
+    let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
+    let (descriptor, _, inode_ids) = inode_rows_segment(&store).await;
+    let cache = MetadataSegmentCache::unshared(0);
+    let mut runs = one_segment_runs(descriptor.clone());
+    runs[0].segments[0].family = descriptor.family;
+    let segments = scan::VerifiedMetadataSegments::from_runs(&store, &cache, runs);
+    assert_eq!(segments.key_load_limit(), 0);
+    let view = MetadataView::over_manifest_segments(&segments, CommitSeq(1));
+    store.reset();
+    assert_eq!(
+        MetadataView::load_inode_rows(&[view], &inode_ids, &InodeRowFamily::ALL).await,
+        inode_ids.len()
+    );
+    assert_eq!(store.take_gets(), Vec::new());
 }

@@ -6,6 +6,7 @@ use super::index_block_load::load_segment_index;
 use super::scan::{manifest_segment_for_family, segments_in_key_range, VerifiedMetadataSegments};
 use super::scan_load::ScanDescriptor;
 use crate::in_flight::STORE_READS_IN_FLIGHT;
+use crate::limits::MAX_KEY_LOAD_DECODED_BYTES;
 use crate::manifest::error::ManifestLoadError;
 use futures::{stream, StreamExt, TryStreamExt};
 use loonfs_objectstore::keys::metadata_segment_object_key;
@@ -66,6 +67,8 @@ pub(crate) enum RunsRead {
 /// which [`VerifiedMetadataSegments::choose_key_blocks`] returns.
 pub(crate) struct ChosenSegmentBlocks<'a> {
     descriptor: &'a MetadataSegmentRef,
+    /// The segment's index, the same `Arc` that the block cache and the
+    /// read's memo keep, not a copy.
     index: Arc<Vec<SegmentIndexEntry>>,
     /// Positions in `index`, in offset order.
     blocks: BTreeSet<usize>,
@@ -76,8 +79,16 @@ pub(crate) struct ChosenSegmentBlocks<'a> {
 ///
 /// A caller adds the blocks of its keys in steps (see
 /// [`VerifiedMetadataSegments::choose_key_blocks`]), checks
-/// [`Self::decoded_bytes`] after each step to bound the load, and then
-/// finishes it. A block that two keys or two families choose is loaded once.
+/// [`Self::decoded_bytes`] after each step against
+/// [`VerifiedMetadataSegments::key_load_limit`], and then finishes it. A
+/// block that two keys or two families choose is loaded once.
+///
+/// The load counts each block's decoded bytes as the segment's index gives
+/// them, which is less than the block cache charges for the decoded block
+/// (see [`HeapBytes`](crate::heap_bytes::HeapBytes)). It holds the index of
+/// each segment that it chose blocks in until it finishes. Each index is the
+/// `Arc` that the block cache keeps, not a copy, so the load adds memory
+/// only for an index that the cache evicts before the load finishes.
 #[derive(Default)]
 pub(crate) struct KeyBlockLoad<'a> {
     /// The chosen blocks of each segment, by the segment's object key.
@@ -114,7 +125,10 @@ impl<'a> KeyBlockLoad<'a> {
     /// Fetches every chosen block that the block cache doesn't have, in
     /// ranged GETs that join blocks across small gaps, with up to
     /// [`STORE_READS_IN_FLIGHT`] GETs in flight for the whole load (see
-    /// [`load_data_blocks_into_cache`]).
+    /// [`load_data_blocks_into_cache`]). A segment small enough to be fetched
+    /// whole has all its data blocks in the block cache once
+    /// [`VerifiedMetadataSegments::choose_key_blocks`] has loaded its filter
+    /// or index, so the load sends no GET for it.
     pub(crate) async fn finish<S: ObjectStore + ?Sized>(
         self,
         segments: &VerifiedMetadataSegments<'_, S>,
@@ -140,12 +154,27 @@ impl<'a> KeyBlockLoad<'a> {
 }
 
 impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
+    /// Returns the most decoded bytes of blocks that one load of many keys
+    /// chooses before it stops: the smaller of [`MAX_KEY_LOAD_DECODED_BYTES`]
+    /// and an eighth of what the block cache keeps in memory. Without a block
+    /// cache, or with one that keeps nothing, nothing could keep the blocks
+    /// for the lookups, so the limit is zero and a load chooses nothing.
+    pub(crate) fn key_load_limit(&self) -> usize {
+        self.segment_cache.map_or(0, |cache| {
+            MAX_KEY_LOAD_DECODED_BYTES.min(cache.max_memory_block_bytes() / 8)
+        })
+    }
+
     /// Returns the data blocks that lookups of `keys`, sorted, in `family`
     /// read, without fetching a data block, for a [`KeyBlockLoad`].
     ///
     /// The function loads the filters of the segments whose key range meets
     /// a key, with up to [`STORE_READS_IN_FLIGHT`] loads in flight, and tests
-    /// every key against them before it chooses any block. In each segment
+    /// every key against them before it chooses any block. It then loads the
+    /// indexes of the admitted segments, again with up to
+    /// [`STORE_READS_IN_FLIGHT`] in flight. These limits are the call's own:
+    /// they don't count the GETs of another family's call or of
+    /// [`KeyBlockLoad::finish`]. In each segment
     /// that `runs` reads for a key and whose filter admits the key, the
     /// key's block is the one where the key's lower bound falls in the
     /// segment's index, and the block after it too when the key's rows can
@@ -260,17 +289,15 @@ impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
                     &key.lower_bound,
                     key.upper_bound.as_deref(),
                 ) {
-                    let position = candidates[run_start..]
-                        .iter()
-                        .rposition(|candidate| std::ptr::eq(candidate.descriptor, descriptor))
-                        .map(|position| run_start + position)
-                        .unwrap_or_else(|| {
-                            candidates.push(ScanDescriptor {
-                                descriptor,
-                                max_seq: run.run_seq,
-                            });
-                            candidates.len() - 1
+                    let added = candidates.len() > run_start
+                        && std::ptr::eq(candidates[candidates.len() - 1].descriptor, descriptor);
+                    if !added {
+                        candidates.push(ScanDescriptor {
+                            descriptor,
+                            max_seq: run.run_seq,
                         });
+                    }
+                    let position = candidates.len() - 1;
                     run_candidates.push(position);
                 }
                 runs_candidates.push(run_candidates);

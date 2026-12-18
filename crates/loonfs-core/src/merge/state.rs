@@ -136,6 +136,51 @@ pub(super) struct StateReader<'a, 'store, S: ObjectStore + ?Sized> {
     paths: MeasuredPaths,
 }
 
+/// The inodes that a walk reads the states of in inode ID order, which it
+/// takes in steps whose rows' blocks it loads first.
+///
+/// If each lookup of a walk fetched its own block when it ran, the walk
+/// would wait for one GET after another. Before the walk reads the next
+/// inodes' states, [`Self::next`] loads the blocks of the rows that
+/// [`StateReader::state`] reads by inode ID for those inodes, in every
+/// reader that the walk reads them through (see
+/// [`MetadataView::load_inode_rows`]), and returns the inodes that the load
+/// covered. The rows of the inodes' ancestors, whose IDs the lookups find as
+/// they run, aren't loaded, so each lookup of an ancestor's row fetches its
+/// block when it runs.
+pub(super) struct LoadedSteps {
+    inode_ids: Vec<InodeId>,
+    start: usize,
+}
+
+impl LoadedSteps {
+    /// Returns the steps of `inode_ids`, sorted.
+    pub(super) fn new(inode_ids: Vec<InodeId>) -> Self {
+        Self {
+            inode_ids,
+            start: 0,
+        }
+    }
+
+    /// Loads the blocks of the rows of the next inodes through `readers`,
+    /// and returns the inodes that the load covered, or `None` after the
+    /// last inode.
+    pub(super) async fn next<S: ObjectStore + ?Sized>(
+        &mut self,
+        readers: &[&StateReader<'_, '_, S>],
+    ) -> Option<&[InodeId]> {
+        let rest = &self.inode_ids[self.start..];
+        if rest.is_empty() {
+            return None;
+        }
+        let views: Vec<_> = readers.iter().map(|reader| reader.view).collect();
+        let covered = MetadataView::load_inode_rows(&views, rest, &InodeRowFamily::ALL).await;
+        let step = self.start..self.start + covered;
+        self.start = step.end;
+        Some(&self.inode_ids[step])
+    }
+}
+
 /// A path cache that adds the bytes of each entry to the plan's memory as
 /// the entry is inserted.
 struct MeasuredPaths {
@@ -174,23 +219,6 @@ impl<'a, 'store, S: ObjectStore + ?Sized> StateReader<'a, 'store, S> {
 
     pub(super) fn session(&mut self) -> &mut MetadataViewSession<'a, 'store, S> {
         &mut self.session
-    }
-
-    /// Loads the blocks of the rows that [`Self::state`] reads by inode ID
-    /// for the inodes of `inode_ids`, sorted, into the block cache, and
-    /// returns how many of the leading inodes the load covered (see
-    /// [`MetadataView::load_inode_rows`]).
-    ///
-    /// A plan reads the state of every inode that the fork's commits touch,
-    /// in inode ID order. If each lookup fetched its own block when it ran,
-    /// the plan would wait for one GET after another. After this load, the
-    /// lookups of the covered inodes' rows find their blocks in the block
-    /// cache. The rows of the inodes' ancestors, whose IDs the lookups find
-    /// as they run, aren't loaded.
-    pub(super) async fn load(&self, inode_ids: &[InodeId]) -> Result<usize> {
-        self.view
-            .load_inode_rows(inode_ids, &InodeRowFamily::ALL)
-            .await
     }
 
     /// Reads `inode_id`'s state, or `None` when the inode doesn't exist at

@@ -8,7 +8,7 @@ use super::operations::{
     access_update, attributes_update, create_plan, delete_change, move_change, restore_change,
     revision_update, InodePlan,
 };
-use super::state::StateReader;
+use super::state::{LoadedSteps, StateReader};
 use super::MergeAllowance;
 use crate::commit::wal_size::{covered_ranges_bytes, merge_operation_bytes};
 use crate::error::{CoreError, MergeBound, Result};
@@ -195,22 +195,25 @@ async fn measure_net_change<S: ObjectStore + ?Sized>(
     // A range whose net change is empty plans no operation, so the fixed
     // bytes are checked before the loop as well as with each inode.
     memory.check_planned(planned_bytes)?;
-    for inode_id in commits.touched {
-        let operations = match inode_change(&mut source, &mut before, fork, inode_id).await? {
-            Some(change) => net_change_operations(start, fork, inode_id, &change).await?,
-            None => Vec::new(),
-        };
-        for operation in operations {
-            let layout_extents = match operation.content_ref() {
-                Some(content_ref) => {
-                    Some(fork_layout_extents(end, &fork_view.wal_tail, pool_id, content_ref).await?)
-                }
-                None => None,
+    let mut steps = LoadedSteps::new(commits.touched.into_iter().collect());
+    while let Some(step) = steps.next(&[&source, &before]).await {
+        for &inode_id in step {
+            let operations = match inode_change(&mut source, &mut before, fork, inode_id).await? {
+                Some(change) => net_change_operations(start, fork, inode_id, &change).await?,
+                None => Vec::new(),
             };
-            planned_bytes =
-                planned_bytes.saturating_add(merge_operation_bytes(&operation, layout_extents));
+            for operation in operations {
+                let layout_extents = match operation.content_ref() {
+                    Some(content_ref) => Some(
+                        fork_layout_extents(end, &fork_view.wal_tail, pool_id, content_ref).await?,
+                    ),
+                    None => None,
+                };
+                planned_bytes =
+                    planned_bytes.saturating_add(merge_operation_bytes(&operation, layout_extents));
+            }
+            memory.check_planned(planned_bytes)?;
         }
-        memory.check_planned(planned_bytes)?;
     }
     Ok(())
 }

@@ -6,7 +6,7 @@
 
 use super::classify::{Classifier, SubtreeCheck};
 use super::operations::{BindingChange, Skip};
-use super::state::StateReader;
+use super::state::{LoadedSteps, StateReader};
 use super::targets::Targets;
 use super::{
     ensure_range_start_retained, fork_point, merge_start, range_start, rebase_basis,
@@ -267,14 +267,21 @@ impl<'v, S: ObjectStore + ?Sized> Classifier<'v, S> {
         let mut parts = Vec::with_capacity(2);
         // A directory that an earlier replay commit created has no path at
         // the new fork's fork point, and nothing below it changed before.
+        // The checks are in inode ID order, because the plans that add them
+        // are.
         let mut snapshot_head = StateReader::new(snapshot.metadata_view(), &self.memory);
         let mut snapshot_paths = Vec::with_capacity(checks.len());
-        for (index, check) in checks.iter().enumerate() {
-            let path = snapshot_head
-                .state(check.directory)
-                .await?
-                .and_then(|state| state.path);
-            snapshot_paths.extend(path.map(|path| (index, path)));
+        let mut steps = LoadedSteps::new(checks.iter().map(|check| check.directory).collect());
+        let mut index = 0;
+        while let Some(step) = steps.next(&[&snapshot_head]).await {
+            for &directory in step {
+                let path = snapshot_head
+                    .state(directory)
+                    .await?
+                    .and_then(|state| state.path);
+                snapshot_paths.extend(path.map(|path| (index, path)));
+                index += 1;
+            }
         }
         if !snapshot_paths.is_empty() {
             parts.push(HistoryPart {
