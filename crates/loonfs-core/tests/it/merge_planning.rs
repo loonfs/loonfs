@@ -3085,11 +3085,16 @@ async fn directories_family() -> (Family, std::collections::BTreeMap<String, (bo
 /// 200 directories. A lookup of an odd directory's binding row would fetch
 /// the directory's block alone, because the blocks around it are cached, so
 /// without the ancestors' loads the merge sends 210 GETs of the child
-/// binding segments' data blocks (220 of data blocks in all). A merge whose
-/// lookups each read ahead, with no loads, sends 16 (and 24 in all), and
-/// so does this merge, from its loads. The engines have the runtime's
-/// default block cache of 256 MiB, so each load's limit is the 32 MiB that
-/// it is in a runtime.
+/// binding segments' data blocks (220 of data blocks in all), about 27 in
+/// each of them. A merge whose lookups each read ahead, with no loads, sends
+/// 16 (and 24 in all), and this merge sends 24 or 25, from its loads, and
+/// at most two in any segment. The count depends on the fixture, not on
+/// timing: the inode IDs are random, so the segments' sizes and filters
+/// differ between fixtures, and a filter that admits a key that its segment
+/// doesn't hold makes a load fetch a block there. So the test checks the
+/// GETs of each segment instead of the total. The engines have the
+/// runtime's default block cache of 256 MiB, so each load's limit is the 32
+/// MiB that it is in a runtime.
 #[tokio::test]
 async fn a_merge_loads_the_rows_of_its_inodes_ancestors_too() {
     use loonfs_test_support::stores::RecordingStore;
@@ -3124,27 +3129,25 @@ async fn a_merge_loads_the_rows_of_its_inodes_ancestors_too() {
         .expect("plan")
         .into_candidate()
         .expect("no conflict");
-    // Whether each GET of data blocks alone was of a child binding segment.
-    let data_gets: Vec<bool> = [&main_store, &fork_store]
-        .into_iter()
-        .flat_map(|store| store.take_gets())
-        .filter_map(|(key, range)| {
-            let (bindings, data_end) = data_ends.get(&key)?;
-            (range?.1 <= *data_end).then_some(*bindings)
-        })
-        .collect();
-    let binding_data_gets = data_gets.iter().filter(|bindings| **bindings).count();
+    // The GETs of data blocks alone in each segment, by store, and whether
+    // the segment holds child bindings.
+    let mut data_gets: std::collections::BTreeMap<(usize, String), (bool, usize)> =
+        std::collections::BTreeMap::new();
+    for (side, store) in [&main_store, &fork_store].into_iter().enumerate() {
+        for (key, range) in store.take_gets() {
+            let Some(&(bindings, data_end)) = data_ends.get(&key) else {
+                continue;
+            };
+            if range.is_some_and(|range| range.1 <= data_end) {
+                data_gets.entry((side, key)).or_insert((bindings, 0)).1 += 1;
+            }
+        }
+    }
     assert!(
-        binding_data_gets > 0,
+        data_gets.values().any(|(bindings, _)| *bindings),
         "the loads fetched the child binding segments' blocks"
     );
-    assert!(
-        binding_data_gets <= 16,
-        "{binding_data_gets} GETs of child binding data blocks"
-    );
-    assert!(
-        data_gets.len() <= 24,
-        "{} GETs of data blocks",
-        data_gets.len()
-    );
+    for ((_, key), (_, gets)) in &data_gets {
+        assert!(*gets <= 2, "{gets} GETs of data blocks of {key}");
+    }
 }

@@ -7,14 +7,14 @@ use crate::heap_bytes::HeapBytes;
 use crate::limits::MAX_INODES_PER_LOAD;
 use crate::metadata::{
     AccessRevisionRecord, AttributesRevisionRecord, InodeRowFamily, MetadataView,
-    MetadataViewSession, MetadataVisibilityReads, RevisionRecord,
+    MetadataViewSession, RevisionRecord,
 };
 use crate::path::read::{resolve_visible_inode, AncestorPaths};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::DeltaPosition;
 use loonfs_types::{
     AbsolutePath, AccessGrants, Attributes, InodeId, InodeKind, MergeConflictRevision,
-    MergeConflictVersion, ROOT_INODE_ID,
+    MergeConflictVersion,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -159,12 +159,16 @@ pub(super) struct StateReader<'a, 'store, S: ObjectStore + ?Sized> {
 /// sessions end with the step. A parent that it can't find without a store
 /// request ends that chain, and the walk's own lookups read the rest.
 ///
-/// In each view, the pass looks up the parent of the listed inodes and then
-/// of that view's own ancestors of them, and it stops where `state`'s walk
-/// up stops (see [`next_ancestor`]). Each view keeps the ancestors whose
-/// parents it looked up, so it looks each one up once in the walk, and the
-/// walk keeps one set of the ancestors that it loaded, so a directory is
-/// loaded once, in every view. A step's pass looks up the parents of at most
+/// In each view, the pass follows the current parent bindings up from the
+/// listed inodes, one lookup for each inode. A view's chain stops at the
+/// root, at an inode without a current binding, at a parent that the view
+/// already looked up, and at a miss in the cache. A chain that went above
+/// a deletion in the trash, where `state`'s walk stops, would only load a
+/// few more blocks, inside the cap, and a delete unbinds the deleted inode,
+/// so it stops there too. Each view keeps the ancestors whose parents it looked
+/// up, so it looks each one up once in the walk, and the walk keeps one set
+/// of the ancestors that it loaded, so a directory is loaded once, in every
+/// view. A step's pass looks up the parents of at most
 /// [`MAX_INODES_PER_LOAD`] ancestors.
 ///
 /// With a load limit of zero (see [`MetadataView::key_load_limit`]), a walk
@@ -235,9 +239,9 @@ impl LoadedSteps {
 /// found and hasn't looked up before, which `looked_up` keeps for each view.
 /// A lookup that would need a store request ends its chain. Each level loads
 /// the parents that any view found and that neither `loaded` nor the step
-/// has, in as many loads as they take. The pass ends when no view has a
-/// frontier left, or after it looked up the parents of `max_ancestors`
-/// ancestors.
+/// has, in as many loads as they take. The pass looks up the parents of at
+/// most `max_ancestors` ancestors, and ends when no view has a frontier
+/// left.
 async fn load_ancestors<S: ObjectStore + ?Sized>(
     views: &[MetadataView<'_, '_, S>],
     step: &[InodeId],
@@ -255,7 +259,6 @@ async fn load_ancestors<S: ObjectStore + ?Sized>(
         .map(|(view, segments)| view.cache_only(segments).session())
         .collect();
     let mut frontiers = vec![step.to_vec(); views.len()];
-    let mut listed = true;
     let mut ancestors_looked_up = 0;
     while frontiers.iter().any(|frontier| !frontier.is_empty()) {
         let mut level = BTreeSet::new();
@@ -264,31 +267,25 @@ async fn load_ancestors<S: ObjectStore + ?Sized>(
             .zip(&mut frontiers)
             .zip(looked_up.iter_mut())
         {
-            let mut parents = BTreeSet::new();
+            let mut parents = Vec::new();
             for &inode_id in frontier.iter() {
-                if !listed {
-                    if ancestors_looked_up == max_ancestors {
-                        break;
-                    }
-                    if !looked_up.insert(inode_id) {
-                        continue;
-                    }
-                    ancestors_looked_up += 1;
-                }
                 // A boxed lookup keeps the cache-only reads' futures out of
                 // the type of every future that awaits the pass.
                 let lookup: Pin<Box<dyn Future<Output = _> + Send + '_>> =
-                    Box::pin(next_ancestor(session, inode_id, listed));
-                if let Ok(Some(parent)) = lookup.await {
-                    if !looked_up.contains(&parent) {
-                        parents.insert(parent);
-                    }
-                    if !loaded.contains(&parent) && step.binary_search(&parent).is_err() {
-                        level.insert(parent);
-                    }
+                    Box::pin(session.current_parent_binding_for_child(inode_id));
+                let Ok(Some(binding)) = lookup.await else {
+                    continue;
+                };
+                let parent = binding.parent_inode_id;
+                if !loaded.contains(&parent) && step.binary_search(&parent).is_err() {
+                    level.insert(parent);
+                }
+                if ancestors_looked_up < max_ancestors && looked_up.insert(parent) {
+                    ancestors_looked_up += 1;
+                    parents.push(parent);
                 }
             }
-            *frontier = parents.into_iter().collect();
+            *frontier = parents;
         }
         let level: Vec<_> = level.into_iter().collect();
         let mut start = 0;
@@ -301,36 +298,7 @@ async fn load_ancestors<S: ObjectStore + ?Sized>(
             start += covered;
         }
         loaded.extend(level);
-        if ancestors_looked_up == max_ancestors {
-            break;
-        }
-        listed = false;
     }
-}
-
-/// Returns the parent that [`StateReader::state`]'s walk up from `inode_id`
-/// reads next, or `None` where that walk stops: at the root, at an inode
-/// with a deletion in the trash, at an inode without a current parent
-/// binding, and, when `inode_id` is `listed` (one of the walk's own inodes),
-/// at an inode that doesn't exist at the view's sequence, whose state reads
-/// no ancestor. It reads the rows that the visibility check of `state` reads
-/// for each inode on the way up, with the same rules, at the session's
-/// sequence.
-async fn next_ancestor<S: ObjectStore + ?Sized>(
-    session: &mut MetadataViewSession<'_, '_, S>,
-    inode_id: InodeId,
-    listed: bool,
-) -> Result<Option<InodeId>> {
-    if listed && session.inode_at_seq(inode_id).await?.is_none() {
-        return Ok(None);
-    }
-    if inode_id == ROOT_INODE_ID || session.find_deletion_in_trash(inode_id).await?.is_some() {
-        return Ok(None);
-    }
-    Ok(session
-        .current_parent_binding_for_child(inode_id)
-        .await?
-        .map(|binding| binding.parent_inode_id))
 }
 
 /// A path cache that adds the bytes of each entry to the plan's memory as
@@ -435,6 +403,7 @@ mod tests {
     use crate::MergeAllowance;
     use loonfs_objectstore::local_fs_store::LocalFsStore;
     use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
+    use loonfs_types::ROOT_INODE_ID;
     use loonfs_types::{CommitId, CommitSeq, FilesystemEvent, NamespaceId};
 
     fn memory() -> Arc<PlanningMemory> {
