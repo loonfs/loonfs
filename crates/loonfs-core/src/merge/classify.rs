@@ -59,7 +59,9 @@ pub(super) struct Classifier<'v, S: ObjectStore + ?Sized> {
     /// whose change the merge applies.
     pub(super) fork_authorizer: Authorizer<'v>,
     /// The fork's state at the head that the plan read, where the subject
-    /// also needs `read` when the range ends below that head. When the plan
+    /// also needs `read` when the range ends below that head, and `history`
+    /// on a file whose revision that the merge takes is no longer the
+    /// file's current one there. When the plan
     /// reads the fork through the snapshot that it took of the fork's folded
     /// head, that head is the snapshot's. A range that ends at the head
     /// reads nothing through it.
@@ -124,6 +126,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         else {
             return Ok(());
         };
+        let target = self.target.state(inode_id).await?;
         if source.is_visible() {
             // The subject needs `read` at the end of the range and at the
             // fork's head, so neither a grant revoked after the end nor one
@@ -145,9 +148,30 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                     Absence::Inode,
                 )
                 .await?;
+                // A change that takes a file revision that the fork no longer
+                // has as the inode's current one at its head also needs
+                // `history` there, as a direct read of that revision does.
+                let taken = source.revision.as_ref().filter(|_| {
+                    target
+                        .as_ref()
+                        .is_none_or(|target| changed.content && !source.same_content(target))
+                });
+                if let (Some(taken), Authorizer::Subject { .. }) = (taken, &self.fork_authorizer) {
+                    let current = self.fork_head.view().latest_revision_head(inode_id).await?;
+                    if current.is_none_or(|current| current.revision_no != taken.revision_no) {
+                        require(
+                            &self.fork_authorizer,
+                            self.fork_head.session(),
+                            inode_id,
+                            AccessRight::History.into(),
+                            Absence::Inode,
+                        )
+                        .await?;
+                    }
+                }
             }
         }
-        match self.target.state(inode_id).await? {
+        match target {
             None => self.plan_create(inode_id, &source).await,
             Some(target) => self.plan_change(inode_id, &source, &target, &changed).await,
         }
