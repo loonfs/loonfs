@@ -395,18 +395,22 @@ pub enum CoreError {
         actual: CommitSeq,
     },
     /// A read or a publication on a manifest that a newer manifest replaced
-    /// found the manifest, or a metadata segment it lists, missing. Garbage
-    /// collection keeps the current manifest and the manifests that
-    /// snapshots keep, with their segments, so it can delete a replaced
-    /// manifest and that manifest's segments. A read runs again at the
-    /// current manifest, and the publisher plans the commit again on it. A
-    /// client sees this error when every attempt found its manifest replaced.
+    /// found the manifest, a metadata segment it lists, or a content object
+    /// that its layouts list, missing. Garbage collection keeps the current
+    /// manifest and the manifests that snapshots keep, with their segments
+    /// and the content objects of their layouts, so it can delete a replaced
+    /// manifest, that manifest's segments, and an object that only that
+    /// manifest's layouts list. A read runs again at the current manifest,
+    /// and the publisher plans the commit again on it. A read view or a file
+    /// stream returns this error at once, and its caller captures a new view
+    /// or opens a new stream through a strong read. A client sees this error
+    /// when every attempt found its manifest replaced.
     /// The code is `store_contention`, with the cause `lost_race`, for a
     /// read view and an ordinary read alike. `namespace_id` is the
     /// namespace whose manifest was replaced, which can differ from the
     /// namespace that the read started from, such as a merge's fork.
     #[error(
-        "manifest `{replaced_manifest_no}` was replaced by manifest `{current_manifest_no}`, and it or a segment it lists is missing"
+        "manifest `{replaced_manifest_no}` was replaced by manifest `{current_manifest_no}`, and it, a segment it lists, or a content object that its layouts list is missing"
     )]
     ManifestReplaced {
         namespace_id: NamespaceId,

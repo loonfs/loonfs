@@ -582,7 +582,10 @@ impl ReadView {
     /// Requires namespace administrator access. Content must be published in
     /// this view, including through a fork. Otherwise returns
     /// `path_not_found` without reading content bytes. A published reference
-    /// whose object collection reclaimed also returns `path_not_found`.
+    /// whose content object a collection deleted also returns
+    /// `path_not_found` while the view's manifest is current or its snapshot
+    /// is valid, and `store_contention` after a newer manifest replaced the
+    /// view's manifest.
     pub async fn read_content(&self, content_ref: &ContentRef, max_bytes: u64) -> Result<Vec<u8>> {
         let _permit = self.admit().await;
         self.read(

@@ -100,13 +100,17 @@ impl<M: crate::Mode> Namespace<M> {
     /// Runs `read`, which captures its own read views of this namespace and
     /// reads through them. A read through a view returns `ManifestReplaced`
     /// when a newer manifest replaced the view's manifest and a collection
-    /// removed that manifest's segments. Each time `read` returns that error,
-    /// this method drops the runtime's cached head of the namespace whose
-    /// manifest was replaced and runs `read` again, so the next run's views
-    /// load that namespace's head from the store, up to `MAX_CONTENTION_ATTEMPTS` runs
-    /// in all. An ordinary read of the namespace runs again the same way. If
-    /// every run returns `ManifestReplaced`, this method returns
-    /// `store_contention`.
+    /// removed that manifest's segments, or a content object that only that
+    /// manifest's layouts list. This method runs `read` again each time
+    /// `read` returns that error, up to `MAX_CONTENTION_ATTEMPTS` runs in all,
+    /// and returns `store_contention` if every run returns it. The check that
+    /// returns the error has already dropped the runtime's cached head of the
+    /// namespace whose manifest was replaced, so a later run's view loads that
+    /// head from the store, unless a writer position of this runtime serves
+    /// an eventual read until the position settles. A `read` that captures
+    /// eventual views can then get the error on every run, so `read` should
+    /// capture its views through a strong read, as an ordinary read's later
+    /// runs do.
     pub async fn read_through_views<T, F, Fut>(&self, read: F) -> Result<T>
     where
         F: FnMut() -> Fut,
@@ -450,8 +454,11 @@ impl<M: crate::Mode> Namespace<M> {
     ///
     /// Requires namespace administrator access. Content must be published in
     /// the namespace's read view, including through a fork. Otherwise returns
-    /// `path_not_found` without reading content bytes. A published reference
-    /// whose object collection reclaimed also returns `path_not_found`.
+    /// `path_not_found` without reading content bytes. A content object
+    /// missing under a replaced manifest makes the read run again on the
+    /// current manifest, whose layout can list a newer object with the same
+    /// bytes. A published reference whose object is missing under the
+    /// current manifest returns `path_not_found`.
     ///
     /// `max_bytes` is checked against the declared size before fetching. It is
     /// independent of the deployment's download limit so callers can apply a

@@ -44,21 +44,21 @@ async fn current_manifest<S: ObjectStore + ?Sized>(
 /// layout row that lists A is in a delta run that the next compaction merges,
 /// and `/a` has a committed, unfolded append of `BIG` bytes. The store can
 /// park the next WAL put or manifest put, and lose the response to a WAL put
-/// that it applies.
-struct SharedObject {
+/// that it applies. The tests of reads after a fold and a compaction share it.
+pub(super) struct SharedObject {
     temp_dir: tempfile::TempDir,
-    store: Arc<BlockingStore<FailStore<LocalFsStore>>>,
+    pub(super) store: Arc<BlockingStore<FailStore<LocalFsStore>>>,
     recorder: Arc<DefaultMetricsRecorder>,
-    namespace_id: NamespaceId,
-    writer: crate::LoonFs<crate::Writable>,
-    namespace: crate::Namespace<crate::Writable>,
-    pool_id: loonfs_types::PoolId,
-    a_bytes: Vec<u8>,
-    objects_before: Vec<String>,
+    pub(super) namespace_id: NamespaceId,
+    pub(super) writer: crate::LoonFs<crate::Writable>,
+    pub(super) namespace: crate::Namespace<crate::Writable>,
+    pub(super) pool_id: loonfs_types::PoolId,
+    pub(super) a_bytes: Vec<u8>,
+    pub(super) objects_before: Vec<String>,
 }
 
 impl SharedObject {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let temp_dir = tempdir().expect("tempdir");
         let namespace_id = NamespaceId::parse("dropped-extent").expect("namespace id");
         let wal = KeyPredicate::prefix(wal_prefix(&namespace_id));
@@ -148,8 +148,14 @@ impl SharedObject {
 
     /// Returns a new store handle on the namespace's directory, with no
     /// blocking predicate in front of it.
-    fn plain_store(&self) -> SharedStore {
+    pub(super) fn plain_store(&self) -> SharedStore {
         Arc::new(LocalFsStore::new(self.temp_dir.path()).expect("store"))
+    }
+
+    /// Returns the namespace's directory, for a test that puts a store of
+    /// its own in front of it.
+    pub(super) fn root(&self) -> &Path {
+        self.temp_dir.path()
     }
 
     /// Starts an append to `/b`, which plans from a view whose layout of
@@ -221,7 +227,7 @@ impl SharedObject {
 
     /// Runs a pool collection that sees every content object as older than
     /// the grace window, and returns the content objects that it deleted.
-    async fn collect(&self) -> Vec<String> {
+    pub(super) async fn collect(&self) -> Vec<String> {
         let content_prefix = loonfs_objectstore::keys::content_prefix(&self.pool_id);
         let aged = MetadataMapStore::aged(
             self.plain_store(),

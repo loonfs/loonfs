@@ -1,15 +1,16 @@
 //! The verified streaming read of a content object, whole or in a range.
 
+use crate::cache::MetadataSegmentCache;
 use crate::error::{CoreError, Result};
-use crate::object_cache::ObjectCache;
+use crate::namespace::store::NamespaceStore;
+use crate::segment::{KeptBy, SegmentKeeper};
 use crate::storage::content::{describe_checksum, DurableContentValidationError};
 use crate::storage::content_location::{object_checksum_for_reference, ContentLocation};
 use bytes::Bytes;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::options::ReadRange;
-use loonfs_types::{ContentRef, ContentVerifier, PathEntry};
+use loonfs_types::{ContentRef, ContentVerifier, ManifestNo, PathEntry};
 use std::num::NonZeroU64;
-use std::sync::Arc;
 
 /// The bytes of a file that a [`FileContentStream`] returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +73,9 @@ enum StreamCheck {
 /// Verification completes when [`Self::next_chunk`] returns `None`. A caller
 /// that stops earlier has not verified the complete object.
 pub struct FileContentStream<S> {
-    store: S,
+    /// The components of the stream's namespace, as the read that opened the
+    /// stream has them.
+    namespace: NamespaceStore<S>,
     entry: Option<PathEntry>,
     location: ContentLocation,
     content_ref: ContentRef,
@@ -82,24 +85,33 @@ pub struct FileContentStream<S> {
     /// Start offset of the next ranged read.
     next_offset: u64,
     check: StreamCheck,
-    /// Where ranged reads look for content objects before the store.
-    object_cache: Arc<ObjectCache>,
     /// A whole reference read in one chunk, kept until the stream verifies
-    /// it so that `object_cache` can keep the verified bytes.
+    /// it so that the namespace's object cache can keep the verified bytes.
     unverified_object: Option<Bytes>,
+    /// The keeper of the manifest whose layout the stream reads, which the
+    /// stream checks when it finds a content object missing.
+    kept_by: KeptBy,
+    /// The number of that manifest.
+    manifest_no: ManifestNo,
 }
 
 impl<S: ObjectStore> FileContentStream<S> {
     /// Opens a stream over `range` of the content, which the caller has
-    /// checked with [`StreamRange::ensure_within`].
+    /// checked with [`StreamRange::ensure_within`]. `location` comes from the
+    /// layout of manifest `manifest_no`, which `kept_by` keeps.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a part of the stream that only its opener has"
+    )]
     pub(crate) async fn open(
-        store: S,
+        namespace: NamespaceStore<S>,
         location: ContentLocation,
         entry: Option<PathEntry>,
         content_ref: ContentRef,
         chunk_bytes: NonZeroU64,
         range: StreamRange,
-        object_cache: Arc<ObjectCache>,
+        kept_by: KeptBy,
+        manifest_no: ManifestNo,
     ) -> std::result::Result<Self, DurableContentValidationError> {
         let (start_offset, check) = match range {
             StreamRange::Whole { start_offset } => (
@@ -114,7 +126,7 @@ impl<S: ObjectStore> FileContentStream<S> {
             }
         };
         Ok(Self {
-            store,
+            namespace,
             entry,
             location,
             content_ref,
@@ -122,8 +134,9 @@ impl<S: ObjectStore> FileContentStream<S> {
             start_offset,
             next_offset: start_offset,
             check,
-            object_cache,
             unverified_object: None,
+            kept_by,
+            manifest_no,
         })
     }
 
@@ -181,7 +194,22 @@ impl<S: ObjectStore> FileContentStream<S> {
     ///
     /// A resumed stream must receive its complete prefix before this method is
     /// called.
-    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>> {
+    ///
+    /// A content object missing from the store returns `manifest_replaced`
+    /// when a newer manifest replaced the manifest whose layout the stream
+    /// reads, and the caller opens a new stream through a strong read, which
+    /// reads the current manifest. While that manifest is kept, the missing
+    /// object returns `namespace_corrupt` (see
+    /// [`SegmentKeeper::content_error`]).
+    ///
+    /// The check that tells the two apart loads the current manifest inside
+    /// this call, through a segment cache of its own, so it joins no load of
+    /// metadata that another read shares, even if the caller stops polling
+    /// this call. The stream keeps no request or load between calls.
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>>
+    where
+        S: Clone,
+    {
         if let StreamCheck::Whole(verifier) = &self.check {
             verifier
                 .ensure_resumed_prefix_complete()
@@ -190,7 +218,19 @@ impl<S: ObjectStore> FileContentStream<S> {
                     folded: incomplete.prefix_bytes,
                 })?;
         }
-        Ok(self.next_verified_chunk().await?)
+        match self.next_verified_chunk().await {
+            Ok(chunk) => Ok(chunk),
+            Err(missing @ DurableContentValidationError::MissingContentObject { .. }) => {
+                let checks = NamespaceStore {
+                    segment_cache: std::sync::Arc::new(MetadataSegmentCache::unshared(0)),
+                    ..self.namespace.clone()
+                };
+                Err(SegmentKeeper::new(checks, self.kept_by.clone())
+                    .content_error(self.manifest_no, missing)
+                    .await)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(super) async fn next_verified_chunk(
@@ -207,7 +247,9 @@ impl<S: ObjectStore> FileContentStream<S> {
                 .single_object_key()
                 .zip(self.unverified_object.take())
             {
-                self.object_cache.insert_content(object_key, &bytes);
+                self.namespace
+                    .object_cache
+                    .insert_content(object_key, &bytes);
             }
             return Ok(None);
         }
@@ -218,8 +260,8 @@ impl<S: ObjectStore> FileContentStream<S> {
         let (bytes, object_checksum) = self
             .location
             .read_range(
-                &self.store,
-                Some(&self.object_cache),
+                &self.namespace.store,
+                Some(&self.namespace.object_cache),
                 self.next_offset,
                 end_exclusive,
             )
@@ -365,13 +407,14 @@ mod tests {
             .ensure_within(content_ref.size_bytes)
             .expect("the test opens a range inside the content");
         FileContentStream::open(
-            store,
+            crate::test_support::namespace_store(store, &test_entry().namespace_id),
             super::ContentLocation::whole(&pool_id(), content_ref),
             Some(test_entry()),
             content_ref.clone(),
             test_chunk_bytes(),
             range,
-            Arc::new(ObjectCache::unshared(0, 0)),
+            KeptBy::Current,
+            ManifestNo(1),
         )
         .await
     }
@@ -860,11 +903,38 @@ mod tests {
     #[tokio::test]
     async fn a_streamed_read_reports_a_missing_object_on_its_first_range() {
         let (_temp_dir, store) = test_store();
+        // The stream reads the namespace's current manifest, so the missing
+        // object stays the store read's own error.
+        let namespace_id = test_entry().namespace_id;
+        crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &crate::test_support::writer_at("writer", 1),
+        )
+        .create()
+        .await
+        .expect("create the namespace");
+        let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+        let current = namespace
+            .load_current_manifest()
+            .await
+            .expect("load the current manifest")
+            .payload()
+            .manifest_no;
         let content_ref = content_ref(b"never stored");
 
-        let mut stream = open_stream(&store, &content_ref)
-            .await
-            .expect("open stream");
+        let mut stream = FileContentStream::open(
+            namespace,
+            super::ContentLocation::whole(&pool_id(), &content_ref),
+            Some(test_entry()),
+            content_ref.clone(),
+            test_chunk_bytes(),
+            StreamRange::Whole { start_offset: 0 },
+            KeptBy::Current,
+            current,
+        )
+        .await
+        .expect("open stream");
         let err = stream.next_chunk().await.expect_err("missing object");
         assert_matches!(
             err,

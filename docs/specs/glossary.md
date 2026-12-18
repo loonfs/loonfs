@@ -187,7 +187,7 @@ The stored state of one upload under the namespace's [pool](#pool) prefix, consi
 
 ### Presigned URL
 
-A short-lived URL (15 minutes in the reference implementation) signed by the server for direct client-to-provider transfer, returned in an `access` object of kind `presigned_url` with required signed headers. Anyone possessing the URL can use it until it expires. See [Download transport](api.md#610-download-transport).
+A short-lived URL (15 minutes in the reference implementation) signed by the server for direct client-to-provider transfer, returned in an `access` object of kind `presigned_url` with required signed headers. Anyone possessing the URL can use it until it expires, unless a fold has since moved its bytes (see [Publication and collection timing](format.md#c1-publication-and-collection-timing)). See [Download transport](api.md#610-download-transport).
 
 ### Admission evidence
 
@@ -352,7 +352,7 @@ A live read using `eventual` [consistency](#consistency). While the cached head 
 
 ### Revalidation bound
 
-The 20-minute ceiling (`READ_REVALIDATION_BOUND_MS`) on `max_staleness_ms` and manifest check intervals. Past this bound, cached views always re-confirm before serving reads. Because the 24-hour [grace window](#grace-window) exceeds this bound plus presigned URL lifetime and clock skew, content referenced by a cached view stays valid until download URLs issued from it expire. See [Read consistency](api.md#read-consistency) and [Replaying the visible WAL](format.md#42-replaying-the-visible-wal).
+The 20-minute ceiling (`READ_REVALIDATION_BOUND_MS`) on `max_staleness_ms` and manifest check intervals. Past this bound, cached views always re-confirm before serving reads. Because the 24-hour [grace window](#grace-window) exceeds this bound plus presigned URL lifetime and clock skew, a revision that was current when a cached view was confirmed stays referenced until download URLs issued from the view for it expire (a URL can still stop working earlier, see [Publication and collection timing](format.md#c1-publication-and-collection-timing)). See [Read consistency](api.md#read-consistency) and [Replaying the visible WAL](format.md#42-replaying-the-visible-wal).
 
 ### Cursor
 

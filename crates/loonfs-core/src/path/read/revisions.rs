@@ -292,11 +292,7 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
             .await?;
         let content_ref = file_content_ref(&entry)?;
         ensure_within_read_limit(content_ref.size_bytes, max_content_bytes)?;
-        let bytes = self
-            .resolve_content_location(&content_ref)
-            .await?
-            .read_bytes(self.segments.store(), Some(self.object_cache), &content_ref)
-            .await?;
+        let bytes = self.read_content_bytes(&content_ref).await?;
         Ok(FileBytes { entry, bytes })
     }
 
@@ -311,15 +307,7 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
             .authorized_revision_by_inode(inode_id, revision_no, access)
             .await?;
         ensure_within_read_limit(revision.content_ref.size_bytes, max_content_bytes)?;
-        Ok(self
-            .resolve_content_location(&revision.content_ref)
-            .await?
-            .read_bytes(
-                self.segments.store(),
-                Some(self.object_cache),
-                &revision.content_ref,
-            )
-            .await?)
+        self.read_content_bytes(&revision.content_ref).await
     }
 
     pub(crate) async fn revision_by_inode(

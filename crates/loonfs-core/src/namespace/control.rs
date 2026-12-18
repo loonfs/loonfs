@@ -103,12 +103,21 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// a corrupt store only when manifest `manifest_no` is still the current
     /// manifest, and otherwise the caller reads again from the current
     /// manifest.
+    ///
+    /// Before it returns `manifest_replaced`, this method drops the runtime's
+    /// cached head of the namespace. So the read that runs again, a view
+    /// that a caller captures after the error, and a stream that a caller
+    /// opens after it all load the head by discovery and read a newer
+    /// manifest, unless a writer position of this runtime serves an eventual
+    /// read (a strong read settles the position first).
     pub async fn ensure_manifest_current(
         &self,
         manifest_no: ManifestNo,
     ) -> crate::error::Result<()> {
         let current_manifest_no = self.load_current_manifest().await?.payload().manifest_no;
         if current_manifest_no > manifest_no {
+            self.head_and_wal_tail_cache
+                .invalidate_head(&self.namespace_id);
             return Err(CoreError::ManifestReplaced {
                 namespace_id: self.namespace_id.clone(),
                 replaced_manifest_no: manifest_no,
