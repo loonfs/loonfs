@@ -136,8 +136,8 @@ pub(super) struct StateReader<'a, 'store, S: ObjectStore + ?Sized> {
     paths: MeasuredPaths,
 }
 
-/// The inodes that a walk reads the states of in inode ID order, which it
-/// takes in steps whose rows' blocks it loads first.
+/// The sorted list of inodes whose states a walk reads, split into steps,
+/// with the blocks of each step's rows loaded before the walk reads them.
 ///
 /// If each lookup of a walk fetched its own block when it ran, the walk
 /// would wait for one GET after another. Before the walk reads the next
@@ -145,9 +145,9 @@ pub(super) struct StateReader<'a, 'store, S: ObjectStore + ?Sized> {
 /// [`StateReader::state`] reads by inode ID for those inodes, in every
 /// reader that the walk reads them through (see
 /// [`MetadataView::load_inode_rows`]), and returns the inodes that the load
-/// covered. It covers the reads of the listed inodes' own rows by their IDs;
-/// a read of an inode that the walk finds as it runs (an ancestor, a name's
-/// holder, a dependency's directory) fetches its own block when it runs.
+/// covered. The load covers only the listed inodes' own rows. A read of an
+/// inode that the walk finds as it runs (an ancestor, the inode that has a
+/// name, a dependency's directory) fetches its own block.
 pub(super) struct LoadedSteps {
     inode_ids: Vec<InodeId>,
     start: usize,

@@ -93,8 +93,8 @@ pub const MAX_SCAN_DECODED_BYTES: usize = 2 * 1024 * 1024;
 /// The load sorts the blocks it fetches from a segment by offset, and joins
 /// two blocks into one GET when the blocks between them take at most this
 /// many stored bytes, up to [`MAX_SCAN_REFILL_BYTES`] for the GET. The bytes
-/// between the two blocks are fetched and dropped. A GET of a segment's
-/// blocks from S3 took 26 to 30 ms whatever its size up to that limit, so
+/// between the two blocks are fetched and dropped. On S3, a ranged GET of a
+/// segment's data blocks took 26 to 30 ms for any size up to that 1 MiB, so
 /// fetching up to 256 KiB more costs less than a second request.
 pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
 
@@ -111,17 +111,15 @@ pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
 /// cache evicts the first blocks of a load before the lookups read them, and
 /// the lookups fetch them again.
 ///
-/// The limit bounds less than the cache spends on a load, in three ways. The
-/// load checks it after each step of inodes, so it can pass it by the blocks
-/// of one step: at most two blocks for each inode, family, view, and run
-/// that the family's lookup reads (see `INODES_PER_LOAD_STEP` in the
-/// metadata view). It counts
-/// each block's decoded bytes as the segment's index gives them, which is
-/// less than the cache charges for the decoded block. And it doesn't count
-/// the other data blocks of a segment small enough to be fetched whole,
-/// which the filter or index load inserts. The merge allowance doesn't count
-/// the loaded blocks either, because they're the block cache's, under its
-/// own budget.
+/// A load can put more than this limit into the cache, for three reasons.
+/// The load checks the limit after each step of inodes, so it can pass the
+/// limit by one step's blocks (see `INODES_PER_LOAD_STEP` in the metadata
+/// view). It counts each block's decoded bytes as the segment's index gives
+/// them, which is less than the cache charges for the decoded block. And it
+/// doesn't count the other data blocks of a segment small enough to be
+/// fetched whole, which the filter or index load inserts. The merge
+/// allowance doesn't count the loaded blocks either, because they're in the
+/// block cache, under the cache's own budget.
 pub const MAX_KEY_LOAD_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Most decoded bytes that one operation's block memo keeps: the index,

@@ -63,17 +63,20 @@ enum LoadedRowsUse<'a> {
 /// A load checks its limit after each step, so it can pass the limit by the
 /// blocks of one step. A step chooses, for each of its inodes, in each view
 /// and each family, at most two blocks in each run that the family's lookup
-/// rule reads: the block where the inode's key falls, in the segment where
-/// its rows start, and the next block of that segment when the key's rows
-/// can continue past it. So a step is small: 16 inodes whose
-/// rows are each in a block of their own in six families choose 96 blocks in
-/// one run of one view, about 6 MiB at the 64 KiB data-block target, while
-/// 64 such inodes would choose 24 MiB. A view whose lookups read every run
-/// can choose that much again in each run. Each step finds its filters and
-/// indexes in the read's memo after the first step that reads them, so small
-/// steps cost little: in a warm plan of a merge of 4,000 scattered files, the
-/// loads in four views took about 12% of the plan, and the plan was about
-/// 12% faster than with lookups that each read ahead.
+/// reads: the block where the inode's key falls, in the segment where the
+/// key's rows start, and the next block of that segment when the key's rows
+/// can continue past the first block. The step is kept small so that this
+/// overshoot is small. For example, 16 inodes whose rows are each in a block
+/// of their own in six families choose 96 blocks in one run of one view,
+/// about 6 MiB at the 64 KiB data-block target, and 64 such inodes would
+/// choose 24 MiB. A view whose lookups read every run can choose that much
+/// again in each run.
+///
+/// Small steps cost little, because each step after the first finds its
+/// filters and indexes in the read's memo. In a warm plan of a merge of
+/// 4,000 scattered files, the loads in four views took about 12% of the
+/// plan's time, and the plan was about 12% faster than with lookups that
+/// each read ahead.
 pub(crate) const INODES_PER_LOAD_STEP: usize = 16;
 
 /// A row family whose keys start with an inode ID, so the rows of inodes in
@@ -639,24 +642,23 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// up the rows of the covered inodes, and then loads the rest. The load
     /// chooses the blocks of [`INODES_PER_LOAD_STEP`] inodes at a time, in
     /// every view and every family (see
-    /// [`VerifiedMetadataSegments::choose_key_blocks`]), and stops after the
-    /// step that takes the blocks that every view chose to the smallest
-    /// view's [`VerifiedMetadataSegments::key_load_limit`] or past. Each
-    /// inode of the steps it examined is covered, whatever each view chose
-    /// for it, so a caller's loads examine each inode once. The load then
-    /// fetches each view's chosen blocks that the block cache doesn't have
-    /// (see [`KeyBlockLoad::finish`]), one view after another, so the whole
-    /// call has at most
+    /// [`VerifiedMetadataSegments::choose_key_blocks`]). It stops after the
+    /// first step that takes the blocks that every view chose to at least
+    /// the smallest view's [`VerifiedMetadataSegments::key_load_limit`].
+    /// Every inode of the steps that the load examined is covered, whatever
+    /// each view chose for it, so a caller's loads examine each inode once.
+    /// The load then fetches each view's chosen blocks that the block cache
+    /// doesn't have (see [`KeyBlockLoad::finish`]), one view after another,
+    /// so the whole call has at most
     /// [`STORE_READS_IN_FLIGHT`](crate::in_flight::STORE_READS_IN_FLIGHT)
-    /// GETs of data blocks in
-    /// flight.
+    /// GETs of data blocks in flight.
     ///
     /// The load reads the runs that each view's lookups of each family read,
     /// and it skips an inode row that the view's overlay, durable cache, or
     /// WAL tail has, because a lookup of that row doesn't read the manifest.
     ///
-    /// The load only saves the lookups their GETs, so it doesn't fail: at
-    /// its first error it returns the inodes of the steps it examined
+    /// The load only saves the lookups their GETs, so it doesn't fail. At
+    /// its first error, it returns the inodes of the steps that it examined
     /// without fetching the blocks that it chose. A lookup that needs a
     /// block that the load didn't fetch reads the block itself, and returns
     /// the error of that read. The load's own errors don't go through the

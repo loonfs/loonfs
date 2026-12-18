@@ -122,18 +122,17 @@ pub(crate) async fn load_segment_data_block_refill<S: ObjectStore + ?Sized>(
 }
 
 /// Loads the data blocks that `segments` list into the block cache, without
-/// the memo, and returns nothing: the lookups that follow find the blocks in
-/// the cache.
+/// the memo, so that the lookups that follow find the blocks in the cache.
 ///
 /// Each item is a segment and the blocks to load from it, in offset order.
 /// The load drops the blocks that the cache already has, and joins the rest
 /// of each segment's blocks into ranged GETs (see [`joined_reads`]). The GETs
 /// of every segment run together, with up to [`STORE_READS_IN_FLIGHT`] in
 /// flight. Each GET goes through the block cache's single flight on its first
-/// block, as a refill's GET does, and decodes and inserts its blocks as a
-/// refill does. When a concurrent load holds that first block, the GET isn't
-/// sent, and the lookups that read the GET's other blocks fetch the ones that
-/// the concurrent load didn't insert. The bytes of the blocks between two
+/// block, and decodes and inserts its blocks, as a refill's GET does. When a
+/// concurrent load fetches that first block, this load's GET isn't sent,
+/// and the lookups that read the GET's other blocks fetch the ones that the
+/// concurrent load didn't insert. The bytes of the blocks between two
 /// joined blocks are fetched and dropped, so they aren't decoded, checked, or
 /// inserted.
 pub(crate) async fn load_data_blocks_into_cache<S: ObjectStore + ?Sized>(

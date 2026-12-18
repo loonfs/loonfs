@@ -168,27 +168,30 @@ impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
     ///
     /// A lookup reads a key's rows forward from the key's lower bound, so in
     /// each run, the function considers only the segment where the key's
-    /// rows start: the first segment whose key range meets the key's. It
-    /// loads the filters of those segments, with up to
-    /// [`STORE_READS_IN_FLIGHT`] loads in flight, and tests every key against
-    /// them before it chooses any block. It then loads the indexes of the
-    /// admitted segments, again with up to [`STORE_READS_IN_FLIGHT`] in
-    /// flight. These limits are the call's own: they don't count the GETs of
-    /// another family's call or of [`KeyBlockLoad::finish`]. In each segment
-    /// that `runs` reads for a key and whose filter admits the key, the
-    /// key's block is the one where the key's lower bound falls in the
-    /// segment's index, and the next block of that segment too when the
-    /// key's rows can continue past that block's last row. So a key chooses
-    /// at most two blocks in each run that `runs` reads. A lookup that needs
-    /// a block that isn't chosen (for example, the rows of a key that
-    /// continue into the run's next segment, or of a key that its filter
-    /// admitted by a false positive) fetches it itself. Without a block
-    /// cache, nothing can keep the blocks for the lookups, so the function
-    /// chooses none.
+    /// rows start (the first segment whose key range meets the key's). It
+    /// loads the filters of those segments and tests every key against them
+    /// before it chooses any block. It then loads the indexes of the
+    /// segments whose filters admit a key. Each of the two stages has up to
+    /// [`STORE_READS_IN_FLIGHT`] loads in flight, and that limit is this
+    /// call's own, so it doesn't count the GETs of another family's call or
+    /// of [`KeyBlockLoad::finish`].
     ///
-    /// The load's errors are dropped, so they're returned as they are,
-    /// without the checks of the read's segment keeper that a lookup's
-    /// errors go through.
+    /// In each segment that `runs` reads for a key and whose filter admits
+    /// the key, the key's block is the one where the key's lower bound falls
+    /// in the segment's index. The next block of that segment is chosen too
+    /// when the key's rows can continue past the first block's last row. So
+    /// a key chooses at most two blocks in each run that `runs` reads. A
+    /// lookup that needs a block that isn't chosen fetches that block itself.
+    /// For example, a key's rows can continue into the run's next segment,
+    /// or a lookup of the newest admitted run can go on to an older run when
+    /// the newer run's filter admitted the key by a false positive. Without
+    /// a block cache, nothing could keep the blocks for the lookups, so the
+    /// function chooses none.
+    ///
+    /// The function returns its errors without the checks of the read's
+    /// segment keeper that a lookup's errors go through, because the caller
+    /// drops them (see
+    /// [`MetadataView::load_inode_rows`](crate::metadata::MetadataView::load_inode_rows)).
     pub(crate) async fn choose_key_blocks(
         &self,
         family: MetadataRowFamily,
