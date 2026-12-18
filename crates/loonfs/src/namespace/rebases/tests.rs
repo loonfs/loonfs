@@ -6,6 +6,7 @@
 //! refuses.
 
 mod merges_after_rebase;
+mod replay_rights;
 mod split_replays;
 
 use super::super::merges::{PlannedCommit, PlannedMerge};
