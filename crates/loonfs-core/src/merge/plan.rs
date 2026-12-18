@@ -60,7 +60,8 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// adds, the layouts of the fork's pending pieces, and a replay commit's
     /// conflict report, doesn't fit them. A merge with a conflict is
     /// refused, so the plan writes none of the fork's pending pieces for it,
-    /// and its commit has no layouts. Every
+    /// and its commit's check counts the layouts by the upper bounds on
+    /// their extent counts that the classification used. Every
     /// refusal has the split hint that the fork's net change over shorter
     /// ranges gives (see [`with_split_hint`]). A replay commit's conflicts
     /// count toward the planned bytes as it finds them. Each check grows the
@@ -174,6 +175,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             own_seqs: HashMap::new(),
             plans: Vec::new(),
             planned_bytes,
+            layout_bytes: 0,
             subtree_checks: Vec::new(),
             conflicted: HashSet::new(),
             skipped: HashMap::new(),
@@ -237,8 +239,14 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         // A replay commit leaves out the plans that it skips, and each
         // proof goes with a content reference that an operation writes. A
         // merge with a conflict is refused, so it writes no content, and the
-        // size check below counts its commit without layouts.
+        // size check below counts its layouts by the classification's upper
+        // bounds on their extent counts instead of by the proofs.
         let submitted = first_conflict.is_none() || classifier.replay.is_some();
+        let unwritten_layout_bytes = if submitted {
+            0
+        } else {
+            classifier.layout_bytes
+        };
         let applied: HashSet<_> = operations
             .iter()
             .filter_map(|operation| operation.content_ref())
@@ -277,7 +285,11 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         .with_merge(record.clone(), fork_point_seq, created_inode_ids)
         .with_temporary_moves(temporary_moves);
         with_split_hint(
-            memory.check_planned(candidate.wal_record_bytes_upper_bound()),
+            memory.check_planned(
+                candidate
+                    .wal_record_bytes_upper_bound()
+                    .saturating_add(unwritten_layout_bytes),
+            ),
             fork_view,
             range,
             fields_bytes,

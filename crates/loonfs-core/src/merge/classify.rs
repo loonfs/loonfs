@@ -14,7 +14,7 @@ use super::operations::{
 use super::replay::Replay;
 use super::state::{InodeState, StateReader};
 use crate::authorize::{require, Absence, Authorizer};
-use crate::commit::wal_size::{conflict_bytes, merge_operation_bytes};
+use crate::commit::wal_size::{conflict_bytes, layout_bytes, merge_operation_bytes};
 use crate::error::{CoreError, Result};
 use crate::metadata::ancestry_allows_read;
 use crate::path::mutation_path::name_keys;
@@ -80,6 +80,10 @@ pub(super) struct Classifier<'v, S: ObjectStore + ?Sized> {
     pub(super) plans: Vec<InodePlan>,
     /// An upper bound on the commit's planned WAL record so far.
     pub(super) planned_bytes: usize,
+    /// The part of `planned_bytes` that the layouts of the plans' operations
+    /// add, from the upper bounds on their extent counts that
+    /// [`fork_layout_extents`] returns.
+    pub(super) layout_bytes: usize,
     /// The directories that the fork deleted or moved with no other
     /// conflict, which [`Self::check_subtrees`] checks after the inodes are
     /// classified.
@@ -380,6 +384,9 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 Some(content_ref) => Some(self.layout_extents(content_ref).await?),
                 None => None,
             };
+            self.layout_bytes = self
+                .layout_bytes
+                .saturating_add(layout_extents.map_or(0, layout_bytes));
             self.planned_bytes = self
                 .planned_bytes
                 .saturating_add(merge_operation_bytes(operation, layout_extents));

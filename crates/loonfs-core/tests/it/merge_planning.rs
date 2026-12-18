@@ -1828,14 +1828,16 @@ async fn a_merge_over_the_allowance_by_its_temporary_move_has_a_split_hint() {
 
 /// Checks that a merge with a conflict, whose commit goes over the allowance
 /// only with both its temporary move and the layouts of its pending pieces,
-/// returns `merge_conflict`. The merge writes no content, so its check of
-/// the finished commit counts no layouts. The fork swaps `a.txt` and
-/// `b.txt` and creates `z.txt` as pending pieces in its WAL tail, and the
-/// allowance is one byte less than that commit's planned bytes with its
-/// layouts. Then the fork and `main` each set an attribute of `x.txt`, which
-/// conflicts, and the merge leaves the conflicting change out of its commit.
+/// returns `merge_too_large` with the create of `z.txt` as its split hint,
+/// and writes no content. The merge writes no pieces, so its check of the
+/// finished commit counts the layouts by the upper bounds on their extent
+/// counts. The fork swaps `a.txt` and `b.txt` and creates `z.txt` as pending
+/// pieces in its WAL tail, and the allowance is one byte less than that
+/// commit's planned bytes with its layouts. Then the fork and `main` each set
+/// an attribute of `x.txt`, which conflicts, and the merge leaves the
+/// conflicting change out of its commit.
 #[tokio::test]
-async fn a_merge_over_the_allowance_only_by_its_temporary_move_and_layouts_conflicts() {
+async fn a_conflicting_merge_over_the_allowance_with_its_layouts_is_too_large() {
     let mut family = Family::new().await;
     let fork = family.fork();
     fork.move_path("/docs/a.txt", "/docs/t.txt", None)
@@ -1847,7 +1849,9 @@ async fn a_merge_over_the_allowance_only_by_its_temporary_move_and_layouts_confl
     fork.move_path("/docs/t.txt", "/docs/b.txt", None)
         .await
         .expect("move t");
-    put_inline(&family.store, &family.fork, "/z.txt", b"z", &family.writer).await;
+    let created_seq = put_inline(&family.store, &family.fork, "/z.txt", b"z", &family.writer)
+        .await
+        .committed_seq;
 
     family.allowance.peak_per_planned_byte = 1;
     let planned_bytes = family
@@ -1866,12 +1870,15 @@ async fn a_merge_over_the_allowance_only_by_its_temporary_move_and_layouts_confl
         .await;
     let before = content_objects(&family.store).await;
 
-    let error = family
-        .plan(None)
-        .await
-        .and_then(MergePlan::into_candidate)
-        .expect_err("conflict");
-    assert_eq!(error.code(), ErrorCode::MergeConflict, "{error:?}");
+    let error = family.plan(None).await.expect_err("too large");
+    assert_matches!(
+        error,
+        CoreError::MergeTooLarge {
+            bound: MergeBound::MergeAllowance,
+            split_at_seq: Some(split_at_seq),
+            ..
+        } if split_at_seq == created_seq
+    );
     assert_eq!(content_objects(&family.store).await, before);
 }
 
