@@ -57,7 +57,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// the plans so far stop fitting one WAL object or `allowance` during
     /// the classification, the target check or the skipped conflicts, or
     /// when the ordered commit, with the temporary moves that the ordering
-    /// adds and a replay commit's conflict report, doesn't fit them. Every
+    /// adds, the layouts of the fork's pending pieces, and a replay commit's
+    /// conflict report, doesn't fit them. A merge with a conflict is
+    /// refused, so the plan writes none of the fork's pending pieces for it,
+    /// and its commit has no layouts. Every
     /// refusal has the split hint that the fork's net change over shorter
     /// ranges gives (see [`with_split_hint`]). A replay commit's conflicts
     /// count toward the planned bytes as it finds them. Each check grows the
@@ -232,10 +235,14 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             .take()
             .map(|first| (u64_from_usize(classifier.conflicted.len()), first));
         // A replay commit leaves out the plans that it skips, and each
-        // proof goes with a content reference that an operation writes.
+        // proof goes with a content reference that an operation writes. A
+        // merge with a conflict is refused, so it writes no content, and the
+        // size check below counts its commit without layouts.
+        let submitted = first_conflict.is_none() || classifier.replay.is_some();
         let applied: HashSet<_> = operations
             .iter()
             .filter_map(|operation| operation.content_ref())
+            .filter(|_| submitted)
             .collect();
         let expires_at_ms = prepared_at_ms.saturating_add(OPERATION_SNAPSHOT_TTL_MS);
         let proofs = fork_layouts(
