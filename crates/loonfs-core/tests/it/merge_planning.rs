@@ -1256,6 +1256,242 @@ async fn the_merges_subject_has_to_read_the_forks_change() {
         .expect("an administrator can read it");
 }
 
+/// Checks that a merge through an earlier sequence of the fork checks the
+/// subject's `read` at the fork's head, as a read of an earlier state does.
+/// The fork sets an attribute on `/docs`, and a later commit of the fork
+/// closes `/docs` to `prn_team`. A merge as `prn_team` through the commit
+/// before the revocation gets the not-found error that a merge without the
+/// right gets, and an administrator's merge through it commits.
+#[tokio::test]
+async fn a_merge_through_an_earlier_sequence_reads_the_subjects_rights_at_the_forks_head() {
+    let family = Family::acl().await;
+    let edited = family
+        .commit(&family.fork, set_attribute("/docs", "source"))
+        .await
+        .expect("edit /docs in the fork");
+    family
+        .commit(
+            &family.fork,
+            update_access(
+                "/docs",
+                true,
+                grants(&[("prn_other", &[AccessRight::Read])]),
+            ),
+        )
+        .await
+        .expect("close /docs in the fork");
+
+    let error = family
+        .merge_as(
+            &family.request("revoked", Some(edited.committed_seq)),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect_err("the subject can't read /docs at the fork's head");
+    assert_eq!(error.code(), ErrorCode::InodeNotFound);
+    family
+        .merge("administrator", Some(edited.committed_seq))
+        .await
+        .expect("an administrator merges it");
+}
+
+/// Checks that a merge through an earlier sequence of the fork also needs
+/// the subject's `read` at the end of the range. An earlier merge brings
+/// `/docs/p`, where `prn_team` can write and create but not read, into
+/// `main`. The fork then writes `/docs/p/a.txt` twice and grants `prn_team`
+/// `read` on `/docs/p`. A merge as `prn_team` through the first write is
+/// refused: the subject couldn't read that revision when the fork wrote it,
+/// and the grant after the end gives it no `history`.
+#[tokio::test]
+async fn a_merge_through_an_earlier_sequence_needs_the_subjects_rights_at_the_end_too() {
+    let family = Family::acl().await;
+    let closed = family
+        .commit_all(
+            &family.fork,
+            vec![
+                create_directory("/docs/p"),
+                update_access(
+                    "/docs/p",
+                    true,
+                    grants(&[("prn_team", &[AccessRight::Write, AccessRight::Create])]),
+                ),
+            ],
+        )
+        .await
+        .expect("create /docs/p in the fork");
+    family
+        .merge("directory", Some(closed.committed_seq))
+        .await
+        .expect("an administrator merges /docs/p");
+    let private = family
+        .fork()
+        .write_file_bytes("/docs/p/a.txt", b"private", None)
+        .await
+        .expect("the first write");
+    family
+        .fork()
+        .write_file_bytes("/docs/p/a.txt", b"public", None)
+        .await
+        .expect("the second write");
+    family
+        .commit(
+            &family.fork,
+            update_access(
+                "/docs/p",
+                true,
+                grants(&[(
+                    "prn_team",
+                    &[AccessRight::Read, AccessRight::Write, AccessRight::Create],
+                )]),
+            ),
+        )
+        .await
+        .expect("grant read on /docs/p in the fork");
+
+    let file = family.inode(&family.fork, "/docs/p/a.txt").await;
+    let error = family
+        .merge_as(
+            &family.request("granted", Some(private.committed_seq)),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect_err("the subject can't read the first write at the end of the range");
+    assert_matches!(error, CoreError::Forbidden { inode_id } if inode_id == file);
+    assert_eq!(family.main_bytes("/docs/p/a.txt").await, None);
+}
+
+/// Checks that a merge in pieces still applies a change that the fork
+/// deleted or moved after the piece's end, while the subject can read the
+/// file at both ends. The fork writes `/docs/sub/a.txt`, then deletes the
+/// file, deletes its directory, or moves it within `/docs`, and `prn_team`
+/// merges through the write. The subject's rights at the fork's head come
+/// from the saved parent of the deletion or from the file's new parent, so
+/// the merge commits and `main` has the file.
+#[tokio::test]
+async fn a_merge_through_a_change_that_the_fork_later_deleted_or_moved_commits() {
+    for (case, path) in [
+        ("file", Some("/docs/sub/a.txt")),
+        ("directory", Some("/docs/sub")),
+        ("move", None),
+    ] {
+        let family = Family::acl().await;
+        let written = family
+            .fork()
+            .write_file_bytes("/docs/sub/a.txt", b"a", None)
+            .await
+            .expect("write in the fork");
+        match path {
+            Some(path) => {
+                family
+                    .fork()
+                    .delete_path(path, None)
+                    .await
+                    .expect("delete in the fork");
+            }
+            None => {
+                family
+                    .fork()
+                    .move_path("/docs/sub/a.txt", "/docs/moved.txt", None)
+                    .await
+                    .expect("move in the fork");
+            }
+        }
+
+        family
+            .merge_as(
+                &family.request("piece", Some(written.committed_seq)),
+                Some(&subject(&["prn_team"])),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the merge after the {case} change: {error:?}"));
+        assert_eq!(
+            family.main_bytes("/docs/sub/a.txt").await.as_deref(),
+            Some(&b"a"[..]),
+            "{case}"
+        );
+    }
+}
+
+/// Checks a move across parents that `prn_team` can and can't read, in both
+/// directions, after the end of a merge in pieces. A file that the fork
+/// moves into a directory closed to the subject after the end fails the
+/// check at the fork's head, and a file that the fork moves out of a closed
+/// directory after the end fails the check at the end of the range.
+#[tokio::test]
+async fn a_merge_through_a_change_that_the_fork_later_moved_across_a_boundary_is_refused() {
+    let closed = |path: &str| {
+        vec![
+            create_directory(path),
+            update_access(path, true, grants(&[("prn_other", &[AccessRight::Read])])),
+        ]
+    };
+
+    let into = Family::acl().await;
+    let written = into
+        .fork()
+        .write_file_bytes("/docs/a.txt", b"a", None)
+        .await
+        .expect("write in the fork");
+    into.commit_all(&into.fork, closed("/docs/closed"))
+        .await
+        .expect("close a directory in the fork");
+    into.fork()
+        .move_path("/docs/a.txt", "/docs/closed/a.txt", None)
+        .await
+        .expect("move into the closed directory");
+    let error = into
+        .merge_as(
+            &into.request("into", Some(written.committed_seq)),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect_err("the subject can't read the file at the fork's head");
+    assert_eq!(error.code(), ErrorCode::InodeNotFound);
+    assert_eq!(into.main_bytes("/docs/a.txt").await, None);
+
+    let out = Family::acl().await;
+    let directory = out
+        .commit_all(&out.fork, closed("/docs/closed"))
+        .await
+        .expect("close a directory in the fork");
+    out.merge("directory", Some(directory.committed_seq))
+        .await
+        .expect("an administrator merges the directory");
+    // `main` lets `prn_team` create in the directory without reading it, so
+    // only the fork's rights at the end of the range refuse the merge.
+    out.commit(
+        &out.main,
+        update_access(
+            "/docs/closed",
+            true,
+            grants(&[
+                ("prn_other", &[AccessRight::Read]),
+                ("prn_team", &[AccessRight::Create, AccessRight::Write]),
+            ]),
+        ),
+    )
+    .await
+    .expect("open the directory to creates in main");
+    let written = out
+        .fork()
+        .write_file_bytes("/docs/closed/a.txt", b"a", None)
+        .await
+        .expect("write in the fork");
+    out.fork()
+        .move_path("/docs/closed/a.txt", "/docs/a.txt", None)
+        .await
+        .expect("move out of the closed directory");
+    let error = out
+        .merge_as(
+            &out.request("out", Some(written.committed_seq)),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect_err("the subject can't read the file at the end of the range");
+    assert_eq!(error.code(), ErrorCode::InodeNotFound);
+    assert_eq!(out.main_bytes("/docs/closed/a.txt").await, None);
+}
+
 /// Checks that the plan checks the merge's subject's rights in `main` as the
 /// writer does, and returns the writer's error itself, so a commit's
 /// `inode_not_found` means a change since the plan. `main` closes `/docs`
