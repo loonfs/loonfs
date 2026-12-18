@@ -26,7 +26,7 @@ use loonfs_types::format::manifest::{
 use loonfs_types::format::segment_blocks::string_prefix_upper_bound;
 use loonfs_types::format::wal::WalCommitPayload;
 use loonfs_types::{AbsolutePath, CommitId, CommitSeq, InodeId, NameKey, NamespaceId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -632,8 +632,11 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// chooses the blocks of [`INODES_PER_LOAD_STEP`] inodes at a time, in
     /// every view and every family (see
     /// [`VerifiedMetadataSegments::choose_key_blocks`]). It stops after the
-    /// first step that takes the blocks that every view chose to at least
-    /// the smallest view's [`VerifiedMetadataSegments::key_load_limit`].
+    /// first step that takes the blocks that the views chose to at least the
+    /// smallest view's [`VerifiedMetadataSegments::key_load_limit`]. A block
+    /// that several views choose, because they read the same segments (as a
+    /// fork's views and the namespace that it was forked from do), counts
+    /// once (see [`KeyBlockLoad::add`]).
     /// Every inode of the steps that the load examined is covered, whatever
     /// each view chose for it, so a caller's loads examine each inode once.
     /// The load then fetches each view's chosen blocks that the block cache
@@ -673,6 +676,8 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         }
         let mut loads: Vec<KeyBlockLoad<'a>> =
             views.iter().map(|_| KeyBlockLoad::default()).collect();
+        let mut counted = HashSet::new();
+        let mut decoded_bytes = 0;
         let mut covered = 0;
         for step in inode_ids.chunks(INODES_PER_LOAD_STEP) {
             covered += step.len();
@@ -681,12 +686,15 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                 .map(|family| step.iter().map(|&id| family.lookup_key(id)).collect())
                 .collect();
             for (view, load) in views.iter().zip(&mut loads) {
-                if let Err(error) = view.choose_inode_rows(families, &keys, load).await {
+                if let Err(error) = view
+                    .choose_inode_rows(families, &keys, load, &mut counted, &mut decoded_bytes)
+                    .await
+                {
                     log_dropped_load_error(&error);
                     return covered;
                 }
             }
-            if loads.iter().map(KeyBlockLoad::decoded_bytes).sum::<usize>() >= limit {
+            if decoded_bytes >= limit {
                 break;
             }
         }
@@ -699,14 +707,18 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         covered
     }
 
-    /// Adds the blocks that this view's lookups read for `keys` to `load`.
-    /// `keys` has the lookup keys of one step's inodes, sorted, for each
-    /// family of `families`, and the families' blocks are chosen together.
+    /// Adds the blocks that this view's lookups read for `keys` to `load`,
+    /// and the decoded bytes of the blocks that `counted` didn't have to
+    /// `decoded_bytes`. `keys` has the lookup keys of one step's inodes,
+    /// sorted, for each family of `families`, and the families' blocks are
+    /// chosen together.
     async fn choose_inode_rows(
         &self,
         families: &[InodeRowFamily],
         keys: &[Vec<LookupKey>],
         load: &mut KeyBlockLoad<'a>,
+        counted: &mut HashSet<(String, u64)>,
+        decoded_bytes: &mut usize,
     ) -> std::result::Result<(), ManifestLoadError> {
         #[cfg(test)]
         INODES_EXAMINED.with(|examined| {
@@ -730,7 +742,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             }
         });
         for chosen in futures::future::try_join_all(choices).await? {
-            load.add(chosen);
+            *decoded_bytes += load.add(chosen, counted);
         }
         Ok(())
     }

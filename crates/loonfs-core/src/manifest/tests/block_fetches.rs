@@ -8,6 +8,7 @@ use super::*;
 use crate::segment::block_memo::SessionBlockMemo;
 use crate::segment::{KeyBlockLoad, LookupKey, RunsRead};
 use loonfs_types::format::segment_blocks::index_blocks_for_key_range;
+use std::collections::HashSet;
 
 const FAMILY: ApiMetadataRowFamily = ApiMetadataRowFamily::DirentryBindings;
 
@@ -697,6 +698,7 @@ async fn load_keys<S: ObjectStore + ?Sized>(
         view.choose_key_blocks(FAMILY, keys, runs)
             .await
             .expect("choose the blocks of the keys"),
+        &mut HashSet::new(),
     );
     load.finish(view).await.expect("load the chosen blocks");
 }
@@ -1002,6 +1004,7 @@ async fn a_key_load_chooses_blocks_only_in_the_segment_where_a_prefix_starts() {
         view.choose_key_blocks(family, &[key], RunsRead::EveryAdmitted)
             .await
             .expect("choose the blocks of the key"),
+        &mut HashSet::new(),
     );
     load.finish(&view).await.expect("load the chosen blocks");
     let gets = store.take_gets();
@@ -1076,9 +1079,9 @@ async fn inode_rows_segment(
 /// step of inodes that takes its chosen blocks to its limit, an eighth of
 /// the block cache, returns the inodes of the steps that it examined, and
 /// that a second load from the next inode covers the rest, so the two loads
-/// fetch every block of the segment's view once. With `with_empty_view`, a
-/// view whose manifest has none of the rows loads with it.
-async fn check_inode_rows_load_steps(with_empty_view: bool) {
+/// fetch every block of the segment's view once. `second_view` says which
+/// view, if any, loads with the segment's view.
+async fn check_inode_rows_load_steps(second_view: SecondView) {
     use crate::limits::MAX_KEY_LOAD_DECODED_BYTES;
     use crate::metadata::{InodeRowFamily, MetadataView, INODES_EXAMINED, INODES_PER_LOAD_STEP};
 
@@ -1114,8 +1117,15 @@ async fn check_inode_rows_load_steps(with_empty_view: bool) {
         &segments,
         CommitSeq(1),
     )];
-    if with_empty_view {
-        views.push(MetadataView::over_manifest_segments(&empty, CommitSeq(1)));
+    match second_view {
+        SecondView::None => {}
+        SecondView::Empty => views.push(MetadataView::over_manifest_segments(&empty, CommitSeq(1))),
+        SecondView::SameSegments => {
+            views.push(MetadataView::over_manifest_segments(
+                &segments,
+                CommitSeq(1),
+            ));
+        }
     }
     INODES_EXAMINED.with(|examined| examined.set(0));
     for (start, blocks) in [(0, 0..covered), (covered, covered..all)] {
@@ -1146,11 +1156,24 @@ async fn check_inode_rows_load_steps(with_empty_view: bool) {
     );
 }
 
+/// The view that loads with the segment's view in
+/// [`check_inode_rows_load_steps`].
+#[derive(Clone, Copy)]
+enum SecondView {
+    /// The segment's view loads alone.
+    None,
+    /// A view whose manifest has none of the rows.
+    Empty,
+    /// A view over the same segments, as a fork's views and the namespace
+    /// that it was forked from read the same segments.
+    SameSegments,
+}
+
 /// Checks that a load of many inodes' rows stops after the step that takes
 /// its chosen blocks to its limit, and that the next load covers the rest.
 #[tokio::test]
 async fn an_inode_rows_load_stops_after_the_step_that_reaches_its_decoded_limit() {
-    check_inode_rows_load_steps(false).await;
+    check_inode_rows_load_steps(SecondView::None).await;
 }
 
 /// Checks that a view that has none of the inodes' rows, as the target of a
@@ -1159,7 +1182,16 @@ async fn an_inode_rows_load_stops_after_the_step_that_reaches_its_decoded_limit(
 /// that cover all the inodes examine each inode once in each view.
 #[tokio::test]
 async fn a_view_without_the_inodes_rows_doesnt_change_where_a_load_stops() {
-    check_inode_rows_load_steps(true).await;
+    check_inode_rows_load_steps(SecondView::Empty).await;
+}
+
+/// Checks that when two views read the same segments, a block that both
+/// choose counts once against the load's limit and is fetched once, so the
+/// load stops where a load through one of the views stops and sends the
+/// same GETs.
+#[tokio::test]
+async fn a_block_that_two_views_choose_counts_once_and_is_fetched_once() {
+    check_inode_rows_load_steps(SecondView::SameSegments).await;
 }
 
 /// Checks that with a block cache that keeps nothing, a load of many inodes'

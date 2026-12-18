@@ -12,7 +12,7 @@ use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{MetadataRowFamily, MetadataSegmentRef};
 use loonfs_types::format::segment_blocks::{string_prefix_upper_bound, SegmentIndexEntry};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// The rows of one key that a lookup reads: the rows from `lower_bound` up to
@@ -77,12 +77,12 @@ pub(crate) struct ChosenSegmentBlocks<'a> {
 /// family, which [`Self::finish`] loads into the block cache together.
 ///
 /// A caller adds the blocks of its keys in steps (see
-/// [`VerifiedMetadataSegments::choose_key_blocks`]), checks
-/// [`Self::decoded_bytes`] after each step against
+/// [`VerifiedMetadataSegments::choose_key_blocks`]), checks the decoded
+/// bytes that [`Self::add`] counted after each step against
 /// [`VerifiedMetadataSegments::key_load_limit`], and then finishes it. A
 /// block that two keys or two families choose is loaded once.
 ///
-/// The load counts each block's decoded bytes as the segment's index gives
+/// The caller counts each block's decoded bytes as the segment's index gives
 /// them, which is less than the block cache charges for the decoded block
 /// (see [`HeapBytes`](crate::heap_bytes::HeapBytes)). It holds the index of
 /// each segment that it chose blocks in until it finishes. Each index is the
@@ -92,33 +92,44 @@ pub(crate) struct ChosenSegmentBlocks<'a> {
 pub(crate) struct KeyBlockLoad<'a> {
     /// The chosen blocks of each segment, by the segment's object key.
     chosen: HashMap<String, ChosenSegmentBlocks<'a>>,
-    decoded_bytes: usize,
 }
 
 impl<'a> KeyBlockLoad<'a> {
-    /// Adds `chosen`, the blocks of one family's keys, to the load.
-    pub(crate) fn add(&mut self, chosen: Vec<ChosenSegmentBlocks<'a>>) {
+    /// Adds `chosen`, the blocks of one family's keys, to the load, and
+    /// returns the decoded bytes of the blocks that `counted` didn't have,
+    /// which it adds to `counted`.
+    ///
+    /// `counted` has the blocks of every load that the caller counts
+    /// against one limit, by segment object key and block offset, so a
+    /// block that the loads of two views over the same segments choose
+    /// counts once. Each view's load still fetches the blocks that its own
+    /// block cache doesn't have, so with one block cache, the second view's
+    /// load finds them in the cache and sends no GET for them.
+    pub(crate) fn add(
+        &mut self,
+        chosen: Vec<ChosenSegmentBlocks<'a>>,
+        counted: &mut HashSet<(String, u64)>,
+    ) -> usize {
+        let mut added = 0;
         for segment in chosen {
-            let entry = self
-                .chosen
-                .entry(metadata_segment_object_key(segment.descriptor))
-                .or_insert_with(|| ChosenSegmentBlocks {
-                    descriptor: segment.descriptor,
-                    index: Arc::clone(&segment.index),
-                    blocks: BTreeSet::new(),
-                });
+            let object_key = metadata_segment_object_key(segment.descriptor);
+            let entry =
+                self.chosen
+                    .entry(object_key.clone())
+                    .or_insert_with(|| ChosenSegmentBlocks {
+                        descriptor: segment.descriptor,
+                        index: Arc::clone(&segment.index),
+                        blocks: BTreeSet::new(),
+                    });
             for block in segment.blocks {
-                if entry.blocks.insert(block) {
-                    self.decoded_bytes += entry.index[block].block.decoded_bytes as usize;
+                let handle = entry.index[block].block;
+                if entry.blocks.insert(block) && counted.insert((object_key.clone(), handle.offset))
+                {
+                    added += handle.decoded_bytes as usize;
                 }
             }
         }
-    }
-
-    /// Returns the decoded bytes of every block chosen so far, whether the
-    /// block cache has the block or not.
-    pub(crate) fn decoded_bytes(&self) -> usize {
-        self.decoded_bytes
+        added
     }
 
     /// Fetches every chosen block that the block cache doesn't have, in
