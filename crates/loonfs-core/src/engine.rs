@@ -596,13 +596,17 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         let content_ref = crate::path::read::file_content_ref(&entry)?;
         range.ensure_within(content_ref.size_bytes)?;
         Ok(FileContentStream::open(
-            self.namespace.store.clone(),
+            self.namespace.clone(),
             read.view.resolve_content_location(&content_ref).await?,
             Some(entry),
             content_ref,
             chunk_bytes,
             range,
-            Arc::clone(&self.namespace.object_cache),
+            context.kept_by.clone(),
+            self.namespace
+                .context_read_basis(context)
+                .basis()
+                .manifest_no(),
         )
         .await?)
     }
@@ -636,13 +640,17 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         .content_ref;
         range.ensure_within(content_ref.size_bytes)?;
         Ok(FileContentStream::open(
-            self.namespace.store.clone(),
+            self.namespace.clone(),
             read.view.resolve_content_location(&content_ref).await?,
             None,
             content_ref,
             chunk_bytes,
             range,
-            Arc::clone(&self.namespace.object_cache),
+            context.kept_by.clone(),
+            self.namespace
+                .context_read_basis(context)
+                .basis()
+                .manifest_no(),
         )
         .await?)
     }
@@ -746,8 +754,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// `max_bytes` is checked against the declared size before the fetch and is
     /// independent of deployment-wide download limits. The method returns an
     /// error if the fetched size or checksum does not match the reference. A
-    /// published reference whose object collection reclaimed returns the same error as an
-    /// unpublished one.
+    /// published reference whose content object a collection deleted returns
+    /// the same error as an unpublished one while the view's manifest is
+    /// current or its snapshot is valid, and `manifest_replaced` after a newer
+    /// manifest replaced the view's manifest.
     pub async fn read_content_ref(
         &self,
         content_ref: &ContentRef,
@@ -764,19 +774,16 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             return Err(CoreError::PathNotFound(content_ref.content_id.to_string()));
         }
         crate::path::read::ensure_within_read_limit(content_ref.size_bytes, Some(max_bytes))?;
-        let location = view.resolve_content_location(content_ref).await?;
-        location
-            .read_bytes(
-                &self.namespace.store,
-                Some(&self.namespace.object_cache),
-                content_ref,
-            )
+        // A missing object under a replaced manifest returns
+        // `manifest_replaced`, so an ordinary read runs again from the
+        // current manifest.
+        view.read_content_bytes(content_ref)
             .await
             .map_err(|error| match error {
-                DurableContentValidationError::MissingContentObject { .. } => {
-                    CoreError::PathNotFound(content_ref.content_id.to_string())
-                }
-                error => error.into(),
+                CoreError::DurableContent(
+                    DurableContentValidationError::MissingContentObject { .. },
+                ) => CoreError::PathNotFound(content_ref.content_id.to_string()),
+                error => error,
             })
     }
 

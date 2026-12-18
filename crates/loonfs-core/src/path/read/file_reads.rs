@@ -107,12 +107,27 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
         max_content_bytes: Option<u64>,
     ) -> Result<FileBytes> {
         ensure_within_read_limit(content_ref.size_bytes, max_content_bytes)?;
-        let bytes = self
-            .resolve_content_location(&content_ref)
-            .await?
-            .read_bytes(self.segments.store(), Some(self.object_cache), &content_ref)
-            .await?;
+        let bytes = self.read_content_bytes(&content_ref).await?;
         Ok(FileBytes { entry, bytes })
+    }
+
+    /// Reads and verifies the bytes of `content_ref` from this view's layout
+    /// of its chain. A content object missing from the store returns the
+    /// error of the view's keeper check (see
+    /// [`SegmentKeeper::content_error`](crate::segment::SegmentKeeper::content_error)):
+    /// `manifest_replaced` when a newer manifest replaced the view's, so an
+    /// ordinary read runs again from the current manifest, and
+    /// `namespace_corrupt` while the view's manifest is kept.
+    pub(crate) async fn read_content_bytes(&self, content_ref: &ContentRef) -> Result<Vec<u8>> {
+        let read = self
+            .resolve_content_location(content_ref)
+            .await?
+            .read_bytes(self.segments.store(), Some(self.object_cache), content_ref)
+            .await;
+        match read {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => Err(self.segments.content_error(error).await),
+        }
     }
 
     /// Resolves a path to the entry of the file it names, with the selected

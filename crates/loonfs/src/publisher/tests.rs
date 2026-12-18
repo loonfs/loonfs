@@ -4337,6 +4337,7 @@ mod inline_writer;
 mod merges;
 mod preparation_panic;
 mod publication_clock;
+mod replaced_layout_reads;
 mod retention_advance;
 mod retention_expiry;
 mod session_compaction;

@@ -115,16 +115,19 @@ impl RuntimeCore {
     /// every run returns `ManifestReplaced`, this method returns
     /// `store_contention`.
     ///
-    /// Before each run after the first, the method drops this runtime's
-    /// cached head of the namespace whose manifest the last run found
-    /// replaced (see [`Self::invalidate_namespace_read_cache`]), which can
-    /// differ from the namespace that the read started from, such as a fork
-    /// that a merge reads. `attempt` reads each namespace at its head as the
-    /// head is when the run starts, so a run after the drop loads that
-    /// namespace's head by discovery, and reads a newer manifest than the run
-    /// before it read. A writer session's position stays: its manifest's
-    /// segments are missing only after another writer's claim, and the
-    /// session finds that claim at its next put or confirmation.
+    /// The check that returns `ManifestReplaced` has already dropped this
+    /// runtime's cached head of the namespace whose manifest it found
+    /// replaced (see
+    /// [`NamespaceStore::ensure_manifest_current`](loonfs_core::NamespaceStore::ensure_manifest_current)),
+    /// which can differ from the namespace that the read started from, such
+    /// as a fork that a merge reads. `attempt` reads each namespace at its
+    /// head as the head is when the run starts, so the next run loads that
+    /// namespace's head by discovery and reads a newer manifest, if it
+    /// confirms its head as a strong read does. A writer session's position
+    /// stays, and an eventual read can start from it until it settles: its
+    /// manifest's objects are missing only after another writer's claim, and
+    /// the session finds that claim at its next put or confirmation, or at
+    /// the strong confirmation of a later run.
     /// [`Self::read_at_least`] runs an ordinary read through this method,
     /// with a head that it pins for each run.
     pub(crate) async fn run_again_after_replaced_manifest<T, F, Fut>(
@@ -137,9 +140,7 @@ impl RuntimeCore {
     {
         for _ in 1..MAX_CONTENTION_ATTEMPTS {
             match attempt().await {
-                Err(Error::Core(CoreError::ManifestReplaced { namespace_id, .. })) => {
-                    self.invalidate_namespace_read_cache(&namespace_id);
-                }
+                Err(Error::Core(CoreError::ManifestReplaced { .. })) => {}
                 result => return result,
             }
         }

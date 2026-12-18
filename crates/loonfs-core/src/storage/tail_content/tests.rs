@@ -904,13 +904,14 @@ async fn a_file_that_is_one_whole_object_is_checked_against_its_reference() {
         expected
     );
     let mut stream = crate::storage::content_stream::FileContentStream::open(
-        &store,
+        crate::test_support::namespace_store(&store, &HEAD.namespace_id),
         location,
         None,
         reference.clone(),
         std::num::NonZeroU64::new(16).expect("chunk size"),
         crate::storage::content_stream::StreamRange::Whole { start_offset: 0 },
-        std::sync::Arc::new(crate::object_cache::ObjectCache::unshared(0, 0)),
+        crate::segment::KeptBy::Current,
+        loonfs_types::ManifestNo(1),
     )
     .await
     .expect("open stream");
@@ -951,13 +952,14 @@ async fn a_one_object_file_checked_in_another_algorithm_reads() {
         b"aaaaaaaaaa"
     );
     let mut stream = crate::storage::content_stream::FileContentStream::open(
-        &store,
+        crate::test_support::namespace_store(&store, &HEAD.namespace_id),
         location,
         None,
         reference.clone(),
         std::num::NonZeroU64::new(16).expect("chunk size"),
         crate::storage::content_stream::StreamRange::Whole { start_offset: 0 },
-        std::sync::Arc::new(crate::object_cache::ObjectCache::unshared(0, 0)),
+        crate::segment::KeptBy::Current,
+        loonfs_types::ManifestNo(1),
     )
     .await
     .expect("open stream");

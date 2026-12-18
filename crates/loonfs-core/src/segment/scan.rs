@@ -241,6 +241,18 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         }
     }
 
+    /// Returns the error that [`SegmentKeeper::content_error`] reports for
+    /// `error`, the error of a read of a content object that a layout of
+    /// these segments lists.
+    pub(crate) async fn content_error(
+        &self,
+        error: crate::storage::content::DurableContentValidationError,
+    ) -> crate::error::CoreError {
+        self.keeper
+            .content_error(self.manifest.payload().manifest_no, error)
+            .await
+    }
+
     /// Checks that every segment that the manifest lists exists, with one
     /// HEAD request for each segment.
     pub(crate) async fn verify_segments_exist(&self) -> crate::error::Result<()> {

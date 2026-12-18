@@ -12,11 +12,15 @@
 //! load of a
 //! manifest goes through its [`VerifiedMetadataSegments`](super::VerifiedMetadataSegments),
 //! which checks its [`SegmentKeeper`] when a load finds a segment missing.
+//! A file read that finds a content object missing checks the same keeper,
+//! because a collection can delete the objects that only the layouts of a
+//! replaced manifest list.
 
 use crate::engine::RuntimeReadContext;
 use crate::error::{CoreError, Result};
 use crate::manifest::ManifestLoadError;
 use crate::namespace::store::NamespaceStore;
+use crate::storage::content::DurableContentValidationError;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::{ManifestNo, SnapshotId};
 use std::sync::Arc;
@@ -97,12 +101,39 @@ impl<'a> SegmentKeeper<'a> {
         if !matches!(error, ManifestLoadError::MissingSegment { .. }) {
             return error.into();
         }
+        self.missing_error(manifest_no, error.into()).await
+    }
+
+    /// Returns `error`, the error of a read of a content object that a
+    /// layout of manifest `manifest_no` lists, or the error of the keeper's
+    /// check when `error` is a missing object and the keeper no longer keeps
+    /// the manifest. A collection keeps the content objects that the layouts
+    /// of the kept manifests list, so a missing object means a corrupt store
+    /// only while the keeper keeps the manifest, as a missing segment does.
+    pub(crate) async fn content_error(
+        &self,
+        manifest_no: ManifestNo,
+        error: DurableContentValidationError,
+    ) -> CoreError {
+        if !matches!(
+            error,
+            DurableContentValidationError::MissingContentObject { .. }
+        ) {
+            return error.into();
+        }
+        self.missing_error(manifest_no, error.into()).await
+    }
+
+    /// Returns `error`, an object missing under manifest `manifest_no`, or
+    /// the error of the keeper's check when the keeper no longer keeps the
+    /// manifest.
+    async fn missing_error(&self, manifest_no: ManifestNo, error: CoreError) -> CoreError {
         match self
             .checked
             .get_or_init(|| self.checks.check_kept(manifest_no, &self.kept_by))
             .await
         {
-            Ok(()) => error.into(),
+            Ok(()) => error,
             Err(failed) => failed.clone(),
         }
     }

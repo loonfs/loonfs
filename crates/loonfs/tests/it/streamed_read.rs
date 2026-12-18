@@ -14,6 +14,7 @@ use loonfs::{
 };
 use loonfs_objectstore::keys::content_blob;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
+use loonfs_objectstore::ObjectStore;
 use loonfs_test_support::stores::{
     replace_object, BufferWatchStore, FailStore, InjectedError, KeyPredicate, OperationSelector,
 };
@@ -179,6 +180,41 @@ async fn a_streamed_read_rejects_content_that_stopped_matching_its_reference() {
         }
     }
     .expect("corrupted content must not report a verified end");
+    assert_eq!(error.code(), ErrorCode::NamespaceCorrupt);
+}
+
+/// Checks that a file whose content object is missing while the manifest
+/// that the read starts from is still current returns `namespace_corrupt`,
+/// from a buffered read and from a streamed one, because a collection keeps
+/// every object that the current manifest and its WAL tail refer to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_of_a_content_object_missing_under_the_current_manifest_returns_namespace_corrupt() {
+    let temp_dir = tempdir().expect("tempdir");
+    let payload = payload(PAYLOAD_BYTES);
+    let (namespace_id, _watched, reader) = written_file(temp_dir.path(), &payload).await;
+    let namespace = reader.namespace(&namespace_id);
+    let entry = namespace.stat(PATH).await.expect("stat file");
+    let content_ref = entry.content_ref().cloned().expect("a file has content");
+    let pool_id =
+        loonfs_core::test_support::load_pool_id(store(temp_dir.path()), &namespace_id).await;
+    store(temp_dir.path())
+        .delete(&content_blob(&pool_id, &content_ref.content_id))
+        .await
+        .expect("delete the content object");
+
+    let error = namespace
+        .read_file(PATH)
+        .await
+        .expect_err("the content object is missing");
+    assert_eq!(error.code(), ErrorCode::NamespaceCorrupt);
+    let mut stream = namespace
+        .read_file_stream_with_options(PATH, &chunked())
+        .await
+        .expect("open stream");
+    let error = stream
+        .next_chunk()
+        .await
+        .expect_err("the content object is missing");
     assert_eq!(error.code(), ErrorCode::NamespaceCorrupt);
 }
 
