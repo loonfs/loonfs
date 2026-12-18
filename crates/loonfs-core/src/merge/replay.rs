@@ -150,7 +150,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// commit, a replay commit that deletes or moves a directory, or moves an
     /// inode through a temporary name, expects this namespace's head,
     /// because another writer can commit into a rebase's new fork while the
-    /// rebase runs.
+    /// rebase runs. For a replay with a subject, the plan checks the
+    /// subject's rights on the replay commit as [`Self::plan_merge`] does,
+    /// so the commit's `inode_not_found` means that this namespace changed
+    /// after the plan.
     #[allow(
         clippy::too_many_arguments,
         reason = "a replay reads this namespace at two contexts and the fork at a third"
@@ -193,6 +196,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 prepared_at_ms,
                 &allowance,
             )
+            .await?;
+        // The candidate leaves out the skipped changes, so this checks the
+        // rights for the changes that the commit applies.
+        self.check_merge_rights(&new_fork, &planned.candidate, prepared_at_ms)
             .await?;
         Ok(ReplayPlan {
             candidate: planned.candidate,
