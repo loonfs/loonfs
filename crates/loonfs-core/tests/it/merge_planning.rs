@@ -1308,9 +1308,10 @@ async fn a_merge_through_an_earlier_sequence_reads_the_subjects_rights_at_the_fo
 /// the subject's `read` at the end of the range. An earlier merge brings
 /// `/docs/p`, where `prn_team` can write and create but not read, into
 /// `main`. The fork then writes `/docs/p/a.txt` twice and grants `prn_team`
-/// `read` on `/docs/p`. A merge as `prn_team` through the first write is
-/// refused: the subject couldn't read that revision when the fork wrote it,
-/// and the grant after the end gives it no `history`.
+/// `read` and `history` on `/docs/p`, so only the check at the end of the
+/// range can refuse the merge. A merge as `prn_team` through the first write
+/// is refused: the subject couldn't read that revision when the fork wrote
+/// it.
 #[tokio::test]
 async fn a_merge_through_an_earlier_sequence_needs_the_subjects_rights_at_the_end_too() {
     let family = Family::acl().await;
@@ -1350,12 +1351,17 @@ async fn a_merge_through_an_earlier_sequence_needs_the_subjects_rights_at_the_en
                 true,
                 grants(&[(
                     "prn_team",
-                    &[AccessRight::Read, AccessRight::Write, AccessRight::Create],
+                    &[
+                        AccessRight::Read,
+                        AccessRight::History,
+                        AccessRight::Write,
+                        AccessRight::Create,
+                    ],
                 )]),
             ),
         )
         .await
-        .expect("grant read on /docs/p in the fork");
+        .expect("grant read and history on /docs/p in the fork");
 
     let file = family.inode(&family.fork, "/docs/p/a.txt").await;
     let error = family

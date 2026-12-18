@@ -1224,29 +1224,16 @@ async fn a_split_hint_through_a_piece_with_no_operation_is_admitted() {
 /// first write is refused, and commits once the fork also grants `history`.
 #[tokio::test]
 async fn a_replay_of_a_revision_that_the_fork_later_replaced_needs_history() {
-    let team = PrincipalId::parse("prn_team").expect("principal");
-    let grant = |rights: &[AccessRight]| {
-        AccessGrants::new(
-            [(
-                team.clone(),
-                AccessRights::from_iter(rights.iter().copied()),
-            )]
-            .into(),
-        )
-        .expect("grants")
-    };
     let family = Family::new().await;
     family
         .fixture(&family.fork)
-        .set_root_access(grant(&[AccessRight::Read]))
+        .set_root_access(team_grants(&[AccessRight::Read]))
         .await
         .expect("grant read in the fork");
     let taken = family.write(&family.fork, "/docs/a.txt", b"taken").await;
     family.write(&family.fork, "/docs/a.txt", b"later").await;
     family.create_rebase().await;
-    let subject = Subject {
-        principals: PrincipalSet::new([team.clone()].into()).expect("principals"),
-    };
+    let subject = team();
 
     let file = family.inode(&family.fork, "/docs/a.txt").await;
     let Err(error) = family
@@ -1259,7 +1246,7 @@ async fn a_replay_of_a_revision_that_the_fork_later_replaced_needs_history() {
 
     family
         .fixture(&family.fork)
-        .set_root_access(grant(&[AccessRight::Read, AccessRight::History]))
+        .set_root_access(team_grants(&[AccessRight::Read, AccessRight::History]))
         .await
         .expect("grant history in the fork");
     family
@@ -1270,4 +1257,71 @@ async fn a_replay_of_a_revision_that_the_fork_later_replaced_needs_history() {
         family.bytes(&family.rebase, "/docs/a.txt").await.as_deref(),
         Some(&b"taken"[..])
     );
+}
+
+/// Checks that a replay needs the subject's `history` on a replaced revision
+/// whose change conflicts, as it needs `read` on it, because the conflict
+/// report carries the fork's revision. Main writes `/docs/a.txt` after the
+/// fork point, and the fork writes the file twice. A replay that reads the
+/// fork as `prn_team` through the fork's first write is refused without
+/// `history`, and with `history` it commits and reports the conflict.
+#[tokio::test]
+async fn a_replay_of_a_replaced_revision_whose_change_conflicts_needs_history() {
+    let family = Family::new().await;
+    family
+        .fixture(&family.fork)
+        .set_root_access(team_grants(&[AccessRight::Read]))
+        .await
+        .expect("grant read in the fork");
+    family.write(&family.main, "/docs/a.txt", b"target").await;
+    let first = family.write(&family.fork, "/docs/a.txt", b"first").await;
+    family.write(&family.fork, "/docs/a.txt", b"second").await;
+    family.create_rebase().await;
+
+    let file = family.inode(&family.fork, "/docs/a.txt").await;
+    let Err(error) = family
+        .replay_as("refused", Some(first.committed_seq), Some(&team()))
+        .await
+    else {
+        panic!("the subject has no history on the replaced revision");
+    };
+    assert_matches!(error, CoreError::Forbidden { inode_id } if inode_id == file);
+
+    family
+        .fixture(&family.fork)
+        .set_root_access(team_grants(&[AccessRight::Read, AccessRight::History]))
+        .await
+        .expect("grant history in the fork");
+    let replay = family
+        .replay_as("granted", Some(first.committed_seq), Some(&team()))
+        .await
+        .unwrap_or_else(|error| panic!("the replay with history: {error:?}"));
+    assert_matches!(
+        replay.conflicts.as_slice(),
+        [MergeConflict::Content(MergeTargetConflict { inode_id, .. })] if *inode_id == file
+    );
+    assert_eq!(
+        family.bytes(&family.rebase, "/docs/a.txt").await.as_deref(),
+        Some(&b"target"[..])
+    );
+}
+
+/// Returns the subject `prn_team`.
+fn team() -> Subject {
+    Subject {
+        principals: PrincipalSet::new([PrincipalId::parse("prn_team").expect("principal")].into())
+            .expect("principals"),
+    }
+}
+
+/// Grants `prn_team` `rights`.
+fn team_grants(rights: &[AccessRight]) -> AccessGrants {
+    AccessGrants::new(
+        [(
+            PrincipalId::parse("prn_team").expect("principal"),
+            AccessRights::from_iter(rights.iter().copied()),
+        )]
+        .into(),
+    )
+    .expect("grants")
 }
