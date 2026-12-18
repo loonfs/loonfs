@@ -114,10 +114,8 @@ pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
 /// A merge's loads can put more than this limit into the cache, for four
 /// reasons. After the load of a step of inodes, the merge loads their
 /// ancestors' rows one level at a time, each level in loads with a limit of
-/// their own. Between the levels it reads only the parent bindings (and the
-/// inode and trash rows) that find the next level's parents, and it reads
-/// the step's states only after the last level, so a step and its ancestors
-/// can take several limits. A load checks the limit after each step of
+/// their own, and it reads the step's states only after the last level, so
+/// a step and its ancestors can take several limits. A load checks the limit after each step of
 /// inodes, so it can pass the limit by one step's blocks (see
 /// `INODES_PER_LOAD_STEP` in the metadata view). It counts each block's
 /// decoded bytes as the segment's index gives them, which is less than the
@@ -136,9 +134,13 @@ pub const MAX_KEY_LOAD_DECODED_BYTES: usize = 32 * 1024 * 1024;
 /// are all in the WAL tail, never reaches
 /// [`MAX_KEY_LOAD_DECODED_BYTES`], so without this count one load, and the
 /// ancestor lookups that follow it, would run over every inode of the walk
-/// before its first memory check. The count bounds how far the loads and
-/// the ancestor lookups run ahead of those checks, and 16,384 keeps a dense
-/// merge of 100,000 inodes to a handful of loads.
+/// before its first memory check. The count bounds how far the loads run
+/// ahead of those checks, and 16,384 keeps a dense merge of 100,000 inodes
+/// to a handful of loads.
+///
+/// It also bounds the ancestors whose parents one step's ancestor pass looks
+/// up, across its levels and views. The pass then stops, and the walk's own
+/// lookups fetch the rows of the ancestors that it didn't reach.
 pub const MAX_INODES_PER_LOAD: usize = 16_384;
 
 /// Most decoded bytes that one operation's block memo keeps: the index,

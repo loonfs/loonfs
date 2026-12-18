@@ -17,7 +17,7 @@ use crate::metadata::{
     InodeRecord, MetadataState, ResolvedVisiblePath, SubtreeTombstoneRecord,
 };
 use crate::segment::{
-    BlocksPerRefill, KeyBlockLoad, LookupKey, RunsRead, VerifiedMetadataSegments,
+    BlocksPerRefill, CacheOnlyStore, KeyBlockLoad, LookupKey, RunsRead, VerifiedMetadataSegments,
 };
 use crate::wal::ProjectedWalTail;
 use loonfs_objectstore::ObjectStore;
@@ -436,8 +436,38 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             .flat_map(move |tail| tail.row_states(visible_seq))
     }
 
-    pub(super) fn manifest_segments(&self) -> &'a VerifiedMetadataSegments<'store, S> {
+    pub(crate) fn manifest_segments(&self) -> &'a VerifiedMetadataSegments<'store, S> {
         self.sources.manifest
+    }
+
+    /// Returns this view over `segments`, the cache-only segments of its
+    /// manifest (see [`VerifiedMetadataSegments::cache_only`]), at the same
+    /// sequence over the same overlays and WAL tail. The view reads the
+    /// request's loaded rows without adding to them, and has no durable
+    /// cache, which its lookups would fill, so a lookup through it changes
+    /// nothing outside its own session.
+    pub(crate) fn cache_only<'b>(
+        &self,
+        segments: &'b VerifiedMetadataSegments<'b, CacheOnlyStore>,
+    ) -> MetadataView<'b, 'b, CacheOnlyStore>
+    where
+        'a: 'b,
+    {
+        let loaded_rows = match self.sources.loaded_rows {
+            LoadedRowsUse::Read(rows) | LoadedRowsUse::Fill(rows) => LoadedRowsUse::Read(rows),
+            LoadedRowsUse::NoRows => LoadedRowsUse::NoRows,
+        };
+        MetadataView {
+            visible_seq: self.visible_seq,
+            sources: MetadataSourceStack {
+                overlay: self.sources.overlay,
+                batch_accepted: self.sources.batch_accepted,
+                wal_tail: self.sources.wal_tail,
+                manifest: segments,
+                durable_cache: None,
+                loaded_rows,
+            },
+        }
     }
 
     /// Returns the rows of one key that a caller needs to find the key's

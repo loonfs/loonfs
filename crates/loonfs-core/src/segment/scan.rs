@@ -3,6 +3,7 @@
 
 use super::block_memo::SessionBlockMemo;
 use super::cache::MetadataSegmentCache;
+use super::cache_only::CacheOnlyStore;
 use super::data_block_load::load_segment_data_block_span;
 use super::index_block_load::{load_segment_filter, load_segment_index_for_compaction};
 #[cfg(any(test, feature = "test-support"))]
@@ -324,6 +325,28 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
             self.manifest_bytes,
             Arc::clone(&self.scan_runs),
             self.keeper.clone(),
+        )
+    }
+
+    /// The same runs over the same block cache, through a store that
+    /// refuses every request and a keeper that checks nothing, with an empty
+    /// block memo of their own. A read through them finds what the block
+    /// cache has, fails where it would fetch a block, a filter or an index,
+    /// and leaves these segments' keeper and memo as they were.
+    ///
+    /// A read that finds a load of the same block, filter or index in
+    /// flight waits for it, as every read of the cache does, and takes its
+    /// value. When the load fails, the read fails without a request; the
+    /// load's keeper check stays with the read that sent it.
+    pub(crate) fn cache_only(&self) -> VerifiedMetadataSegments<'_, CacheOnlyStore> {
+        VerifiedMetadataSegments::new(
+            &CacheOnlyStore,
+            self.segment_cache,
+            self.manifest_object_key.clone(),
+            Arc::clone(&self.manifest),
+            self.manifest_bytes,
+            Arc::clone(&self.scan_runs),
+            SegmentKeeper::unchecked(),
         )
     }
 

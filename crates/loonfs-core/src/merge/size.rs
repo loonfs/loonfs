@@ -196,7 +196,7 @@ async fn measure_net_change<S: ObjectStore + ?Sized>(
     // bytes are checked before the loop as well as with each inode.
     memory.check_planned(planned_bytes)?;
     let mut steps = LoadedSteps::new(commits.touched.into_iter().collect());
-    while let Some(step) = steps.next(&mut [&mut source, &mut before], &[]).await {
+    while let Some(step) = steps.next(&[source.view(), before.view()]).await {
         for &inode_id in step {
             let operations = match inode_change(&mut source, &mut before, fork, inode_id).await? {
                 Some(change) => net_change_operations(start, fork, inode_id, &change).await?,
