@@ -1345,3 +1345,32 @@ pub fn merge_candidate(
 ) -> crate::commit::engine::CommitCandidate {
     candidate.with_merge(record, fork_point_seq, created_inode_ids)
 }
+
+/// A merge's commit apart from its prepared content: the intent's
+/// operations and preconditions, and the fork's merge record, fork point,
+/// and IDs of the inodes that the creates make.
+pub type MergeCommitParts = (
+    crate::publish::CommitIntent,
+    Option<(
+        loonfs_types::format::wal::MergeRecord,
+        loonfs_types::CommitSeq,
+        std::collections::BTreeMap<usize, loonfs_types::InodeId>,
+    )>,
+);
+
+/// Returns what a merge's commit does, for a test that compares two plans.
+///
+/// The candidate's prepared content is left out, because its order isn't
+/// fixed.
+pub fn merge_commit_parts(candidate: &crate::commit::engine::CommitCandidate) -> MergeCommitParts {
+    (
+        candidate.intent().clone(),
+        candidate.merge().map(|merge| {
+            (
+                merge.record.clone(),
+                merge.fork_point_seq,
+                merge.created_inode_ids.clone(),
+            )
+        }),
+    )
+}
