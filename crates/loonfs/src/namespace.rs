@@ -25,6 +25,8 @@ mod uploads;
 mod writes;
 mod writes_by_inode;
 
+pub(crate) use snapshots::administrator_at;
+
 /// One namespace.
 ///
 /// Every mode reads it, runs its uploads, and extends and deletes its

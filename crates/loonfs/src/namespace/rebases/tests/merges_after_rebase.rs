@@ -362,9 +362,8 @@ async fn a_retry_of_the_new_forks_merge_returns_the_first_attempts_commit() {
 /// range of the fork that the replay commit covered from the new fork's
 /// commits, which it pages through anyway, and its two lookups of the fork
 /// in main's merge index (at the plan and at admission) send no request
-/// here, so it sends the requests of an ordinary merge
-/// (`a_merge_with_fresh_positions_sends_these_requests_in_order`), less the
-/// extent write, which the replay commit already made.
+/// here. The new fork's tail has the replay commit, so the merge folds the
+/// new fork before it takes the snapshot.
 #[tokio::test]
 async fn a_merge_of_a_new_fork_with_fresh_positions_sends_these_requests_in_order() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -382,10 +381,23 @@ async fn a_merge_of_a_new_fork_with_fresh_positions_sends_these_requests_in_orde
         // The receipt lookup's `strong` read of `main`.
         "head main MetadataManifest 00000000000000000005",
         "get main Boundary",
-        // The snapshot of the new fork's current manifest, and the check that
-        // it's still current.
+        // The fold of the new fork's tail, which publishes manifest 4.
+        "put main-rebase MetadataSegment",
+        "put main-rebase MetadataSegment",
+        "put main-rebase MetadataSegment",
+        "put main-rebase MetadataSegment",
+        "put main-rebase MetadataSegment",
+        "put main-rebase MetadataSegment",
+        "put main-rebase MetadataSegment",
+        "put main-rebase MetadataSegment",
+        "put main-rebase MetadataSegment",
+        "put main-rebase MetadataSegment",
+        "put main-rebase MetadataManifest 00000000000000000004",
+        "get main-rebase Boundary",
+        // The snapshot of the folded manifest, and the check that it's still
+        // current.
         "put main-rebase Snapshot",
-        "head main-rebase MetadataManifest 00000000000000000004",
+        "head main-rebase MetadataManifest 00000000000000000005",
         "get main-rebase Boundary",
         // The commit.
         "put main WalObject 00000000000000000004",
@@ -442,17 +454,29 @@ async fn a_replay_with_fresh_positions_sends_these_requests_in_order() {
             // The checks' `strong` read of the fork.
             "head main-fork MetadataManifest 00000000000000000004",
             "get main-fork Boundary",
-            // The snapshot of the fork's current manifest, and the check that
-            // it's still current.
+            // The fold of the fork's tail, which publishes manifest 4.
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataManifest 00000000000000000004",
+            "get main-fork Boundary",
+            // The snapshot of the folded manifest, and the check that it's
+            // still current.
             "put main-fork Snapshot",
-            "head main-fork MetadataManifest 00000000000000000004",
+            "head main-fork MetadataManifest 00000000000000000005",
             "get main-fork Boundary",
             // The read of the new fork through its fork point snapshot.
             "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
             "get main-rebase Snapshot",
-            // The plan writes `/b.txt`'s piece from the fork's tail as one
-            // extent under the pool's prefix.
+            // The plan writes `/b.txt`'s inline extent from the fork's
+            // folded rows as one extent under the pool's prefix.
             "assemble pool ContentBlob",
             // The commit is one WAL put.
             "put main-rebase WalObject 00000000000000000002",
@@ -481,7 +505,7 @@ async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
     let mut requests = request_lines(&store.take());
     // Discovery reads the fork's WAL in windows of one, two and four objects.
     // The reads within a window run at once, so their order varies.
-    for window in [17..19, 19..23] {
+    for window in [17..19, 19..23, 29..31, 31..35, 43..45, 45..49] {
         requests.get_mut(window).expect("a WAL window").sort();
     }
     assert_eq!(
@@ -517,12 +541,56 @@ async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
             "get main-fork WalObject 00000000000000000007",
             "head main-fork MetadataManifest 00000000000000000004",
             "get main-fork Boundary",
-            // The snapshot of the fork's current manifest, and the check that
-            // it's still current.
+            // The snapshot's read of the fork, which finds a commit in the
+            // tail.
+            "get main-fork Boundary",
+            "list namespaces/main-fork/manifests/",
+            "get main-fork Boundary",
+            "get main-fork WalObject 00000000000000000001",
+            "get main-fork WalObject 00000000000000000002",
+            "get main-fork WalObject 00000000000000000003",
             "get main-fork WalObject 00000000000000000004",
-            "put main-fork Snapshot",
+            "get main-fork WalObject 00000000000000000005",
+            "get main-fork WalObject 00000000000000000006",
+            "get main-fork WalObject 00000000000000000007",
             "head main-fork MetadataManifest 00000000000000000004",
             "get main-fork Boundary",
+            // The session that folds the fork claims its writer epoch: a
+            // discovery of the newest manifest, the claim manifest, and the
+            // fence at the tip.
+            "get main-fork Boundary",
+            "list namespaces/main-fork/manifests/",
+            "get main-fork Boundary",
+            "put main-fork MetadataManifest 00000000000000000004",
+            "get main-fork Boundary",
+            "get main-fork WalObject 00000000000000000001",
+            "get main-fork WalObject 00000000000000000002",
+            "get main-fork WalObject 00000000000000000003",
+            "get main-fork WalObject 00000000000000000004",
+            "get main-fork WalObject 00000000000000000005",
+            "get main-fork WalObject 00000000000000000006",
+            "get main-fork WalObject 00000000000000000007",
+            "put main-fork WalObject 00000000000000000004",
+            "head main-fork MetadataManifest 00000000000000000005",
+            "get main-fork Boundary",
+            // The fold, which publishes manifest 5.
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataSegment",
+            "put main-fork MetadataManifest 00000000000000000005",
+            "get main-fork Boundary",
+            // The snapshot of the folded manifest, and the check that it's
+            // still current.
+            "put main-fork Snapshot",
+            "head main-fork MetadataManifest 00000000000000000006",
+            "get main-fork Boundary",
+            "get main-fork WalObject 00000000000000000005",
             // The read of the new fork through its fork point snapshot, and
             // the three segments both forks inherited from main.
             "head main-rebase MetadataManifest 00000000000000000004",

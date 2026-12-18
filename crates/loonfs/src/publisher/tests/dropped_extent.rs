@@ -488,3 +488,448 @@ async fn a_commit_unit_that_plans_after_the_fold_lists_only_objects_that_a_compa
     );
     shared.writer.shutdown().await.expect("shutdown");
 }
+
+/// Moves a test's wall clock forward together with the provider's clock:
+/// an object stored after the wall clock moved forward by `n` milliseconds
+/// carries a provider timestamp `n` milliseconds later, so the age of an
+/// object follows the wall clock that the runtime and the collector read.
+/// An object that stores in the same millisecond as a move can carry either
+/// timestamp, so the objects whose age a test asserts are pinned to a
+/// timestamp of their own (see [`Self::pin`]).
+#[derive(Default)]
+struct ProviderClock {
+    /// The system time of each move and the total of the moves up to it.
+    moves: std::sync::Mutex<Vec<(u64, u64)>>,
+    /// The keys whose provider timestamp is pinned, and that timestamp.
+    pinned: std::sync::Mutex<(Vec<String>, u64)>,
+}
+
+impl ProviderClock {
+    fn advance(&self, clock: &ManualClock, elapsed_ms: u64) {
+        let mut moves = self.moves.lock().expect("moves");
+        let total = moves.last().map_or(0, |(_, total)| *total) + elapsed_ms;
+        moves.push((ManualClock::at_system_time().now_ms(), total));
+        clock.advance_ms(elapsed_ms);
+    }
+
+    fn stamp(&self, stored_at_ms: u64) -> u64 {
+        let moves = self.moves.lock().expect("moves");
+        stored_at_ms
+            + moves
+                .iter()
+                .rev()
+                .find(|(moved_at_ms, _)| *moved_at_ms <= stored_at_ms)
+                .map_or(0, |(_, total)| *total)
+    }
+
+    /// Gives each of `keys` the provider timestamp `stored_at_ms`.
+    fn pin(&self, keys: &[String], stored_at_ms: u64) {
+        let mut pinned = self.pinned.lock().expect("pinned");
+        pinned.0.extend_from_slice(keys);
+        pinned.1 = stored_at_ms;
+    }
+
+    /// Wraps `inner` so that every timestamp it returns follows this clock.
+    fn store<S>(self: &Arc<Self>, inner: S) -> MetadataMapStore<MetadataMapStore<S>> {
+        let provider = Arc::clone(self);
+        let moved = MetadataMapStore::new(inner, KeyPredicate::any(), move |mut metadata| {
+            metadata.last_modified_at_ms = metadata
+                .last_modified_at_ms
+                .map(|stored_at_ms| provider.stamp(stored_at_ms));
+            metadata
+        });
+        let (keys, stamp) = (Arc::clone(self), Arc::clone(self));
+        MetadataMapStore::new(
+            moved,
+            KeyPredicate::new(move |key| {
+                keys.pinned
+                    .lock()
+                    .expect("pinned")
+                    .0
+                    .iter()
+                    .any(|pinned| pinned == key)
+            }),
+            move |mut metadata| {
+                metadata.last_modified_at_ms = Some(stamp.pinned.lock().expect("pinned").1);
+                metadata
+            },
+        )
+    }
+}
+
+/// A target and its fork, in which object C, written for the fork's `/g`,
+/// is older than the grace window, while T1, the commit of `/g`, is an hour
+/// old and still in the fork's WAL tail. The control object, written beside
+/// C, is as old and no commit lists it, so a pool collection that sweeps
+/// deletes it. The fork's delta runs are at the count at which the
+/// compaction after two more folds merges them, the run that lists C among
+/// them. The writer's store can park the target's next WAL put.
+struct ForkedChain {
+    temp_dir: tempfile::TempDir,
+    provider: Arc<ProviderClock>,
+    clock: Arc<ManualClock>,
+    store: Arc<BlockingStore<MetadataMapStore<MetadataMapStore<LocalFsStore>>>>,
+    writer: crate::LoonFs<crate::Writable>,
+    target_id: NamespaceId,
+    target: crate::Namespace<crate::Writable>,
+    fork_id: NamespaceId,
+    fork: crate::Namespace<crate::Writable>,
+    pool_id: loonfs_types::PoolId,
+    g_bytes: Vec<u8>,
+    /// The key of C, the object at `/g`'s chain's own key.
+    c_key: String,
+    /// The key of the control object, which nothing lists.
+    control_key: String,
+    /// C's and the control object's provider timestamp.
+    stored_at_ms: u64,
+    objects_before: Vec<String>,
+}
+
+impl ForkedChain {
+    async fn new() -> Self {
+        const HOUR_MS: u64 = 60 * 60 * 1000;
+        let temp_dir = tempdir().expect("tempdir");
+        let target_id = NamespaceId::parse("merge-target").expect("namespace id");
+        let fork_id = NamespaceId::parse("merge-fork").expect("namespace id");
+        let provider = Arc::new(ProviderClock::default());
+        let store = Arc::new(BlockingStore::new(
+            provider.store(LocalFsStore::new(temp_dir.path()).expect("store")),
+            KeyPredicate::prefix(wal_prefix(&target_id)),
+            OperationSelector::Put,
+        ));
+        let clock = Arc::new(ManualClock::at_system_time());
+        let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+            .wall_clock(clock.clone())
+            .build()
+            .await
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
+        writer
+            .create_namespace(&target_id)
+            .await
+            .expect("create the target");
+        let target = writer
+            .open_namespace(&target_id)
+            .await
+            .expect("open the target");
+        target
+            .put_file("/seed", b"seed")
+            .await
+            .expect("seed the target");
+        writer
+            .fork_namespace(&target_id, &fork_id)
+            .await
+            .expect("fork the target");
+        let fork = writer
+            .open_namespace(&fork_id)
+            .await
+            .expect("open the fork");
+        // The first fold writes each group's base. The fork's two folds after
+        // T1 then bring its delta runs to the count at which a compaction
+        // merges them.
+        fork.put_file("/filler-0", b"body").await.expect("filler");
+        fork.fold_wal().await.expect("fold the base");
+        writer.drain().await.expect("settle");
+        let mut filler = 1;
+        while delta_runs(&current_manifest(store.inner(), &fork_id).await)
+            < DEFAULT_MIN_COMPACTION_RUNS.get() - 2
+        {
+            fork.put_file(&format!("/filler-{filler}"), b"body")
+                .await
+                .expect("filler");
+            fork.fold_wal().await.expect("fold a filler");
+            writer.drain().await.expect("settle");
+            filler += 1;
+        }
+        // C and the control object are written now, and T1 commits C 23
+        // hours later, inside the admission window. An hour after T1, both
+        // are older than the grace window, and T1 is still in the fork's
+        // tail.
+        let pool_id = current_manifest(store.inner(), &fork_id)
+            .await
+            .payload()
+            .pool_id
+            .clone();
+        let content = || async {
+            store
+                .inner()
+                .list_prefix(&loonfs_objectstore::keys::content_prefix(&pool_id))
+                .await
+                .expect("list content")
+        };
+        let written = |before: &[String], after: Vec<String>| {
+            let mut new: Vec<_> = after
+                .into_iter()
+                .filter(|key| !before.contains(key))
+                .collect();
+            assert_eq!(new.len(), 1, "{new:?}");
+            new.remove(0)
+        };
+        let g_bytes = vec![b'c'; BIG];
+        let before = content().await;
+        let prepared = fork.prepare_content(&g_bytes).await.expect("write C");
+        let c_key = written(&before, content().await);
+        let before = content().await;
+        fork.prepare_content(&vec![b'x'; BIG])
+            .await
+            .expect("write the control object");
+        let control_key = written(&before, content().await);
+        let stored_at_ms = clock.now_ms();
+        provider.pin(&[c_key.clone(), control_key.clone()], stored_at_ms);
+        provider.advance(&clock, 23 * HOUR_MS);
+        fork.put_file_prepared("/g", prepared)
+            .await
+            .expect("T1 commits /g");
+        provider.advance(&clock, HOUR_MS + 60_000);
+        let mut chain = Self {
+            temp_dir,
+            provider,
+            clock,
+            store,
+            writer,
+            target_id,
+            target,
+            fork_id,
+            fork,
+            pool_id,
+            g_bytes,
+            c_key,
+            control_key,
+            stored_at_ms,
+            objects_before: Vec::new(),
+        };
+        chain.objects_before = chain
+            .content_objects()
+            .await
+            .into_iter()
+            .filter(|key| *key != chain.control_key)
+            .collect();
+        chain
+    }
+
+    /// Checks that a pool collection at `collected_at_ms` may delete C and
+    /// the control object by their age: both are older than the grace window.
+    fn assert_old_enough_to_collect(&self, collected_at_ms: u64) {
+        assert!(
+            collected_at_ms - self.stored_at_ms > loonfs_core::limits::GC_GRACE_WINDOW_MS,
+            "C was stored at {}, and the collection runs at {collected_at_ms}",
+            self.stored_at_ms
+        );
+    }
+
+    /// Checks that no layout row of `/g`'s chain in the fork's current
+    /// manifest lists C.
+    async fn assert_the_fork_no_longer_lists_c(&self) {
+        let content_id = loonfs_objectstore::layout::content_id_of(&self.c_key).expect("C's chain");
+        let layout = loonfs_core::test_support::content_layout(
+            self.plain_store(),
+            &self.fork_id,
+            &content_id,
+        )
+        .await
+        .expect("a layout of /g's chain");
+        assert!(
+            !layout
+                .extents
+                .iter()
+                .any(|extent| extent.content_id == content_id
+                    && extent.object == loonfs_types::ExtentObject::Whole {}),
+            "{layout:?}"
+        );
+    }
+
+    /// Returns a store on the same directory that parks nothing.
+    fn plain_store(&self) -> SharedStore {
+        Arc::new(
+            self.provider
+                .store(LocalFsStore::new(self.temp_dir.path()).expect("store")),
+        )
+    }
+
+    async fn content_objects(&self) -> Vec<String> {
+        self.store
+            .inner()
+            .list_prefix(&loonfs_objectstore::keys::content_prefix(&self.pool_id))
+            .await
+            .expect("list content")
+    }
+
+    /// Starts the target's merge of the fork.
+    fn merge(&self) -> tokio::task::JoinHandle<crate::Result<crate::Commit>> {
+        let target = self.target.clone();
+        let fork_id = self.fork_id.clone();
+        tokio::spawn(async move { target.merge_fork(&fork_id).await })
+    }
+
+    /// Folds the fork, appends to `/g` in place, folds again, so the
+    /// doubling rule combines C into a new object, and compacts, which drops
+    /// the shorter layout row that lists C.
+    async fn rewrite_g(&self) {
+        self.fork.fold_wal().await.expect("fold the fork");
+        self.fork
+            .append_file("/g", &vec![b'd'; BIG])
+            .await
+            .expect("append to /g in place");
+        self.fork.fold_wal().await.expect("fold the append");
+        let maintained = bounded(
+            Duration::from_secs(10),
+            self.fork
+                .maintain_metadata(&crate::MaintenanceCancellation::default()),
+        )
+        .await
+        .expect("maintenance finishes")
+        .expect("maintenance");
+        assert!(maintained.compaction_units > 0, "{maintained:?}");
+    }
+
+    /// Runs a pool collection through `store` on the runtime's clock.
+    async fn collect(&self, store: SharedStore) {
+        let collected_at_ms = self.clock.now_ms() + 60_000;
+        self.assert_old_enough_to_collect(collected_at_ms);
+        loonfs_core::test_support::pool_store(store, &self.pool_id)
+            .gc(
+                None,
+                &loonfs_core::test_support::writer_at("collector", collected_at_ms).clock(),
+            )
+            .await
+            .expect("pool collection");
+    }
+
+    /// Checks that the target's layout of `/g`'s chain, which the merge
+    /// committed, lists C, that the collection swept, because it deleted the
+    /// control object, that no other content object that existed before the
+    /// merge was deleted, and that a fresh reader of the target reads the
+    /// merged `/g`.
+    async fn assert_target_reads_g(&self) {
+        let content_id = loonfs_objectstore::layout::content_id_of(&self.c_key).expect("C's chain");
+        let merged = loonfs_core::test_support::content_layout(
+            self.plain_store(),
+            &self.target_id,
+            &content_id,
+        )
+        .await
+        .expect("the merge's layout of /g's chain");
+        assert!(
+            merged
+                .extents
+                .iter()
+                .any(|extent| extent.content_id == content_id
+                    && extent.object == loonfs_types::ExtentObject::Whole {}),
+            "the merge's layout lists C: {merged:?}"
+        );
+        let objects_after = self.content_objects().await;
+        assert!(
+            !objects_after.contains(&self.control_key),
+            "the collection kept the control object, so it didn't sweep"
+        );
+        let deleted: Vec<_> = self
+            .objects_before
+            .iter()
+            .filter(|key| !objects_after.contains(key))
+            .cloned()
+            .collect();
+        let reader = crate::test_support::fresh_reader(self.plain_store()).await;
+        let read = reader.namespace(&self.target_id).read_file("/g").await;
+        assert!(
+            read.as_ref()
+                .is_ok_and(|file| file.bytes.as_slice() == self.g_bytes.as_slice()),
+            "collection deleted {deleted:?}, and the fresh read of the merged /g returns {:?}",
+            read.as_ref()
+                .map(|file| file.bytes.len())
+                .map_err(ToString::to_string)
+        );
+        assert_eq!(deleted, Vec::<String>::new());
+    }
+}
+
+/// Checks that a merge of a fork whose WAL tail lists object C for `/g`
+/// commits a layout whose objects stay. The merge folds the fork, takes its
+/// snapshot of the folded manifest, which lists C, and stops at its WAL put.
+/// Meanwhile the fork appends to `/g`, folds, and compacts, which drops the
+/// layout row that lists C from the fork's current manifest, and a pool
+/// collection runs. Once the merge is acknowledged, a fresh reader of the
+/// target reads `/g`.
+#[tokio::test]
+async fn a_merge_keeps_an_object_that_the_forks_fold_and_compaction_replace() {
+    let chain = ForkedChain::new().await;
+    chain.store.block_next();
+    let merged = chain.merge();
+    chain.store.wait_until_blocked().await;
+    chain.rewrite_g().await;
+    chain.assert_the_fork_no_longer_lists_c().await;
+    chain.collect(chain.plain_store()).await;
+    chain.store.release();
+    merged
+        .await
+        .expect("join")
+        .expect("the merge is acknowledged");
+    chain.assert_target_reads_g().await;
+    chain.writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a pool collection that reads the target before the merge's
+/// WAL put, and the fork after the fork replaced the layout row that the
+/// merge took and the merge's snapshot expired, keeps the row's object C,
+/// because the expired snapshot's record still keeps the manifest that
+/// lists it.
+///
+/// The collection's listing of the target's snapshots waits, so the
+/// collection has read the target's manifest and WAL tail, and every read
+/// of the fork waits. The merge is acknowledged, the merge's snapshot
+/// expires, the fork appends to `/g`, folds, and compacts, and a collection
+/// of the fork runs. The collection of the pool then reads the fork, whose
+/// current manifest no longer lists C, and its snapshots, at a time within
+/// its read budget.
+#[tokio::test]
+async fn a_collection_that_reads_the_fork_after_its_compaction_keeps_the_object_a_merge_took() {
+    let chain = ForkedChain::new().await;
+    let fork_reads = Arc::new(BlockingStore::new(
+        chain.plain_store(),
+        KeyPredicate::prefix(loonfs_objectstore::keys::namespace_prefix(&chain.fork_id)),
+        OperationSelector::Any,
+    ));
+    let target_snapshots = Arc::new(BlockingStore::new(
+        fork_reads.clone() as SharedStore,
+        KeyPredicate::prefix(loonfs_objectstore::keys::snapshot_prefix(&chain.target_id)),
+        OperationSelector::List,
+    ));
+    fork_reads.arm();
+    target_snapshots.block_next();
+    // The collection's clock is past the merge's snapshot's expiry, 5
+    // minutes after the merge starts.
+    let now_ms = chain.clock.now_ms() + 10 * 60_000;
+    chain.assert_old_enough_to_collect(now_ms);
+    let collection = tokio::spawn({
+        let store = target_snapshots.clone() as SharedStore;
+        let pool_id = chain.pool_id.clone();
+        async move {
+            loonfs_core::test_support::pool_store(store, &pool_id)
+                .gc(
+                    None,
+                    &loonfs_core::test_support::writer_at("collector", now_ms).clock(),
+                )
+                .await
+        }
+    });
+    target_snapshots.wait_until_blocked().await;
+    chain
+        .merge()
+        .await
+        .expect("join")
+        .expect("the merge is acknowledged");
+    chain.provider.advance(&chain.clock, 6 * 60_000);
+    chain.rewrite_g().await;
+    chain.assert_the_fork_no_longer_lists_c().await;
+    chain
+        .writer
+        .maintenance()
+        .gc(&chain.fork_id)
+        .await
+        .expect("a collection of the fork");
+    fork_reads.release();
+    target_snapshots.release();
+    collection.await.expect("join").expect("pool collection");
+    chain.assert_target_reads_g().await;
+    chain.writer.shutdown().await.expect("shutdown");
+}

@@ -1,7 +1,7 @@
 //! The fork's net change over a range of its commits: the inodes that the
 //! range's commits touched, what the fork changed in each of them, and the
 //! layout of each content reference in the change, after the merge writes
-//! the reference's pieces from the fork's WAL tail.
+//! the bytes of the reference's inline extent to a content object.
 
 use super::memory::PlanningMemory;
 use super::state::{InodeState, StateReader};
@@ -15,7 +15,6 @@ use crate::storage::content_location::ContentLocation;
 use crate::storage::tail_content::{
     cut_layout, materialize_content_layout, CombinePolicy, ContentWrites,
 };
-use crate::wal::ProjectedWalTail;
 use futures::{stream, StreamExt, TryStreamExt};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::{ForkRange, MergeRecord, MAX_WAL_OBJECT_BYTES};
@@ -216,51 +215,42 @@ pub(super) async fn range_commits<S: ObjectStore + ?Sized>(
 }
 
 /// Returns the number of extents in the layout that [`fork_layouts`] returns
-/// for `content_ref` in `view`, a view of the fork whose WAL tail is `tail`,
-/// without writing anything.
+/// for `content_ref` in `view`, a view of the fork through a snapshot of its
+/// manifest, without writing anything.
 ///
-/// The layout lists the extents that the chain's layout row records for the
-/// bytes before the layout's inline extent and the tail's pieces, and then one
-/// extent for the inline extent's bytes and the pieces, or for an empty chain
-/// in the tail. When the namespace that the merge commits into didn't create
-/// the chain, the write never combines that extent with the others (format
-/// spec, "Publishing a manifest"). When it did create the chain, which is
-/// possible only for a reference that reads an inline extent, the write can merge
-/// the chain's own whole extents into that extent, so the count is an upper
-/// bound. `pool_id` is the pool of both namespaces.
+/// The layout lists the extents that the chain's layout row records, and
+/// then one extent for the bytes of the layout's inline extent, if the
+/// reference reads any. When the namespace that the merge commits into
+/// didn't create the chain, the write never combines that extent with the
+/// others (format spec, "Publishing a manifest"). When it did create the
+/// chain, the write can merge the chain's own whole extents into that
+/// extent, so the count is an upper bound. `pool_id` is the pool of both
+/// namespaces.
 pub(super) async fn fork_layout_extents<S: ObjectStore + ?Sized>(
     view: MetadataView<'_, '_, S>,
-    tail: &ProjectedWalTail,
     pool_id: &PoolId,
     content_ref: &ContentRef,
 ) -> Result<usize> {
-    let content = tail.content(content_ref);
-    let location = ContentLocation::resolve(&view, pool_id, content.as_ref(), content_ref).await?;
-    let pending = location.has_pieces()
-        || location.has_inline_extent()
-        || (content_ref.size_bytes == 0 && location.is_resident());
-    Ok(location.extents.len() + usize::from(pending))
+    let location = ContentLocation::resolve(&view, pool_id, None, content_ref).await?;
+    Ok(location.extents.len() + usize::from(location.has_inline_extent()))
 }
 
 /// Returns the layout of each of `content_refs` in `view`, a view of the fork
-/// whose WAL tail is `tail`, after writing the bytes of each reference's inline
-/// extent and the pieces in `tail` that each reference's bytes need to
-/// content objects through `content_writes`, which writes under the pool's
-/// prefix with the content-write permits of the namespace that the merge
-/// commits into (format spec, "Cross-namespace copies and moves"). A
-/// commit's layout never has an inline extent (format spec, "Revision delta
-/// layouts").
+/// through a snapshot of its manifest, after writing the bytes of each
+/// reference's inline extent to a content object through `content_writes`,
+/// which writes under the pool's prefix with the content-write permits of
+/// the namespace that the merge commits into (format spec, "Cross-namespace
+/// copies and moves"). A commit's layout never has an inline extent (format
+/// spec, "Revision delta layouts").
 ///
-/// The inline extent's bytes and the pieces of each chain are written once, as
-/// the chain's next extent, for the chain's longest reference, and a shorter
-/// reference to the same chain gets that layout cut to its size. Each layout
-/// records the chain's creator as the fork's layout rows record it, which is
-/// the fork for every chain that has pieces in the tail. The writes run
+/// The inline extent's bytes of each chain are written once, as the chain's
+/// next extent, for the chain's longest reference, and a shorter reference
+/// to the same chain gets that layout cut to its size. Each layout records
+/// the chain's creator as the fork's layout rows record it. The writes run
 /// [`STORE_WRITES_IN_FLIGHT`] at a time.
 pub(super) async fn fork_layouts<S: ObjectStore + ?Sized>(
     content_writes: ContentWrites<'_, S>,
     view: MetadataView<'_, '_, S>,
-    tail: &ProjectedWalTail,
     content_refs: &HashSet<&ContentRef>,
 ) -> Result<Vec<(ContentRef, ContentLayout)>> {
     let mut longest: HashMap<&ContentId, &ContentRef> = HashMap::new();
@@ -275,11 +265,10 @@ pub(super) async fn fork_layouts<S: ObjectStore + ?Sized>(
     let longest: Vec<ContentRef> = longest.into_values().cloned().collect();
     let chains: HashMap<ContentId, ContentLayout> = stream::iter(longest)
         .map(|content_ref| async move {
-            let content = tail.content(&content_ref);
             let layout = materialize_content_layout(
                 content_writes,
                 &view,
-                content.as_ref(),
+                None,
                 &content_ref,
                 CombinePolicy::OwnExtents,
             )

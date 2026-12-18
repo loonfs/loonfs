@@ -51,7 +51,7 @@ const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
 /// A fold age longer than any test's clock runs, for a test whose tail
 /// stays unfolded below the fold thresholds.
 const LONG_FOLD_AGE_MS: std::num::NonZeroU64 =
-    std::num::NonZeroU64::new(loonfs::MAX_TAIL_COMMIT_AGE_MS - 1).unwrap();
+    std::num::NonZeroU64::new(12 * 60 * MINUTE_MS).unwrap();
 
 /// Returns the fold age, in milliseconds, of the runtime that `config`
 /// builds.

@@ -26,7 +26,8 @@
 //! `builder_with_store` only when the supplied store is safe to use from
 //! that Tokio runtime.
 
-use crate::publisher::{NamespaceSession, PublisherRegistry, WalTailState};
+use crate::namespace::administrator_at;
+use crate::publisher::{NamespaceSession, PublisherRegistry};
 use crate::runtime_core::RuntimeCore;
 use crate::trace::{self, operation_span};
 use crate::{
@@ -608,19 +609,13 @@ impl LoonFs<Writable> {
     /// For an initializing target, that's the snapshot that the target's
     /// manifest 1 records, and the call takes no snapshot, claims nothing
     /// and folds nothing. For a free target, the call takes an unnamed
-    /// snapshot that expires `OPERATION_SNAPSHOT_TTL_MS` after the call
-    /// starts, as a user snapshot of the head is taken, with the check that
-    /// the runtime's subject administers the source at the manifest that the
-    /// snapshot captures. When the source's WAL tail has a commit above its
-    /// manifest's head, the source's writer session in this runtime folds
-    /// the tail and takes the snapshot in its publication lane (see
-    /// [`Writable::administered_snapshot_after_fold`]), so a runtime that
-    /// isn't the source's writer claims the source. Otherwise the snapshot
-    /// is taken on the manifest that the call reads, without a session (see
-    /// [`Namespace::create_snapshot_if_folded_with_options`]). A runtime
-    /// whose writer session of the source has a position with a commit
-    /// folds without reading the source first. Either way, the fork is built
-    /// only from a snapshot whose verification the call completed.
+    /// snapshot of the source's head that expires `OPERATION_SNAPSHOT_TTL_MS`
+    /// after the call starts (see [`Writable::snapshot_head`]), which folds
+    /// the source and claims it when its WAL tail has a commit, with the
+    /// check that the runtime's subject administers the source at the
+    /// manifest that the snapshot captures, as a user snapshot does. Either
+    /// way, the fork is built only from a snapshot whose verification the
+    /// call completed.
     pub(crate) async fn fork_source_head(
         &self,
         source_namespace_id: &NamespaceId,
@@ -631,27 +626,31 @@ impl LoonFs<Writable> {
             ForkTarget::Initializing(target) => return Ok(ForkHead::Finish(target)),
         };
         let expires_at_ms = self.core.now_ms().saturating_add(OPERATION_SNAPSHOT_TTL_MS);
-        let position_has_commit = self
+        let snapshot = self
             .mode
-            .publisher
-            .current_position(source_namespace_id)
-            .is_some_and(|position| WalTailState::from(&position).has_commit());
-        if !position_has_commit {
-            if let Some(created) = self
-                .namespace(source_namespace_id)
-                .create_verified_snapshot_if_folded(None, Some(expires_at_ms))
-                .await?
-            {
-                return Ok(ForkHead::Start {
-                    target,
-                    snapshot: created,
-                });
-            }
-        }
-        self.mode
-            .administered_snapshot_after_fold(&self.core, source_namespace_id, expires_at_ms)
-            .await
-            .map(|snapshot| ForkHead::Start { target, snapshot })
+            .snapshot_head(
+                &self.core,
+                source_namespace_id,
+                |basis| {
+                    let engine = self.core.reader_engine(source_namespace_id);
+                    async move { administrator_at(&engine, basis).await }
+                },
+                |administrator, basis| {
+                    let engine = self.core.reader_engine(source_namespace_id);
+                    async move {
+                        engine
+                            .create_verified_snapshot_for(
+                                &administrator,
+                                None,
+                                Some(expires_at_ms),
+                                basis,
+                            )
+                            .await
+                    }
+                },
+            )
+            .await?;
+        Ok(ForkHead::Start { target, snapshot })
     }
 }
 

@@ -2,7 +2,7 @@
 //! found current, or that a caller's read of the namespace's head found.
 
 use super::record::{write_snapshot_record, SnapshotBasisVerification};
-use crate::engine::{Administrator, NamespaceEngine, RuntimeReadContext};
+use crate::engine::{Administrator, NamespaceEngine};
 use crate::error::CoreError;
 use crate::error::Result;
 use crate::namespace::boundary::KeptBoundary;
@@ -114,45 +114,6 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 &self.namespace.start_clock(),
             )
             .await
-    }
-
-    /// Creates an unnamed snapshot that expires at `expires_at_ms` of the
-    /// manifest that `context` reads, without folding the WAL tail first
-    /// (format spec, "Creating and verifying a snapshot"), and returns the
-    /// record.
-    ///
-    /// The manifest comes from the segment cache or from the store. If a
-    /// collection deleted the manifest before the load, or the manifest
-    /// stopped being current before the snapshot's verification, the call
-    /// returns `store_contention`, and the caller reads the namespace's head again
-    /// and takes another snapshot.
-    ///
-    /// A merge calls this function to snapshot a fork that needs no fold, so
-    /// the function makes no administrator check, for the reason that
-    /// [`Self::create_verified_snapshot`] describes.
-    pub async fn create_verified_snapshot_of_view(
-        &self,
-        expires_at_ms: Option<u64>,
-        context: &RuntimeReadContext,
-    ) -> Result<SnapshotPayload> {
-        let decoded = self
-            .namespace
-            .load_held_manifest(
-                self.namespace.context_read_basis(context).basis.manifest(),
-                context.boundary().clone(),
-            )
-            .await?
-            .ok_or_else(manifest_replaced)?;
-        self.namespace
-            .create_verified_snapshot_record(
-                None,
-                expires_at_ms,
-                &decoded.manifest,
-                context.boundary().clone(),
-                &self.namespace.start_clock(),
-            )
-            .await
-            .map(|created| created.record)
     }
 }
 

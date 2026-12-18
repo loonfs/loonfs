@@ -54,6 +54,9 @@ enum Operation {
     Snapshot,
     /// A fork of the fork's head, which starts from a snapshot of that head.
     Fork,
+    /// A merge of the fork into main, which reads the fork through a
+    /// snapshot of its head.
+    Merge,
     /// [`Namespace::fold_wal`](loonfs::Namespace::fold_wal) on the fork.
     FoldWal,
     /// [`Namespace::maintain_metadata_with_options`](loonfs::Namespace::maintain_metadata_with_options) on the fork,
@@ -170,6 +173,9 @@ impl Family {
                     .await
                     .expect("the fork of the fork");
             }
+            Operation::Merge => {
+                self.main.merge_fork(fork_id).await.expect("the merge");
+            }
             Operation::FoldWal => {
                 self.runtime
                     .open_namespace(fork_id)
@@ -218,13 +224,13 @@ impl Family {
 /// Checks that each operation that folds a fork whose session is folding
 /// waits for that fold instead of folding the same tail at the same time,
 /// so each of the tail's content objects is written once, and no manifest
-/// put of the fork or of main fails. (A merge plans from the fork's tail
-/// without a fold, so it isn't one of the operations.)
+/// put of the fork or of main fails.
 #[tokio::test]
 async fn folds_of_a_namespace_wait_for_its_sessions_fold() {
     for operation in [
         Operation::Snapshot,
         Operation::Fork,
+        Operation::Merge,
         Operation::FoldWal,
         Operation::Metadata,
     ] {
@@ -251,7 +257,12 @@ async fn folds_of_a_namespace_wait_for_its_sessions_fold() {
 /// the operations.
 #[tokio::test]
 async fn folds_of_a_namespace_without_a_session_fold_its_tail_once() {
-    for operation in [Operation::Fork, Operation::FoldWal, Operation::Metadata] {
+    for operation in [
+        Operation::Fork,
+        Operation::Merge,
+        Operation::FoldWal,
+        Operation::Metadata,
+    ] {
         let family = family().await;
         family.write_fork(FILES - 1).await;
         loonfs::test_support::drop_namespace_view(&family.runtime, family.fork.id()).await;

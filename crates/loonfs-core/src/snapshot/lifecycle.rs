@@ -39,14 +39,26 @@ impl<S: ObjectStore> NamespaceStore<S> {
             });
         };
         let loaded = ensure_live(loaded, now_ms)?;
-        self.load_created_snapshot_read_basis(live_head, loaded.state)
+        self.read_basis_of_record(live_head, loaded.state).await
+    }
+
+    /// Resolves the read basis of `created`, a snapshot that this process
+    /// wrote and verified, from its record in memory instead of a load of
+    /// the record. The call panics when `live_head` is another namespace's
+    /// head.
+    pub async fn load_created_snapshot_read_basis(
+        &self,
+        live_head: &NamespaceReadState,
+        created: &crate::VerifiedSnapshot,
+    ) -> Result<SnapshotReadBasis> {
+        self.read_basis_of_record(live_head, created.record().clone())
             .await
     }
 
-    /// Resolves the read basis of the snapshot `record`, which this process
-    /// wrote, from the record in memory instead of a load of the record. The
-    /// call panics when `live_head` is another namespace's head.
-    pub async fn load_created_snapshot_read_basis(
+    /// Resolves the read basis of the snapshot `record`, a live record that
+    /// the caller loaded or wrote. The call panics when `live_head` is
+    /// another namespace's head.
+    async fn read_basis_of_record(
         &self,
         live_head: &NamespaceReadState,
         record: SnapshotPayload,

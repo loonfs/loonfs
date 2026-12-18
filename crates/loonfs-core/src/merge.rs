@@ -310,13 +310,14 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// merge's content expire `OPERATION_SNAPSHOT_TTL_MS` after
     /// `prepared_at_ms`.
     ///
-    /// The plan reads the fork's current manifest and WAL tail at
-    /// `fork_context`, and the range ends at the head of that view unless the
-    /// request sets an earlier `through_seq`. Before it returns, the plan
-    /// writes the pieces in the fork's tail that the merge's content references
-    /// need as extents, so every reference in the commit has a layout (see
-    /// [`Self::tail_exceeds_max_commit_age`] for when the caller folds the fork
-    /// first instead). When the merge deletes or moves a directory, its commit
+    /// `fork_context` is a read of the fork through a snapshot of its
+    /// manifest, so it has no WAL tail, and the range ends at the head of
+    /// that manifest unless the request sets an earlier `through_seq`. Any
+    /// other `fork_context` panics, because it would give the commit layouts
+    /// that no snapshot roots. Before
+    /// it returns, the plan writes the bytes of each content reference's
+    /// inline extent to a content object, so every reference in the commit
+    /// has a layout without inline bytes. When the merge deletes or moves a directory, its commit
     /// expects this namespace's head to be the one that the plan read, because
     /// another writer can add an item below the directory without changing a
     /// row that the commit's other preconditions cover. The commit also expects
@@ -344,6 +345,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         prepared_at_ms: u64,
         allowance: MergeAllowance,
     ) -> Result<MergePlan> {
+        assert_fork_read_at_a_snapshot(fork_context);
         let main = self.namespace.load_metadata_view(context).await?;
         let fork_view = fork.namespace.load_metadata_view(fork_context).await?;
         let range = range_start(&main, &fork_view, request, &main.head().namespace_id).await?;
@@ -411,8 +413,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Checks that `fork`, read at `fork_context`, is a fork of this
     /// namespace, read at `context`, and that the merge's range starts at or
     /// above both namespaces' retention floors, as [`Self::plan_merge`]
-    /// does. A caller runs the checks before it takes a snapshot of the fork,
-    /// so a request that would fail them writes nothing.
+    /// does, and that a request's `through_seq` is above that start. A caller
+    /// runs the checks before it takes a snapshot of the fork, so a request
+    /// that would fail them folds nothing, claims nothing, and writes
+    /// nothing.
     pub async fn check_merge<F>(
         &self,
         context: &RuntimeReadContext,
@@ -422,30 +426,14 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     ) -> Result<()> {
         let main = self.namespace.load_metadata_view(context).await?;
         let fork_view = fork.namespace.load_metadata_view(fork_context).await?;
-        range_start(&main, &fork_view, request, &main.head().namespace_id)
-            .await
-            .map(|_| ())
-    }
-
-    /// Returns whether a commit in this namespace's WAL tail, read at
-    /// `context`, is older than
-    /// [`MAX_TAIL_COMMIT_AGE_MS`](crate::limits::MAX_TAIL_COMMIT_AGE_MS) at
-    /// `now_ms`.
-    ///
-    /// When it's true, a merge or a replay commit prepared at `now_ms`, which
-    /// reads the tail for another namespace, folds this namespace first
-    /// (format spec, "Cross-namespace copies and moves").
-    /// The commit times come from the writers' clocks, as a
-    /// retention advance reads them, and `now_ms` from this host's clock.
-    pub async fn tail_exceeds_max_commit_age(
-        &self,
-        context: &RuntimeReadContext,
-        now_ms: u64,
-    ) -> Result<bool> {
-        let view = self.namespace.load_metadata_view(context).await?;
-        Ok(view
-            .wal_tail
-            .has_commit_older_than_max_age(view.visible_seq(), now_ms))
+        let (_, after_seq) =
+            range_start(&main, &fork_view, request, &main.head().namespace_id).await?;
+        match request.through_seq {
+            Some(through_seq) => {
+                ensure_commits_through(&request.source_namespace_id, after_seq, through_seq)
+            }
+            None => Ok(()),
+        }
     }
 
     /// Returns the commit request of a merge with `operations` and
@@ -634,6 +622,20 @@ pub(crate) async fn ensure_ranges_continue<S: ObjectStore + ?Sized>(
     Ok(())
 }
 
+/// Panics unless `fork_context` is a read through a snapshot. Every layout
+/// that a merge or a replay takes from its fork has to be in a snapshot's
+/// manifest, which roots the layout's objects for pool collection until the
+/// merge commits (format spec, "Cross-namespace copies and moves"). A layout
+/// from the fork's WAL tail has no such root, so a plan from a context with
+/// a tail, or from a context of the fork's current manifest, is a bug in the
+/// caller.
+pub(crate) fn assert_fork_read_at_a_snapshot(fork_context: &RuntimeReadContext) {
+    assert!(
+        fork_context.reads_a_snapshot(),
+        "a merge should read its fork through a snapshot"
+    );
+}
+
 /// Returns the fork basis of the namespace whose head is `head`, with the
 /// basis's `rebased_from`, when the namespace is a rebase's new fork for
 /// `fork`.
@@ -743,10 +745,25 @@ fn through_seq(
             "`{through_seq}` is ahead of fork `{fork}`'s head `{head_seq}`"
         )));
     }
-    if through_seq <= after_seq {
-        return Err(refused(format!(
-            "fork `{fork}` has no commits after `{after_seq}` through `{through_seq}` to merge"
-        )));
-    }
+    ensure_commits_through(fork, after_seq, through_seq)?;
     Ok(through_seq)
+}
+
+/// Refuses a range of `fork` that starts after `after_seq` and ends at
+/// `through_seq` with no commit in it. The refusal needs no head of the
+/// fork, so a caller makes it before the snapshot that folds the fork.
+pub(super) fn ensure_commits_through(
+    fork: &NamespaceId,
+    after_seq: CommitSeq,
+    through_seq: CommitSeq,
+) -> Result<()> {
+    if through_seq <= after_seq {
+        return Err(CoreError::InvalidMerge {
+            param: "source_through_seq",
+            message: format!(
+                "fork `{fork}` has no commits after `{after_seq}` through `{through_seq}` to merge"
+            ),
+        });
+    }
+    Ok(())
 }

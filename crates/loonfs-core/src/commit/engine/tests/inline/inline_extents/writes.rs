@@ -175,8 +175,17 @@ impl InlineFile {
     }
 
     /// Merges every commit of the fork `fork` into the file's namespace, as
-    /// a runtime plans and commits a merge.
+    /// a runtime plans and commits a merge: it reads the fork through a
+    /// snapshot of its folded head.
     async fn merge(&self, fork: &NamespaceId) {
+        let fork_context = crate::test_support::NamespaceFixture::new(
+            Arc::clone(&self.store),
+            fork,
+            &crate::test_support::writer_at("writer", 1_000),
+        )
+        .snapshot_read_context()
+        .await
+        .expect("read the fork through a snapshot");
         let writer = |namespace_id: &NamespaceId| {
             NamespaceWriterEngine::writer(
                 crate::test_support::namespace_store(Arc::clone(&self.store), namespace_id),
@@ -195,7 +204,7 @@ impl InlineFile {
             .plan_merge(
                 &self.context().await,
                 &writer(fork),
-                &crate::test_support::read_context(&self.store, fork).await,
+                &fork_context,
                 &request,
                 1_000,
                 MergeAllowance::unshared(NonZeroUsize::MAX, 3),
@@ -895,12 +904,13 @@ async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
 }
 
 /// Checks that a merge writes, for a chain whose layout in the fork ends in
-/// an inline extent, one span object with the inline extent's bytes followed by
-/// the fork's pending pieces that the merged reference needs, that the merge
-/// commit decodes with no inline extent in its layouts, and that the merged
-/// file reads its bytes.
+/// an inline extent, one span object with the inline extent's bytes, that the
+/// merge commit decodes with no inline extent in its layouts, and that the
+/// merged file reads its bytes. In the second case the fork appended to the
+/// file, and the merge's fold of the fork adds the appended pieces to the
+/// inline extent.
 #[tokio::test]
-async fn a_merge_writes_an_inline_extent_and_its_pieces_to_one_object() {
+async fn a_merge_writes_an_inline_extent_to_one_object() {
     for pieces in [&b""[..], b" and pieces"] {
         let main = inline_file(b"main").await;
         let target = NamespaceId::parse("inline-fork").expect("fork id");

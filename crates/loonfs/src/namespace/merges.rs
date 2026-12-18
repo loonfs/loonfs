@@ -13,7 +13,7 @@ use crate::{
     NamespaceId, NextMergeRange, Result, Writable,
 };
 use futures::future::BoxFuture;
-use loonfs_core::limits::{MAX_CONTENTION_ATTEMPTS, OPERATION_SNAPSHOT_TTL_MS};
+use loonfs_core::limits::OPERATION_SNAPSHOT_TTL_MS;
 use loonfs_core::publish::RecordedCommit;
 use loonfs_core::{MergeAllowance, MergeRequest, MergeRoute};
 use loonfs_types::format::wal::MergeRecord;
@@ -112,12 +112,12 @@ impl Namespace<Writable> {
     ///
     /// The merge applies the fork's net change since the fork's previous merge,
     /// or since the fork point, and refuses a change that conflicts with this
-    /// namespace with `merge_conflict`. It reads the fork's current manifest
-    /// and WAL tail, and writes the tail's pieces that the merged files need,
-    /// so it folds the fork only when the fork's tail has a commit older than
-    /// [`MAX_TAIL_COMMIT_AGE_MS`](loonfs_core::limits::MAX_TAIL_COMMIT_AGE_MS).
-    /// A retry with the commit ID of a merge that committed returns that merge,
-    /// and folds neither namespace. When the commit fails because this
+    /// namespace with `merge_conflict`. When the fork's WAL tail has a commit,
+    /// the merge folds the fork first, and claims the fork when this runtime
+    /// isn't its writer, and it reads the fork through a snapshot of the
+    /// folded manifest (see [`Self::snapshot_fork`]). A retry with the commit
+    /// ID of a merge that committed returns that merge, and folds neither
+    /// namespace. When the commit fails because this
     /// namespace changed after the plan, the merge plans again, up to three
     /// times, and then returns the commit's error. A later plan reports a
     /// changed row that isn't the fork's own as `merge_conflict`. The merge's
@@ -343,37 +343,29 @@ impl Namespace<Writable> {
         self.session().submit_merge(candidate, reservation).await
     }
 
-    /// Reads the fork's head and takes a snapshot of the fork's current
-    /// manifest without a fold, for a merge or a replay commit prepared at
-    /// `prepared_at_ms`, and returns the read ([Cross-namespace copies and
+    /// Takes a snapshot of the fork's head for a merge or a replay commit
+    /// prepared at `prepared_at_ms`, and returns the read of the fork
+    /// through the snapshot ([Cross-namespace copies and
     /// moves](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#97-cross-namespace-copies-and-moves)).
     ///
-    /// The read is the fork's current manifest and WAL tail, as
-    /// [`HeadConfirmation::View`] confirms them, and it's read once more from
-    /// the current manifest when a newer manifest replaced it, as any read is.
-    /// Because the read includes the tail, the merge's range ends at the fork's
-    /// head, and the plan writes the tail's pieces that the merge needs. The
-    /// snapshot keeps the manifest, its segments, and the content its layouts
-    /// refer to while the merge plans and commits, because a fold, a retention
-    /// advance, and a compaction of the fork in between can replace the
-    /// manifest, and the collector keeps only what the current manifest and the
-    /// snapshots' manifests refer to. The snapshot expires with the plan's
-    /// content proofs, and garbage collection of the fork deletes its record
-    /// the grace window after it expires. When a newer manifest replaced the
-    /// one that the read found, the call drops this runtime's cached head of
-    /// the fork and reads the fork again as a `strong` read, which checks a
-    /// writer position of the fork in this runtime and reads from the store
-    /// when that position's manifest was replaced, and takes the snapshot
-    /// again, up to `MAX_CONTENTION_ATTEMPTS` snapshots in all.
-    ///
-    /// When the fork's tail has a commit older than
-    /// [`MAX_TAIL_COMMIT_AGE_MS`](loonfs_core::limits::MAX_TAIL_COMMIT_AGE_MS),
-    /// the call folds the fork instead, takes the snapshot of the manifest
-    /// that covers its tail (see [`Writable::snapshot_after_fold`]), and reads
-    /// the fork through the snapshot, so the merge's range ends at the fork's
-    /// folded head. The read starts from the snapshot record in memory, and
-    /// the snapshot's verification after the record write is the check of
-    /// the fork's position that the read's live head needs (see
+    /// The snapshot is taken as a fork of the head takes its snapshot (see
+    /// [`Writable::snapshot_head`]): when the fork's WAL tail has a commit,
+    /// the fork's writer session in this runtime folds the tail first, and
+    /// claims the fork when this runtime isn't its writer. So the read has
+    /// no WAL tail, the merge's range ends at the head of the snapshot's
+    /// manifest, and every layout that the merge takes from the fork is in
+    /// that manifest. The snapshot keeps the manifest, its segments, and
+    /// the content its layouts refer to while the merge plans and commits,
+    /// because a fold, a retention advance, and a compaction of the fork in
+    /// between can replace the manifest, and the collector keeps only what
+    /// the current manifest and the snapshots' manifests refer to. The
+    /// snapshot expires with the plan's content proofs, and garbage
+    /// collection of the fork deletes its record the grace window after it
+    /// expires. The snapshot makes no administrator check (see
+    /// [`NamespaceWriterEngine::create_verified_snapshot`](loonfs_core::NamespaceWriterEngine::create_verified_snapshot)).
+    /// The read starts from the snapshot record in memory, and the
+    /// snapshot's verification after the record write is the check of the
+    /// fork's position that the read's live head needs (see
     /// [`RuntimeCore::pinned_read_at_created_snapshot`](crate::runtime_core::RuntimeCore::pinned_read_at_created_snapshot)).
     pub(super) async fn snapshot_fork(
         &self,
@@ -381,47 +373,27 @@ impl Namespace<Writable> {
         prepared_at_ms: u64,
     ) -> Result<PinnedRead> {
         let expires_at_ms = prepared_at_ms + OPERATION_SNAPSHOT_TTL_MS;
-        let engine = self
-            .core
-            .writer_engine(&self.mode.writer.writer_id, fork_id);
-        let mut attempts = 1;
-        let mut confirmation = HeadConfirmation::View;
-        loop {
-            let (fork, folds) = self
-                .core
-                .read(fork_id, confirmation, |fork| async move {
-                    let folds = fork
-                        .engine
-                        .tail_exceeds_max_commit_age(&fork.context, prepared_at_ms)
-                        .await?;
-                    Ok((fork, folds))
-                })
-                .await?;
-            if folds {
-                let created = self
-                    .mode
-                    .snapshot_after_fold(&self.core, fork_id, expires_at_ms)
-                    .await?;
-                return self
-                    .core
-                    .pinned_read_at_created_snapshot(fork_id, &created)
-                    .await;
-            }
-            match engine
-                .create_verified_snapshot_of_view(Some(expires_at_ms), &fork.context)
-                .await
-            {
-                Err(CoreError::HeadMoved(_)) if attempts < MAX_CONTENTION_ATTEMPTS => {
-                    attempts += 1;
-                    confirmation = HeadConfirmation::from(crate::Consistency::Strong);
-                    self.core.invalidate_namespace_read_cache(fork_id);
-                }
-                created => {
-                    created?;
-                    return Ok(fork);
-                }
-            }
-        }
+        let created = self
+            .mode
+            .snapshot_head(
+                &self.core,
+                fork_id,
+                |_| async { Ok(()) },
+                |(), manifest| {
+                    let engine = self
+                        .core
+                        .writer_engine(&self.mode.writer.writer_id, fork_id);
+                    async move {
+                        engine
+                            .create_verified_snapshot(None, Some(expires_at_ms), manifest)
+                            .await
+                    }
+                },
+            )
+            .await?;
+        self.core
+            .pinned_read_at_created_snapshot(fork_id, &created)
+            .await
     }
 }
 
