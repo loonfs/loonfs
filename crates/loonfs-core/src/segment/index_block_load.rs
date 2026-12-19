@@ -18,7 +18,7 @@ use loonfs_types::format::hex::hex_decode_bytes;
 use loonfs_types::format::manifest::MetadataSegmentRef;
 use loonfs_types::format::segment_blocks::{
     decode_data_block, decode_filter_block, decode_index_block, BlockHandle, SegmentFilter,
-    SegmentIndexEntry,
+    SegmentIndexEntry, DEFAULT_TARGET_SEGMENT_BYTES,
 };
 use loonfs_types::Checksum;
 use std::sync::Arc;
@@ -141,11 +141,27 @@ pub fn decode_stored_block(
 /// Largest segment object fetched whole on first touch, in stored bytes.
 /// Below this, splitting the index and data reads into separate ranged GETs
 /// costs more round-trips than the whole object costs bytes. A lookup's one
-/// GET publishes every section to the memo and shared cache, and a
-/// compaction decodes the input's data blocks from the same bytes. Sized to
-/// catch delta-run segments (one or two data blocks) while leaving base
-/// segments on the per-section path.
-const MAX_WHOLE_SEGMENT_LOAD_BYTES: u64 = 256 * 1024;
+/// GET checks every section, publishes the index and filter to the memo and
+/// shared cache, and publishes the data blocks too when they decode to at
+/// most [`MAX_WHOLE_SEGMENT_DECODED_BYTES`]. A compaction decodes the input's
+/// data blocks from the same bytes. Metadata rows compress several times over, so
+/// a segment within this limit can have tens of data blocks (for example, 20
+/// blocks of `direntry_bindings` rows in 92 KB stored).
+pub(crate) const MAX_WHOLE_SEGMENT_LOAD_BYTES: u64 = 256 * 1024;
+
+/// Largest sum of a segment's decoded data block bytes that a whole fetch
+/// publishes, half the default segment target.
+///
+/// A segment that is more than half of a default-size segment isn't a small
+/// segment, whatever it compresses to. The block cache charges decoded bytes,
+/// so a read leaves the data blocks of such a segment to the per-block path,
+/// which fetches the blocks that the read needs. A scan of the whole segment
+/// then sends a ranged GET for each refill instead of none. For example, in
+/// one compacted namespace of 100,000 files, the metadata segments within the
+/// stored limit decoded to at most about 3.3 MB, and the full
+/// `content_layouts` segments of compressible inline file bytes were about
+/// 120 KB stored and 8.4 MB decoded.
+pub(crate) const MAX_WHOLE_SEGMENT_DECODED_BYTES: u64 = DEFAULT_TARGET_SEGMENT_BYTES as u64 / 2;
 
 /// A segment object's total stored length: the index block is the last
 /// section, so it ends the object.
@@ -192,7 +208,7 @@ async fn load_and_publish_segment_sections<S: ObjectStore + ?Sized>(
         descriptor,
         &bytes,
         fetch_offset,
-        whole_object,
+        DataBlocks::WhenSmall,
     )?;
     let wanted = match want {
         SegmentBlockKind::Filter => filter_block,
@@ -224,8 +240,8 @@ pub(crate) enum SegmentWriter {
 ///
 /// A fold inserts every block of its segments. A compaction inserts each
 /// segment's index and filter blocks, and its extent filter when it has one,
-/// and it inserts the segment's data blocks only when the segment is small
-/// enough to fetch whole. The writer that just folded is the
+/// and it inserts the segment's data blocks only when a lookup's whole fetch
+/// of the segment would publish them. The writer that just folded is the
 /// process most likely to read the folded rows next. No read asked for the
 /// rows that a compaction rewrites, so a compaction inserts only the blocks
 /// that the first fetch of the segment would insert. Each inserted block is
@@ -237,10 +253,8 @@ pub(super) fn insert_written_segment(
     writer: SegmentWriter,
 ) -> Result<(), ManifestLoadError> {
     let data_blocks = match writer {
-        SegmentWriter::Fold => true,
-        SegmentWriter::Compaction => {
-            segment_object_bytes(descriptor) <= MAX_WHOLE_SEGMENT_LOAD_BYTES
-        }
+        SegmentWriter::Fold => DataBlocks::All,
+        SegmentWriter::Compaction => DataBlocks::WhenSmall,
     };
     publish_segment_sections(Some(segment_cache), None, descriptor, bytes, 0, data_blocks)?;
     if let Some(handle) = descriptor.extent_filter_block {
@@ -272,21 +286,65 @@ pub(super) fn insert_written_segment(
     Ok(())
 }
 
+/// The data blocks that [`publish_segment_sections`] checks and publishes
+/// with a segment's index and filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataBlocks {
+    /// Every data block, which requires the bytes to be the whole object.
+    All,
+    /// The data blocks of a segment object of at most
+    /// [`MAX_WHOLE_SEGMENT_LOAD_BYTES`] stored, which is fetched whole, so
+    /// the bytes have its data blocks. Every one of them is checked, and they
+    /// are published when their decoded bytes sum to at most
+    /// [`MAX_WHOLE_SEGMENT_DECODED_BYTES`].
+    WhenSmall,
+}
+
+impl DataBlocks {
+    /// Whether the bytes of a segment object of `object_bytes` stored bytes
+    /// include its data blocks, which are then each checked against their
+    /// handles.
+    fn checked(self, object_bytes: u64) -> bool {
+        match self {
+            Self::All => true,
+            Self::WhenSmall => object_bytes <= MAX_WHOLE_SEGMENT_LOAD_BYTES,
+        }
+    }
+
+    /// Whether the data blocks of a segment object of `object_bytes` stored
+    /// bytes, whose index is `entries`, go into the memo and the block cache.
+    fn published(self, object_bytes: u64, entries: &[SegmentIndexEntry]) -> bool {
+        match self {
+            Self::All => true,
+            Self::WhenSmall => {
+                self.checked(object_bytes)
+                    && entries
+                        .iter()
+                        .map(|entry| u64::from(entry.block.decoded_bytes))
+                        .sum::<u64>()
+                        <= MAX_WHOLE_SEGMENT_DECODED_BYTES
+            }
+        }
+    }
+}
+
 /// Decodes and publishes the index and filter sections in `bytes`, which
 /// start at `fetch_offset` in the segment object, and the data sections too
-/// when `data_blocks` is set, which requires `bytes` to be the whole object.
+/// as `data_blocks` says.
 /// Returns the index and filter blocks with their stored bytes, or `None`
 /// for a section outside `bytes`.
 ///
-/// Every section decodes before any is published, so a damaged section
-/// fails the load and leaves the memo and the block cache as they were.
+/// Every section in `bytes` that `data_blocks` checks decodes before any is
+/// published, including the data blocks that aren't published, so a damaged
+/// section fails the load and leaves the memo and the block cache as they
+/// were.
 fn publish_segment_sections(
     segment_cache: Option<&MetadataSegmentCache>,
     memo: Option<&SessionBlockMemo>,
     descriptor: &MetadataSegmentRef,
     bytes: &Bytes,
     fetch_offset: u64,
-    data_blocks: bool,
+    data_blocks: DataBlocks,
 ) -> Result<(Option<LoadedSegmentBlock>, Option<LoadedSegmentBlock>), ManifestLoadError> {
     let object_key = metadata_segment_object_key(descriptor);
     let decode =
@@ -301,12 +359,14 @@ fn publish_segment_sections(
     let index_block = decode(SegmentBlockKind::Index, &descriptor.index_block)?;
     let filter_block = decode(SegmentBlockKind::Filter, &descriptor.filter_block)?;
     let mut data = Vec::new();
-    if data_blocks {
-        if let Some(LoadedSegmentBlock {
-            block: DecodedMetadataSegmentBlock::Index { entries, .. },
-            ..
-        }) = &index_block
-        {
+    if let Some(LoadedSegmentBlock {
+        block: DecodedMetadataSegmentBlock::Index { entries, .. },
+        ..
+    }) = &index_block
+    {
+        let object_bytes = segment_object_bytes(descriptor);
+        if data_blocks.checked(object_bytes) {
+            let published = data_blocks.published(object_bytes, entries);
             for entry in entries.iter() {
                 let Some(data_block) = decode(SegmentBlockKind::Data, &entry.block)? else {
                     return Err(segment_codec_error(
@@ -314,7 +374,10 @@ fn publish_segment_sections(
                         "data block outside the segment object bounds",
                     ));
                 };
-                data.push((entry.block.offset, data_block));
+                // A block that isn't published is dropped once it decodes.
+                if published {
+                    data.push((entry.block.offset, data_block));
+                }
             }
         }
     }
@@ -552,4 +615,213 @@ pub(crate) async fn load_segment_extent_filter<S: ObjectStore + ?Sized>(
         .get_or_load_block(&cache_key, &handle, Box::pin(fetch))
         .await?
         .into_filter(&object_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::compressible_binding_rows;
+    use loonfs_objectstore::local_fs_store::LocalFsStore;
+    use loonfs_objectstore::PutMode;
+    use loonfs_test_support::stores::RecordingStore;
+    use loonfs_types::format::manifest::MetadataRowFamily;
+    use loonfs_types::format::segment_blocks::SegmentBlocksBuilder;
+    use loonfs_types::{MetadataSegmentId, NamespaceId};
+    use std::assert_matches;
+    use tempfile::tempdir;
+
+    const FAMILY: MetadataRowFamily = MetadataRowFamily::DirentryBindings;
+
+    /// Writes a segment of `count` compressible binding rows to `store`, and
+    /// returns the segment's descriptor and index.
+    async fn binding_segment<S: ObjectStore + ?Sized>(
+        store: &S,
+        count: usize,
+    ) -> (MetadataSegmentRef, Vec<SegmentIndexEntry>) {
+        let mut builder = SegmentBlocksBuilder::default();
+        for row in compressible_binding_rows(count) {
+            builder
+                .push(
+                    &row.row_key_for_family(FAMILY),
+                    &row.filter_key_for_family(FAMILY),
+                    &row,
+                )
+                .expect("binding rows in key order");
+        }
+        let descriptor = crate::test_support::namespace_store(
+            store,
+            &NamespaceId::parse("whole-reads").expect("namespace id"),
+        )
+        .write_manifest_segment(FAMILY, builder.build().expect("segment"))
+        .await
+        .expect("write the segment");
+        let (index, _) = load_segment_index_for_compaction(store, &descriptor)
+            .await
+            .expect("load the index");
+        (descriptor, index.to_vec())
+    }
+
+    fn decoded_bytes(index: &[SegmentIndexEntry]) -> u64 {
+        index
+            .iter()
+            .map(|entry| u64::from(entry.block.decoded_bytes))
+            .sum()
+    }
+
+    /// Checks that the decoded limit includes a segment whose data blocks
+    /// decode to exactly the limit, and that a segment over the stored limit
+    /// has no data block checked or published.
+    #[test]
+    fn whole_reads_publish_data_blocks_up_to_and_including_the_decoded_limit() {
+        let entry = |decoded_bytes: u64| SegmentIndexEntry {
+            last_row_key: String::new(),
+            block: BlockHandle {
+                offset: 0,
+                stored_bytes: 0,
+                decoded_bytes: u32::try_from(decoded_bytes).expect("a block size"),
+                crc32c: 0,
+            },
+        };
+        let half = MAX_WHOLE_SEGMENT_DECODED_BYTES / 2;
+        let at_limit = [entry(half), entry(half)];
+        let over_limit = [entry(half), entry(half + 1)];
+        let small = DataBlocks::WhenSmall;
+        assert!(small.published(MAX_WHOLE_SEGMENT_LOAD_BYTES, &at_limit));
+        assert!(!small.published(MAX_WHOLE_SEGMENT_LOAD_BYTES, &over_limit));
+        assert!(small.checked(MAX_WHOLE_SEGMENT_LOAD_BYTES));
+        assert!(!small.checked(MAX_WHOLE_SEGMENT_LOAD_BYTES + 1));
+        assert!(!small.published(MAX_WHOLE_SEGMENT_LOAD_BYTES + 1, &at_limit));
+        assert!(DataBlocks::All.published(MAX_WHOLE_SEGMENT_LOAD_BYTES + 1, &over_limit));
+    }
+
+    /// Checks that an index load and a filter load of a segment small enough
+    /// to fetch whole send one GET and record the index and filter in the
+    /// memo and the block cache, and every data block in both when the data
+    /// blocks decode to at most the decoded limit, and none in either when
+    /// they decode to more.
+    #[tokio::test]
+    async fn a_whole_load_publishes_every_data_block_or_none_by_the_decoded_limit() {
+        for (count, published) in [(1_024, true), (4_096, false)] {
+            let temp = tempdir().expect("tempdir");
+            let store =
+                RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
+            let (descriptor, index) = binding_segment(&store, count).await;
+            assert!(segment_object_bytes(&descriptor) <= MAX_WHOLE_SEGMENT_LOAD_BYTES);
+            assert_eq!(
+                decoded_bytes(&index) <= MAX_WHOLE_SEGMENT_DECODED_BYTES,
+                published,
+                "{count} rows decode to {} bytes",
+                decoded_bytes(&index)
+            );
+            assert!(descriptor.filter_inline.is_none(), "{count} rows");
+            for want in [SegmentBlockKind::Index, SegmentBlockKind::Filter] {
+                let cache = MetadataSegmentCache::unshared(usize::MAX);
+                let memo = SessionBlockMemo::default();
+                store.reset();
+                match want {
+                    SegmentBlockKind::Index => {
+                        load_segment_index(&store, Some(&cache), &memo, &descriptor)
+                            .await
+                            .map(drop)
+                    }
+                    _ => load_segment_filter(&store, Some(&cache), &memo, &descriptor)
+                        .await
+                        .map(drop),
+                }
+                .expect("load the section");
+                assert_eq!(
+                    store.take_gets(),
+                    vec![(
+                        metadata_segment_object_key(&descriptor),
+                        Some((0, segment_object_bytes(&descriptor)))
+                    )],
+                    "{count} rows, {want:?}: one whole GET"
+                );
+                for (kind, handle) in [
+                    (SegmentBlockKind::Index, descriptor.index_block),
+                    (SegmentBlockKind::Filter, descriptor.filter_block),
+                ] {
+                    let key = segment_block_cache_key(&descriptor, kind, handle.offset);
+                    assert!(memo.get(&key).is_some(), "{count} rows, {want:?}, {kind:?}");
+                    assert!(
+                        cache.get(&key).is_some(),
+                        "{count} rows, {want:?}, {kind:?}"
+                    );
+                }
+                for entry in &index {
+                    let key = segment_block_cache_key(
+                        &descriptor,
+                        SegmentBlockKind::Data,
+                        entry.block.offset,
+                    );
+                    assert_eq!(
+                        memo.get(&key).is_some(),
+                        published,
+                        "{count} rows, {want:?}: the memo"
+                    );
+                    assert_eq!(
+                        cache.get(&key).is_some(),
+                        published,
+                        "{count} rows, {want:?}: the cache"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Checks that a whole load of a segment whose data blocks decode to more
+    /// than the decoded limit still checks every data block: when one block's
+    /// bytes don't match the CRC32C in its handle, though the object matches
+    /// its descriptor's checksum, a lookup's load and a compaction's insert
+    /// both fail and publish nothing.
+    #[tokio::test]
+    async fn a_whole_load_over_the_decoded_limit_still_checks_every_data_block() {
+        let temp = tempdir().expect("tempdir");
+        let store = LocalFsStore::new(temp.path()).expect("store");
+        let (written, index) = binding_segment(&store, 4_096).await;
+        assert!(decoded_bytes(&index) > MAX_WHOLE_SEGMENT_DECODED_BYTES);
+        let mut bytes = store
+            .get(&metadata_segment_object_key(&written), None)
+            .await
+            .expect("get the segment")
+            .expect("the segment")
+            .to_vec();
+        let damaged = index[index.len() / 2].block;
+        bytes[loonfs_types::usize_from_u64(damaged.offset)] ^= 0xff;
+        let bytes = Bytes::from(bytes);
+        // The damaged copy is another segment object, whose descriptor
+        // records the checksum of the damaged bytes.
+        let mut descriptor = written.clone();
+        descriptor.segment_id = MetadataSegmentId::generate();
+        descriptor.checksum = Checksum::compute(written.checksum.algorithm(), &bytes);
+        store
+            .put(
+                &metadata_segment_object_key(&descriptor),
+                bytes.clone(),
+                PutMode::CreateIfAbsent,
+            )
+            .await
+            .expect("put the damaged segment");
+
+        let cache = MetadataSegmentCache::unshared(usize::MAX);
+        let memo = SessionBlockMemo::default();
+        assert_matches!(
+            load_segment_index(&store, Some(&cache), &memo, &descriptor).await,
+            Err(ManifestLoadError::SegmentCodec { .. })
+        );
+        for writer in [SegmentWriter::Compaction, SegmentWriter::Fold] {
+            assert_matches!(
+                insert_written_segment(&cache, &descriptor, &bytes, writer),
+                Err(ManifestLoadError::SegmentCodec { .. }),
+                "{writer:?}"
+            );
+        }
+        let index_key = segment_block_cache_key(
+            &descriptor,
+            SegmentBlockKind::Index,
+            descriptor.index_block.offset,
+        );
+        assert!(memo.get(&index_key).is_none());
+        assert_eq!(cache.stats().inserts, 0);
+    }
 }
