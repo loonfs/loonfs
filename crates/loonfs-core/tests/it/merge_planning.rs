@@ -11,7 +11,7 @@ use loonfs_core::test_support::{
     administrator_of, namespace_store_with_segment_cache, NamespaceFixture, WriterAt,
 };
 use loonfs_core::{
-    CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, MergeRoute,
+    CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, MergeReservation, MergeRoute,
     NamespaceWriterEngine,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
@@ -23,6 +23,7 @@ use loonfs_types::{
     PathEntry, PrincipalId, RetentionTarget, RevisionNo, Subject,
 };
 use std::assert_matches;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 /// A namespace and a fork of it, over one local store.
@@ -1286,6 +1287,147 @@ async fn the_merges_subject_has_to_read_the_forks_change() {
         .merge("readable", None)
         .await
         .expect("an administrator can read it");
+}
+
+/// Records each estimate that a merge's reservation of the allowance grows
+/// to, and admits every growth.
+#[derive(Default)]
+struct RecordedReservation(std::sync::Mutex<Vec<usize>>);
+
+impl MergeReservation for RecordedReservation {
+    fn grow(&self, estimated_bytes: usize) -> bool {
+        self.0.lock().expect("estimates lock").push(estimated_bytes);
+        true
+    }
+}
+
+impl RecordedReservation {
+    /// Returns an allowance that admits any merge and records its estimates
+    /// in `self`, at `peak_per_planned_byte` times the planned bytes.
+    fn allowance(self: &Arc<Self>, peak_per_planned_byte: usize) -> MergeAllowance {
+        MergeAllowance {
+            max_bytes: std::num::NonZeroUsize::MAX,
+            peak_per_planned_byte,
+            reservation: Arc::clone(self) as Arc<dyn MergeReservation>,
+        }
+    }
+
+    /// Returns the increase of each estimate over the one before it.
+    fn steps(&self) -> Vec<(usize, usize)> {
+        self.0
+            .lock()
+            .expect("estimates lock")
+            .windows(2)
+            .map(|pair| (pair[0], pair[1].saturating_sub(pair[0])))
+            .collect()
+    }
+}
+
+/// The planned bytes of a layout of one extent (see `wal_size` in
+/// loonfs-core, whose tests pin it).
+const ONE_EXTENT_LAYOUT_BYTES: usize = 809;
+
+/// A large multiple of the planned bytes, which makes a merge's estimate the
+/// planned bytes' and not the planner's working memory.
+const PEAK_PER_PLANNED_BYTE: usize = 1_000;
+
+/// Checks that a merge whose plans pass the allowance only with their
+/// layouts returns `merge_too_large` and not the error of a later inode,
+/// which here is the `forbidden` of a directory that the subject can write
+/// but not read. The merge counts the layouts that wait for a lookup before
+/// it returns an inode's error, as the API's order of checks needs.
+///
+/// An administrator's plan of the same change, which nothing refuses,
+/// records the estimate before the classification counts the 200 files'
+/// layouts. That estimate includes the directory's operations, and the 200
+/// layouts are larger, so an allowance of that estimate admits each plan
+/// before the directory without its layout and refuses them with their
+/// layouts.
+#[tokio::test]
+async fn a_merge_that_passes_the_allowance_with_its_layouts_is_too_large_before_a_later_error() {
+    const FILES: usize = 200;
+    let mut family = Family::acl().await;
+    let paths: Vec<_> = (0..FILES)
+        .map(|index| format!("/docs/f-{index:03}"))
+        .collect();
+    family
+        .fork()
+        .write_files_bytes(&paths, b"a file")
+        .await
+        .expect("files");
+    family
+        .commit_all(
+            &family.fork,
+            vec![
+                create_directory("/docs/secret"),
+                update_access(
+                    "/docs/secret",
+                    true,
+                    grants(&[("prn_team", &[AccessRight::Write])]),
+                ),
+            ],
+        )
+        .await
+        .expect("a directory that prn_team can't read");
+    let recorded = Arc::new(RecordedReservation::default());
+    family.allowance = recorded.allowance(PEAK_PER_PLANNED_BYTE);
+    family.plan(None).await.expect("an administrator's plan");
+    let layouts = PEAK_PER_PLANNED_BYTE * FILES * ONE_EXTENT_LAYOUT_BYTES;
+    let (before_layouts, _) = recorded
+        .steps()
+        .into_iter()
+        .find(|(_, step)| *step == layouts)
+        .unwrap_or_else(|| panic!("no step adds the layouts: {:?}", recorded.steps()));
+
+    family.allowance = MergeAllowance::unshared(
+        std::num::NonZeroUsize::new(before_layouts).expect("nonzero"),
+        PEAK_PER_PLANNED_BYTE,
+    );
+    let error = family
+        .merge_as(
+            &family.request("unreadable", None),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect_err("too large");
+    assert_matches!(
+        error,
+        CoreError::MergeTooLarge {
+            bound: MergeBound::MergeAllowance,
+            estimated_bytes,
+            max_bytes,
+            ..
+        } if estimated_bytes > max_bytes && max_bytes == before_layouts
+    );
+}
+
+/// Checks that the running size bound counts a full round of layouts while
+/// the classification goes on. The fork creates 1,100 files, so the bound
+/// counts the layouts of the first 1,024 together with the 1,024th file's
+/// create, and the last 76 when the classification ends. A file create
+/// without its layout plans 4,646 bytes (see `wal_size` in loonfs-core).
+#[tokio::test]
+async fn a_merge_counts_a_full_round_of_layouts_before_its_classification_ends() {
+    const FILES: usize = 1_100;
+    let mut family = Family::new().await;
+    let paths: Vec<_> = (0..FILES).map(|index| format!("/f-{index:04}")).collect();
+    family
+        .fork()
+        .write_files_bytes(&paths, b"a file")
+        .await
+        .expect("files");
+    let recorded = Arc::new(RecordedReservation::default());
+    family.allowance = recorded.allowance(PEAK_PER_PLANNED_BYTE);
+    family.plan(None).await.expect("plan");
+    let steps: Vec<_> = recorded.steps().into_iter().map(|(_, step)| step).collect();
+    let round = PEAK_PER_PLANNED_BYTE * (4_646 + 1_024 * ONE_EXTENT_LAYOUT_BYTES);
+    let rest = PEAK_PER_PLANNED_BYTE * (FILES - 1_024) * ONE_EXTENT_LAYOUT_BYTES;
+    let round_at = steps.iter().position(|step| *step == round);
+    let rest_at = steps.iter().position(|step| *step == rest);
+    assert!(
+        matches!((round_at, rest_at), (Some(round_at), Some(rest_at)) if round_at < rest_at),
+        "{steps:?}"
+    );
 }
 
 /// Checks that a merge through an earlier sequence of the fork checks the
