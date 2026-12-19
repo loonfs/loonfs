@@ -933,3 +933,273 @@ async fn a_collection_that_reads_the_fork_after_its_compaction_keeps_the_object_
     chain.assert_target_reads_g().await;
     chain.writer.shutdown().await.expect("shutdown");
 }
+
+/// A namespace in which object C was prepared, and 23 hours later T1 bound C
+/// as the whole layout of `/g`'s chain, a copy gave `/h` a revision of that
+/// chain whose layout lists C, and T2 appended `BIG` bytes to `/g` in place.
+/// Every layout that lists C is in the WAL tail, and [`Self::age`] makes C
+/// older than the grace window. The writer's store can park the next WAL
+/// put.
+struct TailObject {
+    temp_dir: tempfile::TempDir,
+    provider: Arc<ProviderClock>,
+    clock: Arc<ManualClock>,
+    store: Arc<BlockingStore<MetadataMapStore<MetadataMapStore<LocalFsStore>>>>,
+    writer: crate::LoonFs<crate::Writable>,
+    namespace_id: NamespaceId,
+    namespace: crate::Namespace<crate::Writable>,
+    pool_id: loonfs_types::PoolId,
+    c_bytes: Vec<u8>,
+    /// The key of C, the object at `/g`'s chain's own key.
+    c_key: String,
+    /// C's provider timestamp.
+    stored_at_ms: u64,
+}
+
+impl TailObject {
+    const HOUR_MS: u64 = 60 * 60 * 1000;
+
+    async fn new() -> Self {
+        let temp_dir = tempdir().expect("tempdir");
+        let namespace_id = NamespaceId::parse("tail-object").expect("namespace id");
+        let provider = Arc::new(ProviderClock::default());
+        let store = Arc::new(BlockingStore::new(
+            provider.store(LocalFsStore::new(temp_dir.path()).expect("store")),
+            KeyPredicate::prefix(wal_prefix(&namespace_id)),
+            OperationSelector::Put,
+        ));
+        let clock = Arc::new(ManualClock::at_system_time());
+        let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+            .wall_clock(clock.clone())
+            .build()
+            .await
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
+        writer
+            .create_namespace(&namespace_id)
+            .await
+            .expect("create namespace");
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace");
+        let pool_id = current_manifest(store.inner(), &namespace_id)
+            .await
+            .payload()
+            .pool_id
+            .clone();
+        let content_prefix = loonfs_objectstore::keys::content_prefix(&pool_id);
+        let content = || async {
+            store
+                .inner()
+                .list_prefix(&content_prefix)
+                .await
+                .expect("list content")
+        };
+
+        let c_bytes = vec![b'c'; BIG];
+        let before = content().await;
+        let prepared = namespace.prepare_content(&c_bytes).await.expect("write C");
+        let mut written: Vec<_> = content()
+            .await
+            .into_iter()
+            .filter(|key| !before.contains(key))
+            .collect();
+        assert_eq!(written.len(), 1, "{written:?}");
+        let c_key = written.remove(0);
+        let stored_at_ms = clock.now_ms();
+        provider.pin(std::slice::from_ref(&c_key), stored_at_ms);
+        provider.advance(&clock, 23 * Self::HOUR_MS);
+        namespace
+            .put_file_prepared("/g", prepared)
+            .await
+            .expect("T1 binds C as /g's chain");
+        namespace
+            .copy_path("/g", "/h")
+            .await
+            .expect("copy /g to /h, which keeps the chain");
+        namespace
+            .append_file("/g", &vec![b'd'; BIG])
+            .await
+            .expect("T2 appends to /g in place");
+        Self {
+            temp_dir,
+            provider,
+            clock,
+            store,
+            writer,
+            namespace_id,
+            namespace,
+            pool_id,
+            c_bytes,
+            c_key,
+            stored_at_ms,
+        }
+    }
+
+    /// Moves the clocks an hour on, so C is older than the grace window.
+    /// A test calls this after its last acknowledged commit, because the
+    /// tail's oldest commit is then past the fold age, and the session starts
+    /// a fold after the next commit that it publishes.
+    fn age(&self) {
+        self.provider.advance(&self.clock, Self::HOUR_MS + 60_000);
+    }
+
+    /// Returns a new store handle on the namespace's directory, with no
+    /// blocking predicate in front of it.
+    fn plain_store(&self) -> SharedStore {
+        Arc::new(
+            self.provider
+                .store(LocalFsStore::new(self.temp_dir.path()).expect("store")),
+        )
+    }
+
+    /// Folds the WAL tail while a commit unit's WAL put is parked, checks
+    /// that the fold's layout of `/g`'s chain no longer lists C, and runs a
+    /// pool collection a minute later. Returns whether the collection kept C.
+    async fn fold_and_collect(&self) -> bool {
+        self.namespace.fold_wal().await.expect("fold the tail");
+        let content_id = loonfs_objectstore::layout::content_id_of(&self.c_key).expect("C's chain");
+        let layout = loonfs_core::test_support::content_layout(
+            self.plain_store(),
+            &self.namespace_id,
+            &content_id,
+        )
+        .await
+        .expect("the fold's layout of /g's chain");
+        assert!(
+            !layout
+                .extents
+                .iter()
+                .any(|extent| extent.content_id == content_id
+                    && extent.object == loonfs_types::ExtentObject::Whole {}),
+            "the fold's layout of /g's chain no longer lists C: {layout:?}"
+        );
+
+        let collected_at_ms = self.clock.now_ms() + 60_000;
+        assert!(
+            collected_at_ms - self.stored_at_ms > loonfs_core::limits::GC_GRACE_WINDOW_MS,
+            "C was stored at {}, and the collection runs at {collected_at_ms}",
+            self.stored_at_ms
+        );
+        loonfs_core::test_support::pool_store(self.plain_store(), &self.pool_id)
+            .gc(
+                None,
+                &loonfs_core::test_support::writer_at("collector", collected_at_ms).clock(),
+            )
+            .await
+            .expect("pool collection");
+        self.store
+            .inner()
+            .list_prefix(&loonfs_objectstore::keys::content_prefix(&self.pool_id))
+            .await
+            .expect("list content")
+            .contains(&self.c_key)
+    }
+
+    /// Asserts that a fresh reader reads each of `files`, a path and its
+    /// expected bytes. `c_kept` says whether the collection kept C.
+    async fn assert_reads(&self, files: &[(&str, &[u8])], c_kept: bool) {
+        let reader = crate::test_support::fresh_reader(self.plain_store()).await;
+        let mut reads = Vec::new();
+        let mut all_read = true;
+        for &(path, expected) in files {
+            let read = reader.namespace(&self.namespace_id).read_file(path).await;
+            all_read &= read
+                .as_ref()
+                .is_ok_and(|file| file.bytes.as_slice() == expected);
+            reads.push((
+                path,
+                read.as_ref()
+                    .map(|file| file.bytes.len())
+                    .map_err(ToString::to_string),
+            ));
+        }
+        assert!(
+            all_read,
+            "the collection kept C ({}): {c_kept}, and the fresh reads return {reads:?}",
+            self.c_key
+        );
+    }
+}
+
+/// Checks that a pool collection keeps an object that a commit unit in
+/// flight lists across a fold. A commit unit is a commit batch, which keeps
+/// the engine from its plan through its WAL put.
+///
+/// In the namespace of [`TailObject`], an hour after T2, an append to `/h`,
+/// whose base layout lists C, plans and stops at its WAL put with the engine
+/// kept. The session's fold of T1, the copy and T2 then combines C with T2's
+/// bytes into a new object by the doubling rule, and writes the chain's new
+/// layout row, which lists the new object, next to the tail's rows, which
+/// still list C. A pool collection runs, the append is acknowledged, and a
+/// fresh reader reads `/h`.
+#[tokio::test]
+async fn a_collection_keeps_an_object_that_a_commit_unit_in_flight_lists_across_a_fold() {
+    let tail = TailObject::new().await;
+    tail.age();
+    tail.store.block_next();
+    let appended = tokio::spawn({
+        let namespace = tail.namespace.clone();
+        async move { namespace.append_file("/h", b"!").await }
+    });
+    tail.store.wait_until_blocked().await;
+    let c_kept = tail.fold_and_collect().await;
+
+    tail.store.release();
+    appended
+        .await
+        .expect("join")
+        .expect("the append to /h is acknowledged");
+    let mut expected = tail.c_bytes.clone();
+    expected.push(b'!');
+    tail.assert_reads(&[("/h", &expected)], c_kept).await;
+    tail.writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a pool collection keeps an object that a copy in flight
+/// lists across a fold, when the copy's validation writes the source's
+/// unfolded bytes to a new object without C and the fold merges C.
+///
+/// In the namespace of [`TailObject`], T3 appends `BIG` bytes to `/h`.
+/// `/h`'s base is shorter than `/g`'s chain, so T3 starts a new chain whose
+/// layout row lists C as a shared base extent, and T3's bytes stay in the
+/// WAL tail. An hour later, a copy of `/h` to `/k`, which keeps `/h`'s
+/// chain, plans and stops at its WAL put with the engine kept. Its
+/// validation writes T3's bytes to a new object V. A write on a request path
+/// never copies a chain's shared base bytes, so the copy's layout of the
+/// chain lists C and V. The session's fold of T1 to T3 then combines C with
+/// T3's bytes into a new object by the doubling rule, and writes the chain's
+/// new layout row next to T3's row, which still lists C. A pool collection
+/// runs, and the copy is acknowledged. The copy's layout row is as long as
+/// the fold's and newer, so it's the chain's greatest, and fresh readers
+/// read `/h` and `/k` through C and V.
+#[tokio::test]
+async fn a_collection_keeps_an_object_that_a_copy_in_flight_lists_across_a_fold() {
+    let tail = TailObject::new().await;
+    let t3_bytes = vec![b'e'; BIG];
+    tail.namespace
+        .append_file("/h", &t3_bytes)
+        .await
+        .expect("T3 appends to /h as a new chain");
+    tail.age();
+    tail.store.block_next();
+    let copied = tokio::spawn({
+        let namespace = tail.namespace.clone();
+        async move { namespace.copy_path("/h", "/k").await }
+    });
+    tail.store.wait_until_blocked().await;
+    let c_kept = tail.fold_and_collect().await;
+
+    tail.store.release();
+    copied
+        .await
+        .expect("join")
+        .expect("the copy of /h to /k is acknowledged");
+    let mut expected = tail.c_bytes.clone();
+    expected.extend_from_slice(&t3_bytes);
+    tail.assert_reads(&[("/h", &expected), ("/k", &expected)], c_kept)
+        .await;
+    tail.writer.shutdown().await.expect("shutdown");
+}
