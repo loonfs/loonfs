@@ -5,7 +5,7 @@ use crate::trace::TraceMode;
 use crate::RetentionWindow;
 use loonfs_core::limits::{
     DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES, DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,
-    MAX_TAIL_COMMIT_AGE_MS, READ_REVALIDATION_BOUND_MS,
+    READ_REVALIDATION_BOUND_MS,
 };
 use loonfs_types::config::ConfigFieldError;
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,6 @@ pub const DEFAULT_MAX_READ_CONTENT_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_MIN_PUBLISH_INTERVAL_MS: u64 = 15;
 /// Default of [`RuntimeConfig::fold_age_ms`], in milliseconds (15 minutes).
 pub const DEFAULT_FOLD_AGE_MS: NonZeroU64 = NonZeroU64::new(15 * 60 * 1_000).unwrap();
-const _: () = assert!(DEFAULT_FOLD_AGE_MS.get() < MAX_TAIL_COMMIT_AGE_MS);
 
 /// The admission limits one writable runtime applies to each namespace's
 /// publication requests, and how long a commit waits at the write stop.
@@ -213,9 +212,7 @@ pub struct RuntimeConfig {
     /// a WAL tail can be before a fold of the tail is due, whatever the
     /// tail's size.
     ///
-    /// Defaults to [`DEFAULT_FOLD_AGE_MS`], 15 minutes. A value at or above
-    /// [`MAX_TAIL_COMMIT_AGE_MS`](crate::MAX_TAIL_COMMIT_AGE_MS) fails the
-    /// build with [`Error::Config`](crate::Error::Config).
+    /// Defaults to [`DEFAULT_FOLD_AGE_MS`], 15 minutes.
     /// The age is measured on the runtime's wall clock from the oldest
     /// commit's `committed_at_ms`. A writer session checks it after each of
     /// its publications, so a session that goes quiet keeps its tail until a
@@ -293,19 +290,6 @@ impl RuntimeConfig {
                     ),
                 });
             }
-        }
-        // A merge claims its fork to fold the fork's tail once a commit in the
-        // tail is older than the bound, so the fold age has to be below that
-        // age. Otherwise a live writer's own folds would always come
-        // after that claim.
-        if self.fold_age_ms.get() >= MAX_TAIL_COMMIT_AGE_MS {
-            return Err(ConfigFieldError::Invalid {
-                field: "fold_age_ms",
-                reason: format!(
-                    "must be less than {MAX_TAIL_COMMIT_AGE_MS}, the maximum age of a commit in \
-                     a WAL tail"
-                ),
-            });
         }
         self.inline_content.validate()
     }

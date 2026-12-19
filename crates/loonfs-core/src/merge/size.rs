@@ -204,9 +204,9 @@ async fn measure_net_change<S: ObjectStore + ?Sized>(
             };
             for operation in operations {
                 let layout_extents = match operation.content_ref() {
-                    Some(content_ref) => Some(
-                        fork_layout_extents(end, &fork_view.wal_tail, pool_id, content_ref).await?,
-                    ),
+                    Some(content_ref) => {
+                        Some(fork_layout_extents(end, pool_id, content_ref).await?)
+                    }
                     None => None,
                 };
                 planned_bytes =

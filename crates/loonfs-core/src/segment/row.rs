@@ -113,14 +113,40 @@ pub(crate) fn manifest_rows_for_family_after_seq(
         .collect()
 }
 
-/// Replaces tail layouts for chains the fold wrote and restores row-key order.
+/// Adds the layout rows that the fold wrote to the tail's rows and restores
+/// row-key order.
+///
+/// The tail's layout rows of a chain stay next to the fold's row, because a
+/// commit unit (a commit batch, which keeps the engine from its plan through
+/// its WAL put) that planned from the tail before the fold can list an object
+/// that only a layout row in the tail lists, such as an extent that the fold
+/// merged into a new object. Only a compaction drops a layout row, and a
+/// compaction's install waits for the commit unit in flight.
 pub(super) fn with_layouts(
     family: MetadataRowFamily,
     mut rows: Vec<MetadataRow>,
     layouts: &HashMap<ContentId, ContentLayoutRecord>,
 ) -> Vec<MetadataRow> {
     if family == MetadataRowFamily::ContentLayouts {
-        rows.retain(|row| !matches!(row, MetadataRow::ContentLayout(record) if layouts.contains_key(&record.content_id)));
+        // A fold writes a chain's layout only when the tail's pieces reach
+        // past the greatest layout in the fold's view, and that view includes
+        // the tail's rows. So the fold's row is the chain's longest, and no
+        // tail row has the fold's row key.
+        for row in &rows {
+            if let MetadataRow::ContentLayout(record) = row {
+                if let Some(folded) = layouts.get(&record.content_id) {
+                    assert!(
+                        record.size_bytes < folded.size_bytes,
+                        "the fold's layout of chain `{}` ({} bytes) should be longer than the \
+                         tail's layout at sequence {} ({} bytes)",
+                        record.content_id,
+                        folded.size_bytes,
+                        record.committed_seq,
+                        record.size_bytes,
+                    );
+                }
+            }
+        }
         rows.extend(layouts.values().cloned().map(MetadataRow::ContentLayout));
         rows.sort_by_key(MetadataRow::row_key);
     }
@@ -162,5 +188,65 @@ pub(crate) fn manifest_row_kind(row: &MetadataRow) -> &'static str {
         MetadataRow::ContentLayout(_) => "content_layout",
         MetadataRow::AttributesRevision(_) => "attributes_revision",
         MetadataRow::AccessRevision(_) => "access_revision",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loonfs_types::{
+        Checksum, ContentExtent, ContentLayout, ExtentObject, NamespaceId, SpanObjectId,
+    };
+
+    /// A fold's run lists every object that the tail's layout rows of a
+    /// chain list, next to the fold's longer row of the chain, which lists an
+    /// object that merged them.
+    #[test]
+    fn a_folds_layouts_keep_every_tail_layout_row() {
+        let creator = NamespaceId::parse("creator").expect("namespace");
+        let chain = ContentId::generate();
+        let upload = ContentId::generate();
+        let layout_row = |committed_seq, extent: ContentExtent| ContentLayoutRecord {
+            content_id: chain.clone(),
+            committed_seq: CommitSeq(committed_seq),
+            size_bytes: extent.length,
+            layout: ContentLayout {
+                creator_namespace_id: creator.clone(),
+                extents: vec![extent],
+                inline_extent_bytes: 0,
+            },
+            inline_extent: bytes::Bytes::new(),
+        };
+        let extent = |content_id: &ContentId, object, length| ContentExtent {
+            content_id: content_id.clone(),
+            object,
+            object_bytes: length,
+            object_checksum: Checksum::crc64nvme(b"x"),
+            offset: 0,
+            length,
+        };
+        let tail = [3, 4].map(|seq| layout_row(seq, extent(&upload, ExtentObject::Whole {}, 128)));
+        let merged = ExtentObject::Span {
+            object_id: SpanObjectId::generate(),
+        };
+        let folded = layout_row(5, extent(&chain, merged, 256));
+
+        let rows = with_layouts(
+            MetadataRowFamily::ContentLayouts,
+            tail.iter()
+                .cloned()
+                .map(MetadataRow::ContentLayout)
+                .collect(),
+            &HashMap::from([(chain.clone(), folded.clone())]),
+        );
+
+        let mut expected: Vec<_> = tail
+            .into_iter()
+            .chain([folded])
+            .map(MetadataRow::ContentLayout)
+            .collect();
+        expected.sort_by_key(MetadataRow::row_key);
+        assert_eq!(rows, expected);
+        assert!(matches!(&rows[0], MetadataRow::ContentLayout(row) if row.size_bytes == 256));
     }
 }

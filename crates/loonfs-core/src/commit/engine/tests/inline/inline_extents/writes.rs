@@ -175,8 +175,38 @@ impl InlineFile {
     }
 
     /// Merges every commit of the fork `fork` into the file's namespace, as
-    /// a runtime plans and commits a merge.
+    /// a runtime plans and commits a merge: it reads the fork through a
+    /// snapshot of its folded head.
     async fn merge(&self, fork: &NamespaceId) {
+        let plan = self
+            .plan_merge(fork, MergeAllowance::unshared(NonZeroUsize::MAX, 3))
+            .await
+            .expect("plan the merge");
+        publish(
+            &mut self.commit_engine().await,
+            &crate::test_support::writer_at("writer", 1_000),
+            plan.into_candidate().expect("a merge without conflicts"),
+        )
+        .await
+        .expect("merge");
+    }
+
+    /// Plans a merge of every commit of the fork `fork` into the file's
+    /// namespace against `allowance`, reading the fork through a snapshot
+    /// of its folded head.
+    async fn plan_merge(
+        &self,
+        fork: &NamespaceId,
+        allowance: MergeAllowance,
+    ) -> Result<crate::MergePlan> {
+        let fork_context = crate::test_support::NamespaceFixture::new(
+            Arc::clone(&self.store),
+            fork,
+            &crate::test_support::writer_at("writer", 1_000),
+        )
+        .snapshot_read_context()
+        .await
+        .expect("read the fork through a snapshot");
         let writer = |namespace_id: &NamespaceId| {
             NamespaceWriterEngine::writer(
                 crate::test_support::namespace_store(Arc::clone(&self.store), namespace_id),
@@ -191,24 +221,16 @@ impl InlineFile {
             actor_id: loonfs_test_support::test_actor(),
             message: None,
         };
-        let plan = writer(&self.namespace_id)
+        writer(&self.namespace_id)
             .plan_merge(
                 &self.context().await,
                 &writer(fork),
-                &crate::test_support::read_context(&self.store, fork).await,
+                &fork_context,
                 &request,
                 1_000,
-                MergeAllowance::unshared(NonZeroUsize::MAX, 3),
+                allowance,
             )
             .await
-            .expect("plan the merge");
-        publish(
-            &mut self.commit_engine().await,
-            &crate::test_support::writer_at("writer", 1_000),
-            plan.into_candidate().expect("a merge without conflicts"),
-        )
-        .await
-        .expect("merge");
     }
 }
 
@@ -895,12 +917,13 @@ async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
 }
 
 /// Checks that a merge writes, for a chain whose layout in the fork ends in
-/// an inline extent, one span object with the inline extent's bytes followed by
-/// the fork's pending pieces that the merged reference needs, that the merge
-/// commit decodes with no inline extent in its layouts, and that the merged
-/// file reads its bytes.
+/// an inline extent, one span object with the inline extent's bytes, that the
+/// merge commit decodes with no inline extent in its layouts, and that the
+/// merged file reads its bytes. In the second case the fork appended to the
+/// file, and the merge's fold of the fork adds the appended pieces to the
+/// inline extent.
 #[tokio::test]
-async fn a_merge_writes_an_inline_extent_and_its_pieces_to_one_object() {
+async fn a_merge_writes_an_inline_extent_to_one_object() {
     for pieces in [&b""[..], b" and pieces"] {
         let main = inline_file(b"main").await;
         let target = NamespaceId::parse("inline-fork").expect("fork id");
@@ -965,6 +988,82 @@ async fn a_merge_writes_an_inline_extent_and_its_pieces_to_one_object() {
             "pieces: {pieces:?}"
         );
     }
+}
+
+/// Records each estimate that a merge's reservation grows to.
+#[derive(Default)]
+struct RecordedReservation(std::sync::Mutex<Vec<usize>>);
+
+impl crate::MergeReservation for RecordedReservation {
+    fn grow(&self, estimated_bytes: usize) -> bool {
+        self.0.lock().expect("estimates lock").push(estimated_bytes);
+        true
+    }
+}
+
+/// Checks that the running size bound counts a merge's layouts before the
+/// merge writes content: a merge of two files that the fork created, whose
+/// operations fit within the merge allowance but whose layouts, one extent
+/// for each inline extent, take it past the allowance, is refused with
+/// `merge_too_large` at the estimate that includes the layouts, and writes no
+/// content object. A first plan, which nothing refuses, records the estimate
+/// before the layouts and the estimate with them.
+#[tokio::test]
+async fn a_merge_whose_layouts_pass_the_allowance_is_refused_before_it_writes() {
+    // A large multiple of the planned bytes makes the estimate the planned
+    // bytes' and not the planner's working memory.
+    const PEAK_PER_PLANNED_BYTE: usize = 1_000;
+    let main = inline_file(b"main").await;
+    let target = NamespaceId::parse("inline-fork").expect("fork id");
+    main.fork(&target).await;
+    InlineFile::folded(
+        Arc::clone(&main.directory),
+        Arc::clone(&main.store),
+        &mut commit_engine(&main.store, &target).await,
+        &crate::test_support::writer_at("writer", 1_000),
+        ("forked", b"a file that the fork created"),
+        FoldTo::InlineExtent,
+    )
+    .await;
+    let recorded = Arc::new(RecordedReservation::default());
+    main.plan_merge(
+        &target,
+        MergeAllowance {
+            max_bytes: NonZeroUsize::MAX,
+            peak_per_planned_byte: PEAK_PER_PLANNED_BYTE,
+            reservation: Arc::clone(&recorded) as Arc<dyn crate::MergeReservation>,
+        },
+    )
+    .await
+    .expect("plan the merge");
+    let layouts = PEAK_PER_PLANNED_BYTE * 2 * crate::commit::wal_size::layout_bytes(1);
+    let estimates = recorded.0.lock().expect("estimates lock").clone();
+    let (operations, with_layouts) = estimates
+        .windows(2)
+        .find_map(|pair| (pair[1] == pair[0] + layouts).then_some((pair[0], pair[1])))
+        .unwrap_or_else(|| panic!("no step adds the two layouts: {estimates:?}"));
+
+    main.store.reset();
+    let error = main
+        .plan_merge(
+            &target,
+            MergeAllowance::unshared(
+                NonZeroUsize::new(operations).expect("nonzero"),
+                PEAK_PER_PLANNED_BYTE,
+            ),
+        )
+        .await
+        .expect_err("the layouts pass the allowance");
+    assert_matches!(
+        error,
+        CoreError::MergeTooLarge {
+            bound: crate::error::MergeBound::MergeAllowance,
+            estimated_bytes,
+            max_bytes,
+            ..
+        } if estimated_bytes == with_layouts && max_bytes == operations
+    );
+    assert_eq!(main.written_content_keys(), Vec::<String>::new());
 }
 
 /// Checks that a merge treats a fork's restore of a small file to its

@@ -9,12 +9,12 @@ use crate::{
     CoreError, CreateSnapshotOptions, DeleteSnapshotResponse, Error, ListSnapshotsResponse,
     Namespace, Result, Snapshot, Writable,
 };
-use loonfs_core::control::{Held, LoadedManifest};
+use loonfs_core::control::{Held, LoadedManifest, ReadBasis};
 use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
-use loonfs_core::RuntimeReadContext;
 use loonfs_core::SnapshotPageCursor;
-use loonfs_core::{NamespaceWriterEngine, VerifiedSnapshot};
+use loonfs_core::{Administrator, NamespaceEngine, RuntimeReadContext, VerifiedSnapshot};
 use loonfs_types::{NamespaceId, PageRequest, SnapshotId};
+use std::future::Future;
 use std::num::NonZeroU64;
 
 /// Returns the expiry of a snapshot whose lifetime of `ttl_ms` starts at
@@ -122,68 +122,34 @@ impl<M: crate::Mode> Namespace<M> {
                 let expires_at_ms = options
                     .ttl_ms
                     .map(|ttl_ms| expires_at_ms(self.core.now_ms(), ttl_ms));
-                let created = self
-                    .create_verified_snapshot_if_folded(options.name.clone(), expires_at_ms)
-                    .await?;
+                let engine = || self.core.reader_engine(&self.namespace_id);
+                let created = snapshot_if_folded(
+                    &self.core,
+                    &self.namespace_id,
+                    |basis| {
+                        let engine = engine();
+                        async move { administrator_at(&engine, basis).await }
+                    },
+                    |administrator, basis| {
+                        let engine = engine();
+                        let name = options.name.clone();
+                        async move {
+                            engine
+                                .create_verified_snapshot_for(
+                                    &administrator,
+                                    name,
+                                    expires_at_ms,
+                                    basis,
+                                )
+                                .await
+                        }
+                    },
+                )
+                .await?;
                 Ok(created.map(|created| created.snapshot()))
             },
         )
         .await
-    }
-
-    /// Creates a snapshot with the label `name` that expires at
-    /// `expires_at_ms`, as [`Self::create_snapshot_if_folded_with_options`]
-    /// does, and returns it with the newest manifest and the manifest
-    /// boundary that its verification read.
-    pub(crate) async fn create_verified_snapshot_if_folded(
-        &self,
-        name: Option<String>,
-        expires_at_ms: Option<u64>,
-    ) -> Result<Option<VerifiedSnapshot>> {
-        let store = self.core.namespace_store(&self.namespace_id);
-        let engine = self.core.reader_engine(&self.namespace_id);
-        let mut attempts = 1;
-        loop {
-            // One read permit covers the load and the check of the subject's
-            // rights, which reads metadata at the same head. The permit goes
-            // before the record is written.
-            let (anchor, administrator) = {
-                let _permit = self.core.read_permit().await;
-                let anchor = store.load_live_read_anchor(self.core.observation()).await?;
-                let administrator = match engine.find_administrator_without_read() {
-                    Some(administrator) => Ok(administrator),
-                    None => {
-                        let head = RuntimeReadContext::new(&anchor.held_basis(), None)?;
-                        engine.verify_administrator(&head).await
-                    }
-                };
-                (anchor, administrator)
-            };
-            let created = match administrator {
-                Ok(_) if WalTailState::from(&anchor).has_commit() => return Ok(None),
-                Ok(administrator) => {
-                    engine
-                        .create_verified_snapshot_for(
-                            &administrator,
-                            name.clone(),
-                            expires_at_ms,
-                            anchor.held().clone(),
-                        )
-                        .await
-                }
-                Err(error) => Err(error),
-            };
-            match created {
-                Err(CoreError::HeadMoved(_) | CoreError::ManifestReplaced { .. })
-                    if attempts < MAX_CONTENTION_ATTEMPTS =>
-                {
-                    attempts += 1;
-                    self.core
-                        .invalidate_namespace_read_cache(&self.namespace_id);
-                }
-                created => return Ok(Some(created?)),
-            }
-        }
     }
 
     /// Moves an unexpired snapshot's expiry to `ttl_ms` from now. The expiry
@@ -325,83 +291,132 @@ impl Namespace<Writable> {
 /// commit under `basis` replaced as administrator is refused with
 /// `forbidden`, and no record is written.
 ///
-/// A snapshot that a writer session takes after its fold checks the
-/// subject's rights this way, because the fold covers commits that arrived
-/// after the caller's first check. The snapshot keeps the session's
-/// publication lane, so the check takes no read permit: a read that settles
-/// its position waits for the lane with its permit.
-async fn administered_snapshot(
-    engine: NamespaceWriterEngine<crate::SharedObjectStore>,
+/// A snapshot taken after a fold checks the subject's rights this way,
+/// because the fold covers commits that arrived after the caller's first
+/// check. Such a snapshot keeps the session's publication lane, so the
+/// check takes no read permit: a read that settles its position waits for
+/// the lane with its permit.
+async fn administered_snapshot<M>(
+    engine: NamespaceEngine<crate::SharedObjectStore, M>,
     name: Option<String>,
     expires_at_ms: Option<u64>,
     basis: Held<LoadedManifest>,
 ) -> loonfs_core::Result<VerifiedSnapshot> {
-    let administrator = engine.verify_administrator_at_manifest(&basis).await?;
+    let administrator = administrator_at(&engine, basis.manifest_head()).await?;
     engine
         .create_verified_snapshot_for(&administrator, name, expires_at_ms, basis)
         .await
 }
 
-impl Writable {
-    /// Folds `namespace_id`'s WAL tail as the namespace's writer session in
-    /// `core`'s runtime, and takes an unnamed snapshot that expires at
-    /// `expires_at_ms` of the manifest that covers the tail, for a merge's
-    /// snapshot of its fork. Returns the snapshot with the newest manifest
-    /// and the manifest boundary that its verification read. The snapshot
-    /// makes no administrator check (see
-    /// [`NamespaceWriterEngine::create_verified_snapshot`]).
-    ///
-    /// The open of the session claims the namespace when this runtime isn't
-    /// its writer, and fails with the session's `writer_fenced` when this
-    /// runtime's session of the namespace is fenced (see
-    /// [`PublisherRegistry::open_session_for_fold`](crate::publisher::PublisherRegistry::open_session_for_fold)).
-    /// The fold is the namespace's one fold path, so when the session is
-    /// already folding, the fold waits for that fold instead of folding the
-    /// same tail, and the record's put and its verification are one item of
-    /// the session's publication lane (see
-    /// [`AdmittedMaintenance::snapshot_after_fold`](crate::publisher::AdmittedMaintenance::snapshot_after_fold)).
-    pub(crate) async fn snapshot_after_fold(
-        &self,
-        core: &RuntimeCore,
-        namespace_id: &NamespaceId,
-        expires_at_ms: u64,
-    ) -> Result<VerifiedSnapshot> {
-        let session = self.publisher.open_session_for_fold(namespace_id).await?;
-        let created = session
-            .admit()?
-            .snapshot_after_fold(|manifest| {
-                let engine = core.writer_engine(&self.writer.writer_id, namespace_id);
-                async move {
-                    engine
-                        .create_verified_snapshot(None, Some(expires_at_ms), manifest)
-                        .await
-                }
-            })
-            .await?;
-        Ok(created)
-    }
+/// Checks that `engine`'s subject administers the namespace at `head`, and
+/// returns the proof. The check first refuses a namespace that isn't live at
+/// `head`. The service context then passes without a read, and any other
+/// subject that isn't the administrator at `head` is refused with
+/// `forbidden`.
+pub(crate) async fn administrator_at<M>(
+    engine: &NamespaceEngine<crate::SharedObjectStore, M>,
+    head: Held<ReadBasis>,
+) -> loonfs_core::Result<Administrator> {
+    engine
+        .verify_administrator(&RuntimeReadContext::new(&head, None)?)
+        .await
+}
 
-    /// Takes the snapshot as [`Self::snapshot_after_fold`] does, for a
-    /// fork's snapshot of its source's head, and checks that the runtime's
-    /// subject administers the namespace at the manifest that the snapshot
-    /// captures, as a user snapshot does (see
-    /// [`Namespace::<Writable>::create_snapshot_with_options`](Namespace::create_snapshot_with_options)).
-    pub(crate) async fn administered_snapshot_after_fold(
+/// Runs `check` and then `create` at `namespace_id`'s current manifest when
+/// that manifest covers the namespace's head, without a writer session, and
+/// returns `None` when the WAL tail above the manifest has a commit. A tail
+/// of only fences counts as empty.
+///
+/// Each attempt reads the manifest and the tail as a read does, and runs
+/// `check` at the head that it read, under one read permit. An error from `check`
+/// comes before the tail's `None`, so a caller whose `check` refuses learns
+/// nothing about the tail. The permit goes before `create` writes the
+/// record. When `check` or `create` finds the manifest replaced, the call
+/// reads the manifest and the tail again, up to `MAX_CONTENTION_ATTEMPTS`
+/// attempts in all (format spec, "Creating and verifying a snapshot").
+async fn snapshot_if_folded<Checked, CheckFuture, SnapshotFuture>(
+    core: &RuntimeCore,
+    namespace_id: &NamespaceId,
+    check: impl Fn(Held<ReadBasis>) -> CheckFuture,
+    create: impl Fn(Checked, Held<LoadedManifest>) -> SnapshotFuture,
+) -> Result<Option<VerifiedSnapshot>>
+where
+    CheckFuture: Future<Output = loonfs_core::Result<Checked>>,
+    SnapshotFuture: Future<Output = loonfs_core::Result<VerifiedSnapshot>>,
+{
+    let store = core.namespace_store(namespace_id);
+    let mut attempts = 1;
+    loop {
+        let (anchor, checked) = {
+            let _permit = core.read_permit().await;
+            let anchor = store.load_live_read_anchor(core.observation()).await?;
+            let checked = check(anchor.held_basis()).await;
+            (anchor, checked)
+        };
+        let created = match checked {
+            Ok(_) if WalTailState::from(&anchor).has_commit() => return Ok(None),
+            Ok(checked) => create(checked, anchor.held().clone()).await,
+            Err(error) => Err(error),
+        };
+        match created {
+            Err(CoreError::HeadMoved(_) | CoreError::ManifestReplaced { .. })
+                if attempts < MAX_CONTENTION_ATTEMPTS =>
+            {
+                attempts += 1;
+                core.invalidate_namespace_read_cache(namespace_id);
+            }
+            created => return Ok(Some(created?)),
+        }
+    }
+}
+
+impl Writable {
+    /// Takes a snapshot of `namespace_id`'s head in `core`'s runtime: runs
+    /// `check` and then `create`, which writes and verifies the snapshot's
+    /// record, at a manifest that covers the namespace's head. A fork of the
+    /// head checks the subject's administrator rights in `check`, and a
+    /// merge's snapshot of its fork checks nothing there.
+    ///
+    /// When the namespace's WAL tail has no commit, `check` runs at the head
+    /// and `create` at the current manifest without a writer session (see
+    /// [`snapshot_if_folded`]), and the call claims nothing. Otherwise the
+    /// namespace's writer session in this runtime folds the tail and runs
+    /// both at the manifest that covers the fold, in its publication lane
+    /// (see
+    /// [`AdmittedMaintenance::snapshot_after_fold`](crate::publisher::AdmittedMaintenance::snapshot_after_fold)).
+    /// A runtime whose session of the namespace has a position with a commit
+    /// folds without reading the namespace first. The open of the session
+    /// claims the namespace when this runtime isn't its writer, and fails
+    /// with the session's refusal when this runtime's session of the
+    /// namespace is fenced or closing (see
+    /// [`PublisherRegistry::open_session_for_fold`](crate::publisher::PublisherRegistry::open_session_for_fold)).
+    pub(crate) async fn snapshot_head<Checked, CheckFuture, SnapshotFuture>(
         &self,
         core: &RuntimeCore,
         namespace_id: &NamespaceId,
-        expires_at_ms: u64,
-    ) -> Result<VerifiedSnapshot> {
+        check: impl Fn(Held<ReadBasis>) -> CheckFuture,
+        create: impl Fn(Checked, Held<LoadedManifest>) -> SnapshotFuture,
+    ) -> Result<VerifiedSnapshot>
+    where
+        CheckFuture: Future<Output = loonfs_core::Result<Checked>>,
+        SnapshotFuture: Future<Output = loonfs_core::Result<VerifiedSnapshot>>,
+    {
+        let position_has_commit = self
+            .publisher
+            .current_position(namespace_id)
+            .is_some_and(|position| WalTailState::from(&position).has_commit());
+        if !position_has_commit {
+            if let Some(created) = snapshot_if_folded(core, namespace_id, &check, &create).await? {
+                return Ok(created);
+            }
+        }
         let session = self.publisher.open_session_for_fold(namespace_id).await?;
+        let (check, create) = (&check, &create);
         let created = session
             .admit()?
-            .snapshot_after_fold(|manifest| {
-                administered_snapshot(
-                    core.writer_engine(&self.writer.writer_id, namespace_id),
-                    None,
-                    Some(expires_at_ms),
-                    manifest,
-                )
+            .snapshot_after_fold(move |basis| async move {
+                let checked = check(basis.manifest_head()).await?;
+                create(checked, basis).await
             })
             .await?;
         Ok(created)

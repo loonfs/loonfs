@@ -111,9 +111,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// for `fork`, read at `fork_context`, and that the replay commit's range
     /// starts at or above both floors, as [`Self::plan_replay`] does, and
     /// returns this namespace's fork basis, which identifies the snapshot that
-    /// the plan reads the source through. A caller runs the checks before it
-    /// takes a snapshot of the fork, so a request that would fail them writes
-    /// nothing.
+    /// the plan reads the source through. It also checks that a request's
+    /// `through_seq` is above the range's start. A caller runs the checks
+    /// before it takes a snapshot of the fork, so a request that would fail
+    /// them folds nothing, claims nothing, and writes nothing.
     pub async fn check_replay<F>(
         &self,
         context: &RuntimeReadContext,
@@ -124,6 +125,13 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         let new_fork = self.namespace.load_metadata_view(context).await?;
         let fork_view = fork.namespace.load_metadata_view(fork_context).await?;
         let range = replay_range_start(&new_fork, &fork_view, request).await?;
+        if let Some(through_seq) = request.through_seq {
+            super::ensure_commits_through(
+                &request.source_namespace_id,
+                range.source_after_seq,
+                through_seq,
+            )?;
+        }
         Ok(range.basis.clone())
     }
 
@@ -134,6 +142,8 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// `snapshot_context` at another manifest returns `namespace_corrupt`
     /// ([design note](https://github.com/loonfs/loonfs/blob/main/docs/design/merge.md#rebasing)).
     /// A `snapshot_context` of another namespace panics, as in every read.
+    /// `fork_context` is a read of the fork through a snapshot, as for
+    /// [`Self::plan_merge`], and any other panics.
     ///
     /// The plan takes the range's start from this namespace's own replay
     /// rows or `resume_after_seq`, and checks it against both floors, as
@@ -150,7 +160,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// commit, a replay commit that deletes or moves a directory, or moves an
     /// inode through a temporary name, expects this namespace's head,
     /// because another writer can commit into a rebase's new fork while the
-    /// rebase runs.
+    /// rebase runs. For a replay with a subject, the plan checks the
+    /// subject's rights on the replay commit as [`Self::plan_merge`] does,
+    /// so the commit's `inode_not_found` means that this namespace changed
+    /// after the plan.
     #[allow(
         clippy::too_many_arguments,
         reason = "a replay reads this namespace at two contexts and the fork at a third"
@@ -165,6 +178,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         prepared_at_ms: u64,
         allowance: MergeAllowance,
     ) -> Result<ReplayPlan> {
+        super::assert_fork_read_at_a_snapshot(fork_context);
         let new_fork = self.namespace.load_metadata_view(context).await?;
         let fork_view = fork.namespace.load_metadata_view(fork_context).await?;
         let ReplayRange {
@@ -193,6 +207,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 prepared_at_ms,
                 &allowance,
             )
+            .await?;
+        // The candidate leaves out the skipped changes, so this checks the
+        // rights for the changes that the commit applies.
+        self.check_merge_rights(&new_fork, &planned.candidate, prepared_at_ms)
             .await?;
         Ok(ReplayPlan {
             candidate: planned.candidate,

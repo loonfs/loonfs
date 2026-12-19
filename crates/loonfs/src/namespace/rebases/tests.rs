@@ -6,6 +6,7 @@
 //! refuses.
 
 mod merges_after_rebase;
+mod replay_rights;
 mod split_replays;
 
 use super::super::merges::{PlannedCommit, PlannedMerge};
@@ -27,13 +28,13 @@ fn actor() -> ActorId {
 }
 
 /// Checks that a replay commit of a fork whose `/b.txt` is a piece in its
-/// WAL tail applies the file without folding the fork, and that a retry of
-/// the replay commit returns the new fork with the replay commit's empty
+/// WAL tail folds the fork and applies the file, and that a retry of the
+/// replay commit returns the new fork with the replay commit's empty
 /// conflict report and folds neither the fork nor the new fork. Each has a
 /// later commit in its WAL tail when the retry runs, and neither publishes a
 /// manifest.
 #[tokio::test]
-async fn a_replay_and_its_retry_fold_nothing() {
+async fn a_replay_folds_the_fork_and_its_retry_folds_nothing() {
     let directory = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let runtime = LoonFs::builder_with_store(store, crate::Context::Service)
@@ -76,10 +77,10 @@ async fn a_replay_and_its_retry_fold_nothing() {
         .await
         .expect("the replay");
     assert_eq!(replayed.conflicts, Vec::new());
-    assert_eq!(
-        manifest_nos(&maintenance, [&fork_id, &rebase_id]).await[0],
-        unfolded[0],
-        "the replay publishes no manifest of the fork"
+    let replayed_nos = manifest_nos(&maintenance, [&fork_id, &rebase_id]).await;
+    assert!(
+        replayed_nos[0] > unfolded[0],
+        "the replay folds the fork: {replayed_nos:?}"
     );
     let file = rebase.read_file("/b.txt").await.expect("the replayed file");
     assert_eq!(file.bytes, b"b");

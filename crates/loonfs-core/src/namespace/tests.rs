@@ -1550,7 +1550,10 @@ async fn an_active_older_fork_with_a_folded_tail_loads_and_merges() {
         .plan_merge(
             &crate::test_support::read_context(&store, &source).await,
             &writer(&target),
-            &crate::test_support::read_context(&store, &target).await,
+            &fork
+                .snapshot_read_context()
+                .await
+                .expect("read the fork through a snapshot"),
             &crate::MergeRequest {
                 source_namespace_id: target.clone(),
                 through_seq: None,

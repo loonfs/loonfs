@@ -171,7 +171,7 @@ Any content object of a chain other than the chain's "whole object" (`content/{c
 
 ### Piece
 
-A range of file bytes stored inside a WAL object (either a complete inline file or appended bytes). Folds write pieces to [inline extents](#inline-extent) or to content objects before publishing a manifest covering that WAL object. Validation of a copy or a restore that keeps its source's reference (one whose source's resolved location has an object extent, or whose source is over the inline threshold), and merge planning can also materialize another member's pieces into extents so they don't wait for that member's fold. Any other copy or restore includes the source's bytes as a new piece, which is what the commit's WAL object stores. The commit queue charges every copy or restore the inline threshold before planning, whichever way it goes.
+A range of file bytes stored inside a WAL object (either a complete inline file or appended bytes). Folds write pieces to [inline extents](#inline-extent) or to content objects before publishing a manifest covering that WAL object. Validation of a copy or a restore that keeps its source's reference (one whose source's resolved location has an object extent, or whose source is over the inline threshold) can also write the source's pieces into extents so the copy doesn't wait for the source's fold. Any other copy or restore includes the source's bytes as a new piece, which is what the commit's WAL object stores. The commit queue charges every copy or restore the inline threshold before planning, whichever way it goes.
 
 ### Inline content
 
@@ -233,7 +233,7 @@ Writing committed records from the WAL tail into new metadata segments and publi
 
 ### Fold age
 
-A setting, in milliseconds, of how old the oldest unfolded commit of a [WAL tail](#wal-tail) can be before a [fold](#fold) of the tail is due, whatever the tail's size. It's measured from the commit's `committed_at_ms`, so a tail below the fold thresholds is folded even while its writer keeps committing. For example, with the default of 15 minutes, a writer that commits every 10 minutes has its commits at 0 and 10 minutes folded at 15 minutes. The fold age always applies, and it has to be below `MAX_TAIL_COMMIT_AGE_MS` (11 hours and 45 minutes), the age at which a merge folds its fork's tail first. A tail without a commit (a tail of fences alone) never comes due by age. See [Recovery material and maintenance policy](format.md#73-recovery-material-and-maintenance-policy).
+A setting, in milliseconds, of how old the oldest unfolded commit of a [WAL tail](#wal-tail) can be before a [fold](#fold) of the tail is due, whatever the tail's size. It's measured from the commit's `committed_at_ms`, so a tail below the fold thresholds is folded even while its writer keeps committing. For example, with the default of 15 minutes, a writer that commits every 10 minutes has its commits at 0 and 10 minutes folded at 15 minutes. The fold age always applies. A tail without a commit (a tail of fences alone) never comes due by age. See [Recovery material and maintenance policy](format.md#73-recovery-material-and-maintenance-policy).
 
 ### Compaction
 
@@ -366,7 +366,7 @@ A service-proxied content read fetching a single byte range via an HTTP `Range` 
 
 ### Node
 
-A process that embeds the LoonFS runtime, serves the API, and keeps no durable state, such as one reference server. A deployment can run several nodes over one store and send all of one namespace's requests to one node, whose [writer session](#writer-session) does the namespace's writer work, and it can replace any node at any time. See [A deployment of stateless nodes](../design/a-deployment-of-stateless-nodes.md).
+A process that embeds the LoonFS runtime, serves the API, and keeps no durable state, such as one reference server. A deployment can run several nodes over one store and send all requests for the namespaces of one [pool](#pool) to one node, whose [writer sessions](#writer-session) do those namespaces' writer work, and it can replace any node at any time. See [A deployment of stateless nodes](../design/a-deployment-of-stateless-nodes.md).
 
 ### Writer session
 

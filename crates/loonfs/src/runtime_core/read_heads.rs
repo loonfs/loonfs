@@ -407,7 +407,7 @@ impl RuntimeCore {
         };
         let basis = self
             .namespace_store(namespace_id)
-            .load_created_snapshot_read_basis(live.read_basis().head(), created.record().clone())
+            .load_created_snapshot_read_basis(live.read_basis().head(), created)
             .await
             .map_err(Error::from)?;
         Ok(self.pinned_read_at_basis(namespace_id, basis, live))

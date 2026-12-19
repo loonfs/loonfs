@@ -1095,6 +1095,24 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
         Ok(self.session().await.fold().await?.current)
     }
 
+    /// Returns a read context of the namespace through a verified snapshot of
+    /// its head, as a merge reads its fork: the fixture's session folds the
+    /// WAL tail first when it has a commit, and the snapshot doesn't expire.
+    pub async fn snapshot_read_context(&self) -> crate::Result<crate::RuntimeReadContext> {
+        let folded = self.folded_manifest().await?;
+        let snapshot = self
+            .engine()
+            .create_verified_snapshot(None, None, folded)
+            .await?;
+        let anchor = self.namespace.load_read_anchor(observed_now()).await?;
+        let live = crate::RuntimeReadContext::new(&anchor.held_basis(), None)?;
+        let basis = self
+            .namespace
+            .load_snapshot_read_basis(live.read_basis().head(), &snapshot.record().snapshot_id)
+            .await?;
+        Ok(crate::RuntimeReadContext::at_snapshot(basis, live))
+    }
+
     /// Returns the fork of the namespace's head into `target`, as the
     /// runtime builds it. For a free target, it folds the WAL tail of the
     /// namespace, a fork's source, through the fixture's writer session, and

@@ -170,6 +170,12 @@ impl Held<LoadedManifest> {
             boundary: self.boundary.clone(),
         }
     }
+
+    /// Returns the same manifest with its own head, for a read of the head
+    /// that the manifest covers, such as the one that a fold published.
+    pub fn manifest_head(&self) -> Held<ReadBasis> {
+        self.with_head(NamespaceReadState::from(self.manifest.payload()))
+    }
 }
 
 impl Held<ReadBasis> {

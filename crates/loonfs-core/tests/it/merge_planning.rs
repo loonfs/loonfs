@@ -3,14 +3,15 @@
 //! commit that applies it in the order that its changes need.
 
 use crate::common::{
-    default_writer, namespace_engine, namespace_fixture, read_context, resolve_path, submit_commit,
+    content_objects, default_writer, namespace_engine, namespace_fixture, put_inline, read_context,
+    resolve_path, submit_commit,
 };
 use loonfs_core::publish::{CommitIntent, FilesystemOperation};
 use loonfs_core::test_support::{
     administrator_of, namespace_store_with_segment_cache, NamespaceFixture, WriterAt,
 };
 use loonfs_core::{
-    CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, MergeRoute,
+    CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, MergeReservation, MergeRoute,
     NamespaceWriterEngine,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
@@ -19,9 +20,10 @@ use loonfs_types::options::StatOptions;
 use loonfs_types::{
     AbsolutePath, AccessGrants, AccessRight, AccessRights, Commit, CommitId, CommitSeq, ErrorCode,
     InodeId, Merge, MergeConflictKind, NamespaceId, NextMergeRange, NextMergeRangeOutcome,
-    PathEntry, PrincipalId, RetentionTarget, Subject,
+    PathEntry, PrincipalId, RetentionTarget, RevisionNo, Subject,
 };
 use std::assert_matches;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 /// A namespace and a fork of it, over one local store.
@@ -191,7 +193,7 @@ impl Family {
         {
             return Ok(merged.into_commit());
         }
-        let fork_context = read_context(&self.store, &self.fork).await;
+        let fork_context = self.fork().snapshot_read_context().await?;
         let candidate = main
             .plan_merge(
                 &main_context,
@@ -218,7 +220,7 @@ impl Family {
             .plan_merge(
                 &read_context(&self.store, &self.main).await,
                 &fork,
-                &read_context(&self.store, &self.fork).await,
+                &self.fork().snapshot_read_context().await?,
                 &self.request("plan", through_seq),
                 self.writer.now_ms,
                 self.allowance.clone(),
@@ -366,11 +368,62 @@ fn update_access(path: &str, boundary: bool, grants: AccessGrants) -> Filesystem
     }
 }
 
+/// Grants `prn_team` `history` on `path`, in addition to what it inherits.
+fn grant_history(path: &str) -> FilesystemOperation {
+    update_access(
+        path,
+        false,
+        grants(&[("prn_team", &[AccessRight::History])]),
+    )
+}
+
 fn content(entry: &PathEntry) -> Option<&loonfs_types::ContentRef> {
     match &entry.kind {
         loonfs_types::PathEntryKind::File { content_ref, .. } => content_ref.as_ref(),
         _ => None,
     }
+}
+
+/// Plans a merge of `family`'s fork from a live read of the fork, after a
+/// commit in the fork's tail, and after a fold of that tail when `folded`.
+async fn plan_from_a_live_read(folded: bool) {
+    let family = Family::new().await;
+    family
+        .fork()
+        .write_file_bytes("/c.txt", b"c", None)
+        .await
+        .expect("a commit in the fork's tail");
+    let fork = namespace_engine(&family.store, &family.fork, &family.writer);
+    if folded {
+        fork.fold_in_new_session().await.expect("fold the fork");
+    }
+    let _ = namespace_engine(&family.store, &family.main, &family.writer)
+        .plan_merge(
+            &read_context(&family.store, &family.main).await,
+            &fork,
+            &read_context(&family.store, &family.fork).await,
+            &family.request("live", None),
+            family.writer.now_ms,
+            family.allowance.clone(),
+        )
+        .await;
+}
+
+/// Checks that a plan from a read of the fork's current manifest and WAL
+/// tail panics, because the read would give the merge layouts that no
+/// snapshot roots for pool collection.
+#[tokio::test]
+#[should_panic(expected = "a merge should read its fork through a snapshot")]
+async fn a_plan_from_a_read_of_the_forks_tail_panics() {
+    plan_from_a_live_read(false).await;
+}
+
+/// Checks that a plan from a read of the fork's folded current manifest,
+/// not through a snapshot, panics as well.
+#[tokio::test]
+#[should_panic(expected = "a merge should read its fork through a snapshot")]
+async fn a_plan_from_a_read_of_the_forks_current_manifest_panics() {
+    plan_from_a_live_read(true).await;
 }
 
 /// Checks that a merge applies the fork's creates, an edit, a move, and a
@@ -640,6 +693,28 @@ async fn a_create_that_needs_a_conflicting_inodes_name_conflicts_too() {
     let conflict = details.conflict.expect("the first conflict");
     assert_eq!(conflict.inode_id(), old);
     assert_eq!(conflict.kind(), MergeConflictKind::Content);
+}
+
+/// Checks that a merge refused with `merge_conflict` writes no content
+/// object, even for a file that doesn't conflict and whose bytes are
+/// pieces in the fork's WAL tail.
+#[tokio::test]
+async fn a_merge_refused_for_a_conflict_writes_no_content() {
+    let family = Family::new().await;
+    family
+        .main()
+        .write_file_bytes("/docs/a.txt", b"target", None)
+        .await
+        .expect("main");
+    // The fork's edit of a.txt conflicts, and its edit of b.txt doesn't.
+    for path in ["/docs/a.txt", "/docs/b.txt"] {
+        put_inline(&family.store, &family.fork, path, b"source", &family.writer).await;
+    }
+    let before = content_objects(&family.store).await;
+
+    let error = family.merge("conflict", None).await.expect_err("conflict");
+    assert_eq!(error.code(), ErrorCode::MergeConflict);
+    assert_eq!(content_objects(&family.store).await, before);
 }
 
 /// Undoes the fork's deletion of `inode_id`, whose commit was `deleted`, so
@@ -1214,6 +1289,575 @@ async fn the_merges_subject_has_to_read_the_forks_change() {
         .expect("an administrator can read it");
 }
 
+/// Records each estimate that a merge's reservation of the allowance grows
+/// to, and admits every growth.
+#[derive(Default)]
+struct RecordedReservation(std::sync::Mutex<Vec<usize>>);
+
+impl MergeReservation for RecordedReservation {
+    fn grow(&self, estimated_bytes: usize) -> bool {
+        self.0.lock().expect("estimates lock").push(estimated_bytes);
+        true
+    }
+}
+
+impl RecordedReservation {
+    /// Returns an allowance that admits any merge and records its estimates
+    /// in `self`, at `peak_per_planned_byte` times the planned bytes.
+    fn allowance(self: &Arc<Self>, peak_per_planned_byte: usize) -> MergeAllowance {
+        MergeAllowance {
+            max_bytes: std::num::NonZeroUsize::MAX,
+            peak_per_planned_byte,
+            reservation: Arc::clone(self) as Arc<dyn MergeReservation>,
+        }
+    }
+
+    /// Returns the increase of each estimate over the one before it.
+    fn steps(&self) -> Vec<(usize, usize)> {
+        self.0
+            .lock()
+            .expect("estimates lock")
+            .windows(2)
+            .map(|pair| (pair[0], pair[1].saturating_sub(pair[0])))
+            .collect()
+    }
+}
+
+/// The planned bytes of a layout of one extent (see `wal_size` in
+/// loonfs-core, whose tests pin it).
+const ONE_EXTENT_LAYOUT_BYTES: usize = 809;
+
+/// A large multiple of the planned bytes, which makes a merge's estimate the
+/// planned bytes' and not the planner's working memory.
+const PEAK_PER_PLANNED_BYTE: usize = 1_000;
+
+/// Checks that a merge whose plans pass the allowance only with their
+/// layouts returns `merge_too_large` and not the error of a later inode,
+/// which here is the `forbidden` of a directory that the subject can write
+/// but not read. The merge counts the layouts that wait for a lookup before
+/// it returns an inode's error, as the API's order of checks needs.
+///
+/// An administrator's plan of the same change, which nothing refuses,
+/// records the estimate before the classification counts the 200 files'
+/// layouts. That estimate includes the directory's operations, and the 200
+/// layouts are larger, so an allowance of that estimate admits each plan
+/// before the directory without its layout and refuses them with their
+/// layouts.
+#[tokio::test]
+async fn a_merge_that_passes_the_allowance_with_its_layouts_is_too_large_before_a_later_error() {
+    const FILES: usize = 200;
+    let mut family = Family::acl().await;
+    let paths: Vec<_> = (0..FILES)
+        .map(|index| format!("/docs/f-{index:03}"))
+        .collect();
+    family
+        .fork()
+        .write_files_bytes(&paths, b"a file")
+        .await
+        .expect("files");
+    family
+        .commit_all(
+            &family.fork,
+            vec![
+                create_directory("/docs/secret"),
+                update_access(
+                    "/docs/secret",
+                    true,
+                    grants(&[("prn_team", &[AccessRight::Write])]),
+                ),
+            ],
+        )
+        .await
+        .expect("a directory that prn_team can't read");
+    let recorded = Arc::new(RecordedReservation::default());
+    family.allowance = recorded.allowance(PEAK_PER_PLANNED_BYTE);
+    family.plan(None).await.expect("an administrator's plan");
+    let layouts = PEAK_PER_PLANNED_BYTE * FILES * ONE_EXTENT_LAYOUT_BYTES;
+    let (before_layouts, _) = recorded
+        .steps()
+        .into_iter()
+        .find(|(_, step)| *step == layouts)
+        .unwrap_or_else(|| panic!("no step adds the layouts: {:?}", recorded.steps()));
+
+    family.allowance = MergeAllowance::unshared(
+        std::num::NonZeroUsize::new(before_layouts).expect("nonzero"),
+        PEAK_PER_PLANNED_BYTE,
+    );
+    let error = family
+        .merge_as(
+            &family.request("unreadable", None),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect_err("too large");
+    assert_matches!(
+        error,
+        CoreError::MergeTooLarge {
+            bound: MergeBound::MergeAllowance,
+            estimated_bytes,
+            max_bytes,
+            ..
+        } if estimated_bytes > max_bytes && max_bytes == before_layouts
+    );
+}
+
+/// Checks that the running size bound counts a full round of layouts while
+/// the classification goes on. The fork creates 1,100 files, so the bound
+/// counts the layouts of the first 1,024 together with the 1,024th file's
+/// create, and the last 76 when the classification ends. A file create
+/// without its layout plans 4,646 bytes (see `wal_size` in loonfs-core).
+#[tokio::test]
+async fn a_merge_counts_a_full_round_of_layouts_before_its_classification_ends() {
+    const FILES: usize = 1_100;
+    let mut family = Family::new().await;
+    let paths: Vec<_> = (0..FILES).map(|index| format!("/f-{index:04}")).collect();
+    family
+        .fork()
+        .write_files_bytes(&paths, b"a file")
+        .await
+        .expect("files");
+    let recorded = Arc::new(RecordedReservation::default());
+    family.allowance = recorded.allowance(PEAK_PER_PLANNED_BYTE);
+    family.plan(None).await.expect("plan");
+    let steps: Vec<_> = recorded.steps().into_iter().map(|(_, step)| step).collect();
+    let round = PEAK_PER_PLANNED_BYTE * (4_646 + 1_024 * ONE_EXTENT_LAYOUT_BYTES);
+    let rest = PEAK_PER_PLANNED_BYTE * (FILES - 1_024) * ONE_EXTENT_LAYOUT_BYTES;
+    let round_at = steps.iter().position(|step| *step == round);
+    let rest_at = steps.iter().position(|step| *step == rest);
+    assert!(
+        matches!((round_at, rest_at), (Some(round_at), Some(rest_at)) if round_at < rest_at),
+        "{steps:?}"
+    );
+}
+
+/// Checks that a merge through an earlier sequence of the fork checks the
+/// subject's `read` at the fork's head, as a read of an earlier state does.
+/// The fork sets an attribute on `/docs`, and a later commit of the fork
+/// closes `/docs` to `prn_team`. A merge as `prn_team` through the commit
+/// before the revocation gets the not-found error that a merge without the
+/// right gets, and an administrator's merge through it commits.
+#[tokio::test]
+async fn a_merge_through_an_earlier_sequence_reads_the_subjects_rights_at_the_forks_head() {
+    let family = Family::acl().await;
+    let edited = family
+        .commit(&family.fork, set_attribute("/docs", "source"))
+        .await
+        .expect("edit /docs in the fork");
+    family
+        .commit(
+            &family.fork,
+            update_access(
+                "/docs",
+                true,
+                grants(&[("prn_other", &[AccessRight::Read])]),
+            ),
+        )
+        .await
+        .expect("close /docs in the fork");
+
+    let error = family
+        .merge_as(
+            &family.request("revoked", Some(edited.committed_seq)),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect_err("the subject can't read /docs at the fork's head");
+    assert_eq!(error.code(), ErrorCode::InodeNotFound);
+    family
+        .merge("administrator", Some(edited.committed_seq))
+        .await
+        .expect("an administrator merges it");
+}
+
+/// Checks that a merge through an earlier sequence of the fork also needs
+/// the subject's `read` at the end of the range. An earlier merge brings
+/// `/docs/p`, where `prn_team` can write and create but not read, into
+/// `main`. The fork then writes `/docs/p/a.txt` twice and grants `prn_team`
+/// `read` and `history` on `/docs/p`, so only the check at the end of the
+/// range can refuse the merge. A merge as `prn_team` through the first write
+/// is refused: the subject couldn't read that revision when the fork wrote
+/// it.
+#[tokio::test]
+async fn a_merge_through_an_earlier_sequence_needs_the_subjects_rights_at_the_end_too() {
+    let family = Family::acl().await;
+    let closed = family
+        .commit_all(
+            &family.fork,
+            vec![
+                create_directory("/docs/p"),
+                update_access(
+                    "/docs/p",
+                    true,
+                    grants(&[("prn_team", &[AccessRight::Write, AccessRight::Create])]),
+                ),
+            ],
+        )
+        .await
+        .expect("create /docs/p in the fork");
+    family
+        .merge("directory", Some(closed.committed_seq))
+        .await
+        .expect("an administrator merges /docs/p");
+    let private = family
+        .fork()
+        .write_file_bytes("/docs/p/a.txt", b"private", None)
+        .await
+        .expect("the first write");
+    family
+        .fork()
+        .write_file_bytes("/docs/p/a.txt", b"public", None)
+        .await
+        .expect("the second write");
+    family
+        .commit(
+            &family.fork,
+            update_access(
+                "/docs/p",
+                true,
+                grants(&[(
+                    "prn_team",
+                    &[
+                        AccessRight::Read,
+                        AccessRight::History,
+                        AccessRight::Write,
+                        AccessRight::Create,
+                    ],
+                )]),
+            ),
+        )
+        .await
+        .expect("grant read and history on /docs/p in the fork");
+
+    let file = family.inode(&family.fork, "/docs/p/a.txt").await;
+    let error = family
+        .merge_as(
+            &family.request("granted", Some(private.committed_seq)),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect_err("the subject can't read the first write at the end of the range");
+    assert_matches!(error, CoreError::Forbidden { inode_id } if inode_id == file);
+    assert_eq!(family.main_bytes("/docs/p/a.txt").await, None);
+}
+
+/// Checks that a merge in pieces still applies a change that the fork
+/// deleted or moved after the piece's end, while the subject can read the
+/// file at both ends. The fork writes `/docs/sub/a.txt`, then deletes the
+/// file, deletes its directory, or moves it within `/docs`, and `prn_team`
+/// merges through the write. A deletion also grants `prn_team` `history` on
+/// `/docs`, which the deleted file's revision needs at the fork's head. The
+/// subject's rights at the fork's head come from the saved parent of the
+/// deletion or from the file's new parent, so the merge commits and `main`
+/// has the file.
+#[tokio::test]
+async fn a_merge_through_a_change_that_the_fork_later_deleted_or_moved_commits() {
+    for (case, path) in [
+        ("file", Some("/docs/sub/a.txt")),
+        ("directory", Some("/docs/sub")),
+        ("move", None),
+    ] {
+        let family = Family::acl().await;
+        let written = family
+            .fork()
+            .write_file_bytes("/docs/sub/a.txt", b"a", None)
+            .await
+            .expect("write in the fork");
+        match path {
+            Some(path) => {
+                family
+                    .fork()
+                    .delete_path(path, None)
+                    .await
+                    .expect("delete in the fork");
+                family
+                    .commit(&family.fork, grant_history("/docs"))
+                    .await
+                    .expect("grant history on /docs in the fork");
+            }
+            None => {
+                family
+                    .fork()
+                    .move_path("/docs/sub/a.txt", "/docs/moved.txt", None)
+                    .await
+                    .expect("move in the fork");
+            }
+        }
+
+        family
+            .merge_as(
+                &family.request("piece", Some(written.committed_seq)),
+                Some(&subject(&["prn_team"])),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the merge after the {case} change: {error:?}"));
+        assert_eq!(
+            family.main_bytes("/docs/sub/a.txt").await.as_deref(),
+            Some(&b"a"[..]),
+            "{case}"
+        );
+    }
+}
+
+/// Checks a move across parents that `prn_team` can and can't read, in both
+/// directions, after the end of a merge in pieces. A file that the fork
+/// moves into a directory closed to the subject after the end fails the
+/// check at the fork's head, and a file that the fork moves out of a closed
+/// directory after the end fails the check at the end of the range.
+#[tokio::test]
+async fn a_merge_through_a_change_that_the_fork_later_moved_across_a_boundary_is_refused() {
+    let closed = |path: &str| {
+        vec![
+            create_directory(path),
+            update_access(path, true, grants(&[("prn_other", &[AccessRight::Read])])),
+        ]
+    };
+
+    let into = Family::acl().await;
+    let written = into
+        .fork()
+        .write_file_bytes("/docs/a.txt", b"a", None)
+        .await
+        .expect("write in the fork");
+    into.commit_all(&into.fork, closed("/docs/closed"))
+        .await
+        .expect("close a directory in the fork");
+    into.fork()
+        .move_path("/docs/a.txt", "/docs/closed/a.txt", None)
+        .await
+        .expect("move into the closed directory");
+    let error = into
+        .merge_as(
+            &into.request("into", Some(written.committed_seq)),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect_err("the subject can't read the file at the fork's head");
+    assert_eq!(error.code(), ErrorCode::InodeNotFound);
+    assert_eq!(into.main_bytes("/docs/a.txt").await, None);
+
+    let out = Family::acl().await;
+    let directory = out
+        .commit_all(&out.fork, closed("/docs/closed"))
+        .await
+        .expect("close a directory in the fork");
+    out.merge("directory", Some(directory.committed_seq))
+        .await
+        .expect("an administrator merges the directory");
+    // `main` lets `prn_team` create in the directory without reading it, so
+    // only the fork's rights at the end of the range refuse the merge.
+    out.commit(
+        &out.main,
+        update_access(
+            "/docs/closed",
+            true,
+            grants(&[
+                ("prn_other", &[AccessRight::Read]),
+                ("prn_team", &[AccessRight::Create, AccessRight::Write]),
+            ]),
+        ),
+    )
+    .await
+    .expect("open the directory to creates in main");
+    let written = out
+        .fork()
+        .write_file_bytes("/docs/closed/a.txt", b"a", None)
+        .await
+        .expect("write in the fork");
+    out.fork()
+        .move_path("/docs/closed/a.txt", "/docs/a.txt", None)
+        .await
+        .expect("move out of the closed directory");
+    let error = out
+        .merge_as(
+            &out.request("out", Some(written.committed_seq)),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect_err("the subject can't read the file at the end of the range");
+    assert_eq!(error.code(), ErrorCode::InodeNotFound);
+    assert_eq!(out.main_bytes("/docs/closed/a.txt").await, None);
+}
+
+/// Checks that a merge through an earlier sequence of the fork needs the
+/// subject's `history` at the fork's head on a file whose revision it takes,
+/// when a later commit of the fork replaced that revision, as a read of the
+/// revision does. In one case the fork creates `/docs/a.txt` and writes it
+/// again. In the other, an administrator merges the file's first write, and
+/// the fork writes the file and then restores its first revision. A merge as
+/// `prn_team` through the write in the middle is refused while `prn_team`
+/// can read the file but has no `history`, and commits once the fork grants
+/// it `history` on `/docs`.
+#[tokio::test]
+async fn a_merge_of_a_revision_that_the_fork_later_replaced_needs_history() {
+    for case in ["create", "update"] {
+        let family = Family::acl().await;
+        let mut before = None;
+        if case == "update" {
+            let first = family
+                .fork()
+                .write_file_bytes("/docs/a.txt", b"first", None)
+                .await
+                .expect("the first write");
+            family
+                .merge("first", Some(first.committed_seq))
+                .await
+                .expect("an administrator merges the first write");
+            before = Some(b"first".to_vec());
+        }
+        let taken = family
+            .fork()
+            .write_file_bytes("/docs/a.txt", b"taken", None)
+            .await
+            .expect("the write that the merge takes");
+        if case == "create" {
+            family
+                .fork()
+                .write_file_bytes("/docs/a.txt", b"later", None)
+                .await
+                .expect("a later write");
+        } else {
+            family
+                .fork()
+                .restore_file_revision("/docs/a.txt", RevisionNo(1), None)
+                .await
+                .expect("restore the first revision");
+        }
+
+        let file = family.inode(&family.fork, "/docs/a.txt").await;
+        let error = family
+            .merge_as(
+                &family.request("refused", Some(taken.committed_seq)),
+                Some(&subject(&["prn_team"])),
+            )
+            .await
+            .expect_err("the subject has no history on the replaced revision");
+        assert_matches!(error, CoreError::Forbidden { inode_id } if inode_id == file, "{case}");
+        assert_eq!(family.main_bytes("/docs/a.txt").await, before, "{case}");
+
+        family
+            .commit(&family.fork, grant_history("/docs"))
+            .await
+            .expect("grant history on /docs in the fork");
+        family
+            .merge_as(
+                &family.request("granted", Some(taken.committed_seq)),
+                Some(&subject(&["prn_team"])),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the merge with history ({case}): {error:?}"));
+        assert_eq!(
+            family.main_bytes("/docs/a.txt").await.as_deref(),
+            Some(&b"taken"[..]),
+            "{case}"
+        );
+    }
+}
+
+/// Checks that a merge through an earlier sequence of the fork needs the
+/// subject's `history` on a file that a later commit of the fork deleted,
+/// because the fork's head has no current revision of the file. The fork
+/// writes `/docs/sub/a.txt` and then deletes the file or its directory. A
+/// merge as `prn_team`, which can read the file at both ends but has no
+/// `history`, is refused. With `history`, the merge commits (see
+/// `a_merge_through_a_change_that_the_fork_later_deleted_or_moved_commits`).
+#[tokio::test]
+async fn a_merge_of_a_file_that_the_fork_later_deleted_needs_history() {
+    for path in ["/docs/sub/a.txt", "/docs/sub"] {
+        let family = Family::acl().await;
+        let written = family
+            .fork()
+            .write_file_bytes("/docs/sub/a.txt", b"a", None)
+            .await
+            .expect("write in the fork");
+        let file = family.inode(&family.fork, "/docs/sub/a.txt").await;
+        family
+            .fork()
+            .delete_path(path, None)
+            .await
+            .expect("delete in the fork");
+
+        let error = family
+            .merge_as(
+                &family.request("refused", Some(written.committed_seq)),
+                Some(&subject(&["prn_team"])),
+            )
+            .await
+            .expect_err("the subject has no history on the deleted file");
+        assert_matches!(error, CoreError::Forbidden { inode_id } if inode_id == file, "{path}");
+        assert_eq!(family.main_bytes("/docs/sub/a.txt").await, None, "{path}");
+    }
+}
+
+/// Checks the merges that take only the fork's current revisions, which
+/// need `read` and no `history`. `prn_team` can read `/docs` and has no
+/// `history`. The fork writes `/docs/a.txt`, and then writes `/docs/b.txt`
+/// twice. A merge as `prn_team` through the write of `/docs/a.txt`, which no
+/// later commit changed, commits, and so does a merge through the fork's
+/// head, which takes the second write of `/docs/b.txt`.
+#[tokio::test]
+async fn a_merge_of_the_forks_current_revisions_needs_no_history() {
+    let family = Family::acl().await;
+    let written = family
+        .fork()
+        .write_file_bytes("/docs/a.txt", b"a", None)
+        .await
+        .expect("write a.txt in the fork");
+    for bytes in [&b"first"[..], b"second"] {
+        family
+            .fork()
+            .write_file_bytes("/docs/b.txt", bytes, None)
+            .await
+            .expect("write b.txt in the fork");
+    }
+
+    family
+        .merge_as(
+            &family.request("piece", Some(written.committed_seq)),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect("a merge of a file that no later commit changed");
+    assert_eq!(
+        family.main_bytes("/docs/a.txt").await.as_deref(),
+        Some(&b"a"[..])
+    );
+    family
+        .merge_as(&family.request("head", None), Some(&subject(&["prn_team"])))
+        .await
+        .expect("a merge through the fork's head");
+    assert_eq!(
+        family.main_bytes("/docs/b.txt").await.as_deref(),
+        Some(&b"second"[..])
+    );
+}
+
+/// Checks that a merge in the service context takes a revision that a later
+/// commit of the fork replaced, because a read in the service context needs
+/// no `history`.
+#[tokio::test]
+async fn a_merge_in_the_service_context_of_a_replaced_revision_commits() {
+    let family = Family::acl().await;
+    let taken = family
+        .fork()
+        .write_file_bytes("/docs/a.txt", b"taken", None)
+        .await
+        .expect("the write that the merge takes");
+    family
+        .fork()
+        .write_file_bytes("/docs/a.txt", b"later", None)
+        .await
+        .expect("a later write");
+
+    family
+        .merge_as(&family.request("service", Some(taken.committed_seq)), None)
+        .await
+        .expect("a merge in the service context");
+    assert_eq!(
+        family.main_bytes("/docs/a.txt").await.as_deref(),
+        Some(&b"taken"[..])
+    );
+}
+
 /// Checks that the plan checks the merge's subject's rights in `main` as the
 /// writer does, and returns the writer's error itself, so a commit's
 /// `inode_not_found` means a change since the plan. `main` closes `/docs`
@@ -1248,7 +1892,11 @@ async fn the_plan_returns_the_writers_error_for_the_subjects_missing_rights() {
         .plan_merge(
             &read_context(&family.store, &family.main).await,
             &fork,
-            &read_context(&family.store, &family.fork).await,
+            &family
+                .fork()
+                .snapshot_read_context()
+                .await
+                .expect("read the fork through a snapshot"),
             &family.request("hidden", None),
             family.writer.now_ms,
             family.allowance.clone(),
@@ -1519,6 +2167,62 @@ async fn a_merge_over_the_allowance_by_its_temporary_move_has_a_split_hint() {
             ..
         } if split_at_seq == swapped_seq
     );
+}
+
+/// Checks that a merge with a conflict, whose commit goes over the allowance
+/// only with both its temporary move and the layouts of its pending pieces,
+/// returns `merge_too_large` with the create of `z.txt` as its split hint,
+/// and writes no content. The merge writes no pieces, so its check of the
+/// finished commit counts the layouts by the upper bounds on their extent
+/// counts. The fork swaps `a.txt` and `b.txt` and creates `z.txt` as pending
+/// pieces in its WAL tail, and the allowance is one byte less than that
+/// commit's planned bytes with its layouts. Then the fork and `main` each set
+/// an attribute of `x.txt`, which conflicts, and the merge leaves the
+/// conflicting change out of its commit.
+#[tokio::test]
+async fn a_conflicting_merge_over_the_allowance_with_its_layouts_is_too_large() {
+    let mut family = Family::new().await;
+    let fork = family.fork();
+    fork.move_path("/docs/a.txt", "/docs/t.txt", None)
+        .await
+        .expect("move a");
+    fork.move_path("/docs/b.txt", "/docs/a.txt", None)
+        .await
+        .expect("move b");
+    fork.move_path("/docs/t.txt", "/docs/b.txt", None)
+        .await
+        .expect("move t");
+    let created_seq = put_inline(&family.store, &family.fork, "/z.txt", b"z", &family.writer)
+        .await
+        .committed_seq;
+
+    family.allowance.peak_per_planned_byte = 1;
+    let planned_bytes = family
+        .plan(None)
+        .await
+        .and_then(MergePlan::into_candidate)
+        .expect("the merge")
+        .wal_record_bytes_upper_bound();
+    family.allowance.max_bytes =
+        std::num::NonZeroUsize::new(planned_bytes - 1).expect("a nonzero allowance");
+    family
+        .set_attribute(family.fork(), "/old/x.txt", "source")
+        .await;
+    family
+        .set_attribute(family.main(), "/old/x.txt", "target")
+        .await;
+    let before = content_objects(&family.store).await;
+
+    let error = family.plan(None).await.expect_err("too large");
+    assert_matches!(
+        error,
+        CoreError::MergeTooLarge {
+            bound: MergeBound::MergeAllowance,
+            split_at_seq: Some(split_at_seq),
+            ..
+        } if split_at_seq == created_seq
+    );
+    assert_eq!(content_objects(&family.store).await, before);
 }
 
 /// Checks that the split hint measures a range as the planner plans a merge
@@ -2460,10 +3164,8 @@ async fn a_merge_below_either_floor_returns_below_retention_floor() {
 async fn a_namespace_that_isnt_a_fork_of_main_is_refused() {
     let family = Family::new().await;
     let other = namespace_id("other");
-    NamespaceFixture::new(&family.store, &other, &family.writer)
-        .create()
-        .await
-        .expect("create other");
+    let other_fixture = NamespaceFixture::new(&family.store, &other, &family.writer);
+    other_fixture.create().await.expect("create other");
     let request = MergeRequest {
         source_namespace_id: other.clone(),
         through_seq: None,
@@ -2477,7 +3179,10 @@ async fn a_namespace_that_isnt_a_fork_of_main_is_refused() {
         .plan_merge(
             &read_context(&family.store, &family.main).await,
             &namespace_engine(&family.store, &other, &family.writer),
-            &read_context(&family.store, &other).await,
+            &other_fixture
+                .snapshot_read_context()
+                .await
+                .expect("read other through a snapshot"),
             &request,
             family.writer.now_ms,
             family.allowance.clone(),
