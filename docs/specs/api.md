@@ -396,7 +396,7 @@ A prepared upload or token is valid while the clock is strictly before its deadl
 
 Prepared content belongs to one namespace and can't be shared across namespaces. A commit that admits uploaded content records the committing namespace as the creator of that content's chain, and only the creator can append to a chain in place ([Operations and WAL deltas](format.md#66-operations-and-wal-deltas)). Sharing one upload across two namespaces would let both append to the same chain.
 
-A prepared value referencing content from the destination's pool expires after 15 minutes. That value points to content referenced by a revision or layout in the source's view, and garbage collection keeps that view's manifests (and content) for longer than 15 minutes after the view was read (the same safety margin used for direct downloads), ensuring a commit within that window finds the content in storage.
+A merge or a rebase's replay commit reuses content from another member of the destination's pool without copying it. The plan prepares that content with a deadline 5 minutes after the plan starts (`OPERATION_SNAPSHOT_TTL_MS`), and it reads the source through a temporary snapshot that expires at the same time. The snapshot keeps the content until the merge commits (see [Cross-namespace copies and moves](format.md#97-cross-namespace-copies-and-moves)).
 
 ### 5.1 Commit identity and preconditions
 

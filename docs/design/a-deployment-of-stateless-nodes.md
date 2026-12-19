@@ -212,7 +212,6 @@ These design notes change:
 - In [The manifest boundary](manifest-boundary.md), the example of `sandbox`'s retirement, the cost of a retired namespace (2 requests under its prefix for each pass by estimate, because the pass makes no metadata call), and the alternative of a boundary object outside the prefix refer to the collection pass.
 - In [Namespace creation](namespace-creation.md), the collection of an abandoned creation runs in the collection pass.
 - In [Content search index](content-search-index.md), the index step that the scheduler runs for each open session sends its results to the session as installs, and the collection pass lists the namespaces.
-- In [Replaced-manifest window](replaced-manifest-window.md), the example's fold of `main`'s tail comes from the restarted node's first commit, whose session then folds the tail, and the example's collection of `main` is the collection pass's.
 
 [Maintenance roles](maintenance-roles.md) and [Retention advance in the WAL](retention-advance-in-the-wal.md) are replaced by One writer per namespace, so they need no change.
 
