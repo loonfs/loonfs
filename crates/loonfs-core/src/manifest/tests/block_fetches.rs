@@ -1,7 +1,9 @@
 //! The data blocks that a read fetches: a lookup fetches the one block that
 //! has its key, a bounded scan fetches the blocks of its key range, and each
-//! read inserts every block that it fetches into the block cache, so a later
-//! read through another view sends no GET.
+//! read inserts the blocks that it fetches into the block cache, so a later
+//! read through another view sends no GET. A read that fetches a small
+//! segment whole inserts the segment's data blocks only when they decode to
+//! at most half the default segment target.
 
 use super::bounded_pages::rows;
 use super::*;
@@ -640,99 +642,83 @@ async fn a_segment_read_whole_is_checked_against_its_descriptors_checksum() {
     assert_eq!(error.code(), loonfs_types::ErrorCode::NamespaceCorrupt);
 }
 
-/// Checks that an index load of a segment small enough to fetch whole
-/// publishes the segment's data blocks only when their decoded bytes are at
-/// most half of a full segment: a lookup after the load sends no GET for a
-/// segment of rows that decode to less, and one data GET for a segment of
-/// compressible rows that decode to more.
+/// Checks the GETs of a cold scan of a whole segment small enough to fetch
+/// whole: one GET of the whole object when the segment's data blocks decode
+/// to at most half the default segment target, because that GET inserts
+/// every data block into the block cache. A segment whose data blocks decode
+/// to more costs the whole GET, for its index, and then a ranged GET for each
+/// refill, of the blocks that fit the refill's stored and decoded caps.
 #[tokio::test]
-async fn a_whole_segment_load_publishes_data_blocks_only_within_the_decoded_limit() {
-    const STORED_LIMIT: u64 = 256 * 1024;
-    const DECODED_LIMIT: u64 =
-        loonfs_types::format::segment_blocks::DEFAULT_TARGET_SEGMENT_BYTES as u64 / 2;
-    // Rows whose long names repeat one letter, so their blocks compress well.
-    let compressible = |count: usize| -> Vec<MetadataRow> {
-        rows(0, count, 1)
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let MetadataRow::DirentryBinding(mut record) = row else {
-                    panic!("the fixture rows are bindings");
-                };
-                let name = format!("file-{index:06}-{}", "a".repeat(238));
-                record.name_key = NameKey::parse(&name).expect("name");
-                if let loonfs_types::format::manifest::DirentryBindingState::Bound {
-                    display_name,
-                    ..
-                } = &mut record.state
-                {
-                    *display_name = loonfs_types::DisplayName::parse(&name).expect("display name");
-                }
-                MetadataRow::DirentryBinding(record)
-            })
-            .collect()
+async fn a_scan_of_a_small_segment_over_the_decoded_limit_fetches_its_blocks_in_refills() {
+    use crate::limits::{MAX_SCAN_DECODED_BYTES, MAX_SCAN_REFILL_BYTES};
+    use crate::segment::index_block_load::{
+        segment_object_bytes, MAX_WHOLE_SEGMENT_DECODED_BYTES, MAX_WHOLE_SEGMENT_LOAD_BYTES,
     };
+    use loonfs_types::format::manifest::lookup_keys;
 
-    for (count, data_blocks_published) in [(1_024, true), (4_096, false)] {
+    for (count, published) in [(1_024, true), (4_096, false)] {
         let temp = tempdir().expect("tempdir");
         let store =
             RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
-        let expected = compressible(count);
-        let (descriptor, index) = segment_with_block_target(&store, &expected, 256 * 1024).await;
+        let expected = crate::test_support::compressible_binding_rows(count);
+        let (descriptor, index) = segment_with_block_target(&store, &expected, 64 * 1024).await;
         let decoded_bytes: u64 = index
             .iter()
             .map(|entry| u64::from(entry.block.decoded_bytes))
             .sum();
-        assert!(
-            index_block_load::segment_object_bytes(&descriptor) <= STORED_LIMIT,
-            "{count} rows: the segment is small enough to fetch whole"
-        );
+        assert!(segment_object_bytes(&descriptor) <= MAX_WHOLE_SEGMENT_LOAD_BYTES);
         assert_eq!(
-            decoded_bytes <= DECODED_LIMIT,
-            data_blocks_published,
+            decoded_bytes <= MAX_WHOLE_SEGMENT_DECODED_BYTES,
+            published,
             "{count} rows decode to {decoded_bytes} bytes"
         );
+        // The ranges of the refills of a scan with one segment open, each of
+        // at least one block and of the blocks after it within both caps.
+        let mut refills = Vec::new();
+        let mut start = 0;
+        while !published && start < index.len() {
+            let (mut stored, mut decoded) = (0, 0);
+            let end = start
+                + index[start..]
+                    .iter()
+                    .take_while(|entry| {
+                        stored += u64::from(entry.block.stored_bytes);
+                        decoded += entry.block.decoded_bytes as usize;
+                        stored <= MAX_SCAN_REFILL_BYTES && decoded <= MAX_SCAN_DECODED_BYTES
+                    })
+                    .count()
+                    .max(1);
+            refills.push(Some(stored_range(&index, start..end)));
+            start = end;
+        }
+
         let cache = MetadataSegmentCache::unshared(usize::MAX);
+        let prefix = lookup_keys::direntry_parent_prefix(loonfs_types::InodeId(1));
+        let upper = string_prefix_upper_bound(&prefix);
         store.reset();
-        index_block_load::load_segment_index(
-            &store,
-            Some(&cache),
-            &SessionBlockMemo::default(),
-            &descriptor,
-        )
-        .await
-        .expect("load the index");
-        let row = &expected[count / 2];
-        let found = scan::VerifiedMetadataSegments::from_runs(
+        let page = scan::VerifiedMetadataSegments::from_runs(
             &store,
             &cache,
             one_segment_runs(descriptor.clone()),
         )
-        .find_row(
+        .scan_range(
             FAMILY,
-            &row.row_key_for_family(FAMILY),
-            &row.filter_key_for_family(FAMILY),
-            scan::BlocksPerRefill::One,
+            &prefix,
+            upper.as_deref(),
+            usize::MAX,
+            None,
+            scan::BlocksPerRefill::KeyRange,
         )
         .await
-        .expect("look up the key");
-        assert_eq!(found.as_ref(), Some(row));
+        .expect("scan the segment");
+        assert_eq!(page.len(), count);
         let gets: Vec<_> = store
             .take_gets()
             .into_iter()
             .map(|(_, range)| range)
             .collect();
-        let whole = Some((0, index_block_load::segment_object_bytes(&descriptor)));
-        if data_blocks_published {
-            assert_eq!(gets, vec![whole], "{count} rows: one whole GET");
-        } else {
-            let block =
-                index_blocks_for_key_range(&index, &row.row_key_for_family(FAMILY), None).start;
-            assert_eq!(
-                gets,
-                vec![whole, Some(stored_range(&index, block..block + 1))],
-                "{count} rows: the whole GET and one GET of the row's block"
-            );
-        }
+        let mut wanted = vec![Some((0, segment_object_bytes(&descriptor)))];
+        wanted.extend(refills);
+        assert_eq!(gets, wanted, "{count} rows");
     }
 }

@@ -1573,17 +1573,28 @@ async fn current_segment_refs<S: ObjectStore + ?Sized>(
 
 /// The number of blocks that inserting `descriptors` adds to a segment cache:
 /// each segment's index and filter blocks, and its data blocks, because the
-/// fixture's segments are small enough to fetch whole.
+/// fixture's segments are small enough to fetch whole and their data blocks
+/// decode to at most half the default segment target.
 async fn written_segment_blocks<S: ObjectStore + ?Sized>(
     store: &S,
     descriptors: &[MetadataSegmentRef],
 ) -> usize {
     let mut blocks = 0;
     for descriptor in descriptors {
-        assert!(index_block_load::segment_object_bytes(descriptor) <= 256 * 1024);
+        assert!(
+            index_block_load::segment_object_bytes(descriptor)
+                <= index_block_load::MAX_WHOLE_SEGMENT_LOAD_BYTES
+        );
         let (index, _) = index_block_load::load_segment_index_for_compaction(store, descriptor)
             .await
             .expect("load the segment index");
+        assert!(
+            index
+                .iter()
+                .map(|entry| u64::from(entry.block.decoded_bytes))
+                .sum::<u64>()
+                <= index_block_load::MAX_WHOLE_SEGMENT_DECODED_BYTES
+        );
         blocks += 2 + index.len();
     }
     blocks
