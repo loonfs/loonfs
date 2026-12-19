@@ -12,7 +12,7 @@ use loonfs_core::test_support::{
 };
 use loonfs_core::{
     CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, MergeReservation, MergeRoute,
-    NamespaceWriterEngine,
+    NamespaceWriterEngine, RuntimeReadContext,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::{attribute_key, attribute_text, namespace_id};
@@ -3257,11 +3257,16 @@ impl loonfs_test_support::stores::Interceptor for DataGetWatch {
 }
 
 /// Returns a family whose fork rewrote files spread over the inode ID range
-/// after both namespaces folded their rows, and where each segment's data
-/// blocks end, by the segment's object key. The files are created between
-/// commits of many directories, so their rows are spread over the blocks of
-/// each family.
-async fn scattered_family() -> (Family, std::collections::BTreeMap<String, u64>) {
+/// after both namespaces folded their rows, a read context of the fork
+/// through a snapshot of its head, and where each segment's data blocks end,
+/// by the segment's object key. The files are created between commits of
+/// many directories, so their rows are spread over the blocks of each
+/// family.
+async fn scattered_family() -> (
+    Family,
+    RuntimeReadContext,
+    std::collections::BTreeMap<String, u64>,
+) {
     use std::collections::BTreeMap;
     const COMMITS: usize = 8;
     const DIRECTORIES_PER_COMMIT: usize = 4_000;
@@ -3295,11 +3300,11 @@ async fn scattered_family() -> (Family, std::collections::BTreeMap<String, u64>)
         .write_files_bytes(&files, b"fork")
         .await
         .expect("rewrite in the fork");
-    family
+    let fork_context = family
         .fork()
-        .folded_manifest()
+        .snapshot_read_context()
         .await
-        .expect("fold the fork");
+        .expect("read the fork through a snapshot");
 
     // Each segment's data blocks end where its filter and index blocks
     // start.
@@ -3316,14 +3321,15 @@ async fn scattered_family() -> (Family, std::collections::BTreeMap<String, u64>)
             );
         }
     }
-    (family, data_ends)
+    (family, fork_context, data_ends)
 }
 
-/// Plans a merge of the family's fork on cold caches, with the main
-/// namespace's engine reading through `main_store` and the fork's through
-/// `fork_store`.
+/// Plans a merge of the family's fork, read through `fork_context`, on cold
+/// caches, with the main namespace's engine reading through `main_store` and
+/// the fork's through `fork_store`.
 async fn plan_through<S: loonfs_objectstore::ObjectStore + 'static>(
     family: &Family,
+    fork_context: &RuntimeReadContext,
     main_store: &S,
     fork_store: &S,
 ) -> loonfs_core::Result<MergePlan> {
@@ -3337,7 +3343,7 @@ async fn plan_through<S: loonfs_objectstore::ObjectStore + 'static>(
         .plan_merge(
             &read_context(&family.store, &family.main).await,
             &engine(fork_store, &family.fork),
-            &read_context(&family.store, &family.fork).await,
+            fork_context,
             &family.request("plan", None),
             family.writer.now_ms,
             family.allowance.clone(),
@@ -3353,7 +3359,7 @@ async fn plan_through<S: loonfs_objectstore::ObjectStore + 'static>(
 #[tokio::test]
 async fn a_merge_loads_the_rows_of_its_inodes_together() {
     use loonfs_test_support::stores::RecordingStore;
-    let (family, data_ends) = scattered_family().await;
+    let (family, fork_context, data_ends) = scattered_family().await;
     let watched = || -> WatchedStore {
         WatchedStore::with_interceptor(
             RecordingStore::metadata_segments(
@@ -3367,7 +3373,7 @@ async fn a_merge_loads_the_rows_of_its_inodes_together() {
         )
     };
     let (main_store, fork_store) = (watched(), watched());
-    let plan = plan_through(&family, &main_store, &fork_store)
+    let plan = plan_through(&family, &fork_context, &main_store, &fork_store)
         .await
         .expect("plan");
     plan.into_candidate().expect("no conflict");
@@ -3402,12 +3408,13 @@ async fn a_merge_loads_the_rows_of_its_inodes_together() {
     assert!(data_gets <= 22, "{data_gets} GETs of data blocks");
 }
 
-/// Plans a merge of the family's fork through a store for each engine that
-/// `wrap` builds from a store over the family's directory and the object keys
-/// of the namespaces' segments of binding rows, and returns the plan's result
-/// with the main and fork stores.
+/// Plans a merge of the family's fork, read through `fork_context`, through
+/// a store for each engine that `wrap` builds from a store over the family's
+/// directory and the object keys of the namespaces' segments of binding
+/// rows, and returns the plan's result with the main and fork stores.
 async fn plan_with_binding_reads<S: loonfs_objectstore::ObjectStore + 'static>(
     family: &Family,
+    fork_context: &RuntimeReadContext,
     wrap: impl Fn(LocalFsStore, std::collections::BTreeSet<String>) -> S,
 ) -> (loonfs_core::Result<MergePlan>, S, S) {
     use loonfs_types::format::manifest::MetadataRowFamily;
@@ -3449,7 +3456,7 @@ async fn plan_with_binding_reads<S: loonfs_objectstore::ObjectStore + 'static>(
         .plan_merge(
             &read_context(&family.store, &family.main).await,
             &engine(&fork_store, &family.fork),
-            &read_context(&family.store, &family.fork).await,
+            fork_context,
             &family.request("plan", None),
             family.writer.now_ms,
             family.allowance.clone(),
@@ -3460,8 +3467,9 @@ async fn plan_with_binding_reads<S: loonfs_objectstore::ObjectStore + 'static>(
 
 /// Returns the family of [`Family::new`] after the fork rewrote
 /// `/docs/a.txt` and created `/docs/new.txt`, with both namespaces' rows
-/// folded into segments.
-async fn folded_family_with_a_change() -> Family {
+/// folded into segments, and a read context of the fork through a snapshot
+/// of its head.
+async fn folded_family_with_a_change() -> (Family, RuntimeReadContext) {
     let family = Family::new().await;
     family.main().folded_manifest().await.expect("fold main");
     family
@@ -3472,12 +3480,12 @@ async fn folded_family_with_a_change() -> Family {
         )
         .await
         .expect("write in the fork");
-    family
+    let fork_context = family
         .fork()
-        .folded_manifest()
+        .snapshot_read_context()
         .await
-        .expect("fold the fork");
-    family
+        .expect("read the fork through a snapshot");
+    (family, fork_context)
 }
 
 /// Fails each GET of a segment of `keys` that's sent while another such GET
@@ -3549,9 +3557,10 @@ async fn a_merge_plan_is_the_same_when_the_reads_of_its_load_fail() {
     use loonfs_core::test_support::merge_commit_parts;
     use loonfs_test_support::stores::InterceptStore;
 
-    let family = folded_family_with_a_change().await;
-    let (expected, _, _) = plan_with_binding_reads(&family, |store, _| store).await;
-    let (plan, main_store, fork_store) = plan_with_binding_reads(&family, |store, keys| {
+    let (family, fork_context) = folded_family_with_a_change().await;
+    let (expected, _, _) = plan_with_binding_reads(&family, &fork_context, |store, _| store).await;
+    let (plan, main_store, fork_store) =
+        plan_with_binding_reads(&family, &fork_context, |store, keys| {
         InterceptStore::with_interceptor(store, FailTogether::new(keys, false))
     })
     .await;
@@ -3580,8 +3589,9 @@ async fn a_merge_plan_is_the_same_when_the_reads_of_its_load_fail() {
 async fn a_merge_returns_the_error_of_a_lookups_failed_read() {
     use loonfs_test_support::stores::InterceptStore;
 
-    let family = folded_family_with_a_change().await;
-    let (plan, main_store, fork_store) = plan_with_binding_reads(&family, |store, keys| {
+    let (family, fork_context) = folded_family_with_a_change().await;
+    let (plan, main_store, fork_store) =
+        plan_with_binding_reads(&family, &fork_context, |store, keys| {
         InterceptStore::with_interceptor(store, FailTogether::new(keys, true))
     })
     .await;
@@ -3684,9 +3694,9 @@ async fn a_failed_fetch_of_a_load_changes_nothing_unless_a_lookup_fails_too() {
     use loonfs_core::test_support::merge_commit_parts;
     use loonfs_test_support::stores::InterceptStore;
 
-    let (family, data_ends) = scattered_family().await;
+    let (family, fork_context, data_ends) = scattered_family().await;
     let store = || LocalFsStore::new(family._directory.path()).expect("store");
-    let expected = plan_through(&family, &store(), &store())
+    let expected = plan_through(&family, &fork_context, &store(), &store())
         .await
         .expect("plan");
     let failing = |fail_lookups| {
@@ -3694,7 +3704,7 @@ async fn a_failed_fetch_of_a_load_changes_nothing_unless_a_lookup_fails_too() {
     };
 
     let (main_store, fork_store) = (failing(false), failing(false));
-    let plan = plan_through(&family, &main_store, &fork_store)
+    let plan = plan_through(&family, &fork_context, &main_store, &fork_store)
         .await
         .expect("plan");
     let failed = main_store.interceptor().failed() + fork_store.interceptor().failed();
@@ -3706,24 +3716,30 @@ async fn a_failed_fetch_of_a_load_changes_nothing_unless_a_lookup_fails_too() {
     );
 
     let (main_store, fork_store) = (failing(true), failing(true));
-    let error = plan_through(&family, &main_store, &fork_store)
+    let error = plan_through(&family, &fork_context, &main_store, &fork_store)
         .await
         .expect_err("a lookup's read fails");
     assert_eq!(error.code(), ErrorCode::StoragePermissionDenied, "{error}");
 }
 
 /// Returns a family shaped like the lab's clean merge at a fifth of its
-/// size, and, by each segment's object key, whether the segment has child
-/// binding rows and where its data blocks end. `main` has 20,000 files, 100 to a directory, written 1,000 to a
-/// commit, which create their directories as they go, and folds after every
-/// 5,000 files, so each fold's segment of child binding rows is too large to
-/// fetch whole. The fork rewrites the first file of each even directory and
-/// creates a file in each odd one, in one commit that isn't folded.
+/// size, a read context of the fork through a snapshot of its head, and, by
+/// each segment's object key, whether the segment has child binding rows and
+/// where its data blocks end. `main` has 20,000 files, 100 to a directory,
+/// written 1,000 to a commit, which create their directories as they go, and
+/// folds after every 5,000 files, so each fold's segment of child binding
+/// rows is too large to fetch whole. The fork rewrites the first file of each
+/// even directory and creates a file in each odd one, in one commit, which
+/// the snapshot folds, as a merge's snapshot of its fork does.
 ///
 /// A directory's binding row is next to its first file's, so the even
 /// directories' rows are in blocks that the rewritten files' rows load. The
 /// odd directories' rows are in blocks between those.
-async fn directories_family() -> (Family, std::collections::BTreeMap<String, (bool, u64)>) {
+async fn directories_family() -> (
+    Family,
+    RuntimeReadContext,
+    std::collections::BTreeMap<String, (bool, u64)>,
+) {
     const FILES: usize = 20_000;
     const PER_DIRECTORY: usize = 100;
     const PER_FOLD: usize = 5_000;
@@ -3762,6 +3778,11 @@ async fn directories_family() -> (Family, std::collections::BTreeMap<String, (bo
         .write_files_bytes(&changed, b"fork")
         .await
         .expect("write in the fork");
+    let fork_context = family
+        .fork()
+        .snapshot_read_context()
+        .await
+        .expect("read the fork through a snapshot");
     let mut data_ends = std::collections::BTreeMap::new();
     for namespace_id in [&family.main, &family.fork] {
         let manifest = loonfs_core::test_support::namespace_store(&family.store, namespace_id)
@@ -3779,7 +3800,7 @@ async fn directories_family() -> (Family, std::collections::BTreeMap<String, (bo
             );
         }
     }
-    (family, data_ends)
+    (family, fork_context, data_ends)
 }
 
 /// Checks that a cold merge loads the rows of its inodes' ancestors with
@@ -3804,7 +3825,7 @@ async fn directories_family() -> (Family, std::collections::BTreeMap<String, (bo
 async fn a_merge_loads_the_rows_of_its_inodes_ancestors_too() {
     use loonfs_test_support::stores::RecordingStore;
     const RUNTIME_SEGMENT_CACHE_BYTES: usize = 256 * 1024 * 1024;
-    let (family, data_ends) = directories_family().await;
+    let (family, fork_context, data_ends) = directories_family().await;
     let store = || {
         RecordingStore::metadata_segments(
             LocalFsStore::new(family._directory.path()).expect("store"),
@@ -3825,7 +3846,7 @@ async fn a_merge_loads_the_rows_of_its_inodes_ancestors_too() {
         .plan_merge(
             &read_context(&family.store, &family.main).await,
             &engine(&fork_store, &family.fork),
-            &read_context(&family.store, &family.fork).await,
+            &fork_context,
             &family.request("plan", None),
             family.writer.now_ms,
             family.allowance.clone(),
