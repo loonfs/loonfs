@@ -205,7 +205,7 @@ impl Interceptor for Watch {
         if !recorder.measuring.load(Ordering::SeqCst) {
             return (Intercept::Continue, guard);
         }
-        let wants_stack = op == "get" || (op == "put" && key.contains("/content/"));
+        let wants_stack = true;
         let backtrace = wants_stack.then(Backtrace::force_capture);
         {
             let mut records = recorder.records.lock().unwrap();
