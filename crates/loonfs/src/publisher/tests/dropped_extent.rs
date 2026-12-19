@@ -563,7 +563,9 @@ impl ProviderClock {
 /// C, is as old and no commit lists it, so a pool collection that sweeps
 /// deletes it. The fork's delta runs are at the count at which the
 /// compaction after two more folds merges them, the run that lists C among
-/// them. The writer's store can park the target's next WAL put.
+/// them. The writer's store can park the next WAL put of the target or of a
+/// rebase's new fork (the namespace that [`Self::rebase`] creates from the
+/// target's head, so that the fork's commits can be replayed into it).
 struct ForkedChain {
     temp_dir: tempfile::TempDir,
     provider: Arc<ProviderClock>,
@@ -574,6 +576,8 @@ struct ForkedChain {
     target: crate::Namespace<crate::Writable>,
     fork_id: NamespaceId,
     fork: crate::Namespace<crate::Writable>,
+    /// The ID of the new fork that [`Self::rebase`] creates.
+    rebase_id: NamespaceId,
     pool_id: loonfs_types::PoolId,
     g_bytes: Vec<u8>,
     /// The key of C, the object at `/g`'s chain's own key.
@@ -591,10 +595,12 @@ impl ForkedChain {
         let temp_dir = tempdir().expect("tempdir");
         let target_id = NamespaceId::parse("merge-target").expect("namespace id");
         let fork_id = NamespaceId::parse("merge-fork").expect("namespace id");
+        let rebase_id = NamespaceId::parse("merge-rebase").expect("namespace id");
         let provider = Arc::new(ProviderClock::default());
+        let parked_wals = [wal_prefix(&target_id), wal_prefix(&rebase_id)];
         let store = Arc::new(BlockingStore::new(
             provider.store(LocalFsStore::new(temp_dir.path()).expect("store")),
-            KeyPredicate::prefix(wal_prefix(&target_id)),
+            KeyPredicate::new(move |key| parked_wals.iter().any(|prefix| key.starts_with(prefix))),
             OperationSelector::Put,
         ));
         let clock = Arc::new(ManualClock::at_system_time());
@@ -692,6 +698,7 @@ impl ForkedChain {
             target,
             fork_id,
             fork,
+            rebase_id,
             pool_id,
             g_bytes,
             c_key,
@@ -762,6 +769,29 @@ impl ForkedChain {
         tokio::spawn(async move { target.merge_fork(&fork_id).await })
     }
 
+    /// Creates a rebase's new fork of the target for the fork, and opens the
+    /// new fork.
+    async fn rebase(&self) -> crate::Namespace<crate::Writable> {
+        self.writer
+            .fork_namespace_for_rebase(&self.target_id, &self.fork_id, &self.rebase_id)
+            .await
+            .expect("the rebase's new fork");
+        self.writer
+            .open_namespace(&self.rebase_id)
+            .await
+            .expect("open the rebase's new fork")
+    }
+
+    /// Starts a replay commit of the fork's unmerged commits into `rebase`.
+    fn replay(
+        &self,
+        rebase: &crate::Namespace<crate::Writable>,
+    ) -> tokio::task::JoinHandle<crate::Result<crate::ReplayForkResponse>> {
+        let rebase = rebase.clone();
+        let fork_id = self.fork_id.clone();
+        tokio::spawn(async move { rebase.replay_fork(&fork_id).await })
+    }
+
     /// Folds the fork, appends to `/g` in place, folds again, so the
     /// doubling rule combines C into a new object, and compacts, which drops
     /// the shorter layout row that lists C.
@@ -796,16 +826,16 @@ impl ForkedChain {
             .expect("pool collection");
     }
 
-    /// Checks that the target's layout of `/g`'s chain, which the merge
-    /// committed, lists C, that the collection swept, because it deleted the
-    /// control object, that no other content object that existed before the
-    /// merge was deleted, and that a fresh reader of the target reads the
-    /// merged `/g`.
-    async fn assert_target_reads_g(&self) {
+    /// Checks that the layout of `/g`'s chain in `namespace_id` lists C. The
+    /// layout is the one that a merge or a replay commit took from the fork.
+    /// Also checks that the collection swept (it deleted the control object),
+    /// that it deleted no other content object that existed before the merge
+    /// or the replay, and that a fresh reader of `namespace_id` reads `/g`.
+    async fn assert_reads_g(&self, namespace_id: &NamespaceId) {
         let content_id = loonfs_objectstore::layout::content_id_of(&self.c_key).expect("C's chain");
         let merged = loonfs_core::test_support::content_layout(
             self.plain_store(),
-            &self.target_id,
+            namespace_id,
             &content_id,
         )
         .await
@@ -830,11 +860,11 @@ impl ForkedChain {
             .cloned()
             .collect();
         let reader = crate::test_support::fresh_reader(self.plain_store()).await;
-        let read = reader.namespace(&self.target_id).read_file("/g").await;
+        let read = reader.namespace(namespace_id).read_file("/g").await;
         assert!(
             read.as_ref()
                 .is_ok_and(|file| file.bytes.as_slice() == self.g_bytes.as_slice()),
-            "collection deleted {deleted:?}, and the fresh read of the merged /g returns {:?}",
+            "collection deleted {deleted:?}, and the fresh read of /g returns {:?}",
             read.as_ref()
                 .map(|file| file.bytes.len())
                 .map_err(ToString::to_string)
@@ -864,7 +894,7 @@ async fn a_merge_keeps_an_object_that_the_forks_fold_and_compaction_replace() {
         .await
         .expect("join")
         .expect("the merge is acknowledged");
-    chain.assert_target_reads_g().await;
+    chain.assert_reads_g(&chain.target_id).await;
     chain.writer.shutdown().await.expect("shutdown");
 }
 
@@ -930,7 +960,102 @@ async fn a_collection_that_reads_the_fork_after_its_compaction_keeps_the_object_
     fork_reads.release();
     target_snapshots.release();
     collection.await.expect("join").expect("pool collection");
-    chain.assert_target_reads_g().await;
+    chain.assert_reads_g(&chain.target_id).await;
+    chain.writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a replay commit of a fork whose WAL tail lists object C for
+/// `/g` commits a layout whose objects stay. Like a merge, the replay commit
+/// folds the fork, takes a snapshot of the folded manifest (which lists C),
+/// and stops at its WAL put in the new fork. Meanwhile the fork appends to
+/// `/g`, folds, and compacts, which drops the layout row that lists C from
+/// the fork's current manifest, and a pool collection runs. Once the replay
+/// commit is acknowledged, a fresh reader of the new fork reads `/g`.
+#[tokio::test]
+async fn a_replay_keeps_an_object_that_the_forks_fold_and_compaction_replace() {
+    let chain = ForkedChain::new().await;
+    let rebase = chain.rebase().await;
+    chain.store.block_next();
+    let replayed = chain.replay(&rebase);
+    chain.store.wait_until_blocked().await;
+    chain.rewrite_g().await;
+    chain.assert_the_fork_no_longer_lists_c().await;
+    chain.collect(chain.plain_store()).await;
+    chain.store.release();
+    let replayed = replayed
+        .await
+        .expect("join")
+        .expect("the replay commit is acknowledged");
+    assert_eq!(replayed.conflicts, Vec::new());
+    chain.assert_reads_g(&chain.rebase_id).await;
+    chain.writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a pool collection keeps object C when it reads a rebase's new
+/// fork before the replay commit's WAL put, and reads the fork only after
+/// the fork has replaced the layout row that the replay commit took and the
+/// replay's snapshot has expired. The expired snapshot's record still keeps
+/// the manifest that lists C.
+///
+/// The collection's listing of the new fork's snapshots waits, so the
+/// collection has read the new fork's manifest and WAL tail, and every read
+/// of the fork waits. The replay commit is acknowledged, its snapshot of the
+/// fork expires, the fork appends to `/g`, folds, and compacts, and a
+/// collection of the fork runs. The collection of the pool then reads the
+/// fork, whose current manifest no longer lists C, and its snapshots, at a
+/// time within its read budget.
+#[tokio::test]
+async fn a_collection_that_reads_the_fork_after_its_compaction_keeps_the_object_a_replay_took() {
+    let chain = ForkedChain::new().await;
+    let rebase = chain.rebase().await;
+    let fork_reads = Arc::new(BlockingStore::new(
+        chain.plain_store(),
+        KeyPredicate::prefix(loonfs_objectstore::keys::namespace_prefix(&chain.fork_id)),
+        OperationSelector::Any,
+    ));
+    let rebase_snapshots = Arc::new(BlockingStore::new(
+        fork_reads.clone() as SharedStore,
+        KeyPredicate::prefix(loonfs_objectstore::keys::snapshot_prefix(&chain.rebase_id)),
+        OperationSelector::List,
+    ));
+    fork_reads.arm();
+    rebase_snapshots.block_next();
+    // The collection's clock is past the expiry of the replay's snapshot of
+    // the fork, 5 minutes after the replay starts.
+    let now_ms = chain.clock.now_ms() + 10 * 60_000;
+    chain.assert_old_enough_to_collect(now_ms);
+    let collection = tokio::spawn({
+        let store = rebase_snapshots.clone() as SharedStore;
+        let pool_id = chain.pool_id.clone();
+        async move {
+            loonfs_core::test_support::pool_store(store, &pool_id)
+                .gc(
+                    None,
+                    &loonfs_core::test_support::writer_at("collector", now_ms).clock(),
+                )
+                .await
+        }
+    });
+    rebase_snapshots.wait_until_blocked().await;
+    let replayed = chain
+        .replay(&rebase)
+        .await
+        .expect("join")
+        .expect("the replay commit is acknowledged");
+    assert_eq!(replayed.conflicts, Vec::new());
+    chain.provider.advance(&chain.clock, 6 * 60_000);
+    chain.rewrite_g().await;
+    chain.assert_the_fork_no_longer_lists_c().await;
+    chain
+        .writer
+        .maintenance()
+        .gc(&chain.fork_id)
+        .await
+        .expect("a collection of the fork");
+    fork_reads.release();
+    rebase_snapshots.release();
+    collection.await.expect("join").expect("pool collection");
+    chain.assert_reads_g(&chain.rebase_id).await;
     chain.writer.shutdown().await.expect("shutdown");
 }
 
