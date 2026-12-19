@@ -641,13 +641,15 @@ async fn a_segment_read_whole_is_checked_against_its_descriptors_checksum() {
 }
 
 /// Checks that an index load of a segment small enough to fetch whole
-/// publishes the segment's data blocks only when their decoded bytes are
-/// within the whole-load limit too: a lookup after the load sends no GET for
-/// a segment of a few rows, and one data GET for a segment of compressible
-/// rows that decode to more than the limit.
+/// publishes the segment's data blocks only when their decoded bytes are at
+/// most half of a full segment: a lookup after the load sends no GET for a
+/// segment of rows that decode to less, and one data GET for a segment of
+/// compressible rows that decode to more.
 #[tokio::test]
 async fn a_whole_segment_load_publishes_data_blocks_only_within_the_decoded_limit() {
-    const LIMIT: u64 = 256 * 1024;
+    const STORED_LIMIT: u64 = 256 * 1024;
+    const DECODED_LIMIT: u64 =
+        loonfs_types::format::segment_blocks::DEFAULT_TARGET_SEGMENT_BYTES as u64 / 2;
     // Rows whose long names repeat one letter, so their blocks compress well.
     let compressible = |count: usize| -> Vec<MetadataRow> {
         rows(0, count, 1)
@@ -657,7 +659,7 @@ async fn a_whole_segment_load_publishes_data_blocks_only_within_the_decoded_limi
                 let MetadataRow::DirentryBinding(mut record) = row else {
                     panic!("the fixture rows are bindings");
                 };
-                let name = format!("file-{index:06}-{}", "a".repeat(200));
+                let name = format!("file-{index:06}-{}", "a".repeat(238));
                 record.name_key = NameKey::parse(&name).expect("name");
                 if let loonfs_types::format::manifest::DirentryBindingState::Bound {
                     display_name,
@@ -671,22 +673,22 @@ async fn a_whole_segment_load_publishes_data_blocks_only_within_the_decoded_limi
             .collect()
     };
 
-    for (count, data_blocks_published) in [(16, true), (4_096, false)] {
+    for (count, data_blocks_published) in [(1_024, true), (4_096, false)] {
         let temp = tempdir().expect("tempdir");
         let store =
             RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
         let expected = compressible(count);
-        let (descriptor, index) = segment_with_block_target(&store, &expected, 64 * 1024).await;
+        let (descriptor, index) = segment_with_block_target(&store, &expected, 256 * 1024).await;
         let decoded_bytes: u64 = index
             .iter()
             .map(|entry| u64::from(entry.block.decoded_bytes))
             .sum();
         assert!(
-            index_block_load::segment_object_bytes(&descriptor) <= LIMIT,
+            index_block_load::segment_object_bytes(&descriptor) <= STORED_LIMIT,
             "{count} rows: the segment is small enough to fetch whole"
         );
         assert_eq!(
-            decoded_bytes <= LIMIT,
+            decoded_bytes <= DECODED_LIMIT,
             data_blocks_published,
             "{count} rows decode to {decoded_bytes} bytes"
         );

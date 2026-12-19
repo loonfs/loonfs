@@ -18,7 +18,7 @@ use loonfs_types::format::hex::hex_decode_bytes;
 use loonfs_types::format::manifest::MetadataSegmentRef;
 use loonfs_types::format::segment_blocks::{
     decode_data_block, decode_filter_block, decode_index_block, BlockHandle, SegmentFilter,
-    SegmentIndexEntry,
+    SegmentIndexEntry, DEFAULT_TARGET_SEGMENT_BYTES,
 };
 use loonfs_types::Checksum;
 use std::sync::Arc;
@@ -138,18 +138,28 @@ pub fn decode_stored_block(
     }
 }
 
-/// Largest segment object fetched whole on first touch, in stored bytes,
-/// and largest sum of decoded data block bytes that a whole fetch publishes.
-/// Below the stored limit, splitting the index and data reads into separate
-/// ranged GETs costs more round-trips than the whole object costs bytes. A
-/// lookup's one GET publishes the index and filter to the memo and shared
-/// cache, and it publishes the data blocks too when their decoded bytes are
-/// within the same limit, because the cache charges decoded bytes and a
-/// small stored segment of compressible rows can decode to many megabytes.
-/// A compaction decodes the input's data blocks from the same bytes. Sized
-/// to catch delta-run segments (one or two data blocks) while leaving base
-/// segments on the per-section path.
+/// Largest segment object fetched whole on first touch, in stored bytes.
+/// Below this, splitting the index and data reads into separate ranged GETs
+/// costs more round-trips than the whole object costs bytes. A lookup's one
+/// GET publishes the index and filter to the memo and shared cache, and the
+/// data blocks too when the segment is small by
+/// [`MAX_WHOLE_SEGMENT_DECODED_BYTES`]. A compaction decodes the input's data
+/// blocks from the same bytes. Metadata rows compress several times over, so
+/// a segment within this limit can have tens of data blocks (for example, 20
+/// blocks of `direntry_bindings` rows in 92 KB stored).
 const MAX_WHOLE_SEGMENT_LOAD_BYTES: u64 = 256 * 1024;
+
+/// Largest sum of a segment's decoded data block bytes that a whole fetch
+/// publishes, half of the decoded size at which a segment is cut.
+///
+/// A segment that is more than half of a full segment isn't a small segment,
+/// whatever it compresses to. The block cache charges decoded bytes, so a
+/// lookup leaves the data blocks of such a segment to the per-block path,
+/// which loads the blocks that the lookup needs. For example,
+/// ordinary metadata segments within the stored limit decode to at most about
+/// 3.3 MB, but a full `content_layouts` segment of compressible inline file
+/// bytes is about 120 KB stored and 8.4 MB decoded.
+const MAX_WHOLE_SEGMENT_DECODED_BYTES: u64 = DEFAULT_TARGET_SEGMENT_BYTES as u64 / 2;
 
 /// A segment object's total stored length: the index block is the last
 /// section, so it ends the object.
@@ -280,10 +290,11 @@ pub(super) fn insert_written_segment(
 enum DataBlocks {
     /// Every data block, which requires the bytes to be the whole object.
     All,
-    /// Every data block when the segment object's stored bytes and the sum
-    /// of its data blocks' decoded bytes are both at most
-    /// [`MAX_WHOLE_SEGMENT_LOAD_BYTES`], and none otherwise. A segment within
-    /// the stored limit is fetched whole, so the bytes have its data blocks.
+    /// Every data block when the segment object's stored bytes are at most
+    /// [`MAX_WHOLE_SEGMENT_LOAD_BYTES`] and the sum of its data blocks'
+    /// decoded bytes is at most [`MAX_WHOLE_SEGMENT_DECODED_BYTES`], and none
+    /// otherwise. A segment within the stored limit is fetched whole, so the
+    /// bytes have its data blocks.
     WhenSmall,
 }
 
@@ -327,7 +338,7 @@ fn publish_segment_sections(
                 .map(|entry| u64::from(entry.block.decoded_bytes))
                 .sum();
             segment_object_bytes(descriptor) <= MAX_WHOLE_SEGMENT_LOAD_BYTES
-                && decoded_bytes <= MAX_WHOLE_SEGMENT_LOAD_BYTES
+                && decoded_bytes <= MAX_WHOLE_SEGMENT_DECODED_BYTES
         };
         if data_blocks == DataBlocks::All || small() {
             for entry in entries.iter() {
