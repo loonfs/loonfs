@@ -13,11 +13,11 @@
 //!   the current manifest still use.
 //! - LoonFS inserts each segment that a fold or a compaction writes into the
 //!   cache after the segment's PUT succeeds, and before the manifest that
-//!   lists the segment is published. These are the blocks that the first
-//!   fetch of the segment would insert: the index and filter blocks, and the
-//!   data blocks of a segment of 256 KiB or less. The first read after a
-//!   fold or a compaction then finds those blocks in the cache instead of
-//!   reading them from object storage.
+//!   lists the segment is published. A compaction inserts the index and
+//!   filter blocks, which every lookup in the segment reads, and a fold also
+//!   inserts every data block, as `insert_written_segment` describes. The
+//!   first read after a fold or a compaction then finds those blocks in the
+//!   cache instead of reading them from object storage.
 //!
 //! A runtime can read blocks through the `loonfs` crate's implementation of
 //! [`SegmentBlockCache`] instead, which also writes every block that it

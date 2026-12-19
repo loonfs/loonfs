@@ -1,7 +1,8 @@
 //! The data blocks that a read fetches: a lookup fetches the one block that
 //! has its key, a bounded scan fetches the blocks of its key range, and each
 //! read inserts every block that it fetches into the block cache, so a later
-//! read through another view sends no GET.
+//! read through another view sends no GET. A filter or index load fetches
+//! those sections alone, whatever the segment's size.
 
 use super::bounded_pages::rows;
 use super::*;
@@ -154,6 +155,125 @@ async fn a_lookup_fetches_exactly_the_block_that_has_its_key() {
             );
         }
     }
+}
+
+/// Returns `count` binding rows at the even positions from 0 whose long names
+/// repeat one letter, so a segment of the rows decodes to many times its
+/// stored size.
+fn compressible_rows(count: usize) -> Vec<MetadataRow> {
+    rows(0, 2 * count, 1)
+        .into_iter()
+        .enumerate()
+        .filter(|(position, _)| position % 2 == 0)
+        .map(|(position, row)| compressible_row(row, position))
+        .collect()
+}
+
+/// Returns `row` with a long name for `position` that repeats one letter.
+fn compressible_row(mut row: MetadataRow, position: usize) -> MetadataRow {
+    let MetadataRow::DirentryBinding(binding) = &mut row else {
+        panic!("a binding row")
+    };
+    let name = format!("file-{position:06}-{}", "x".repeat(200));
+    binding.name_key = NameKey::parse(&name).expect("name");
+    binding.state = loonfs_types::format::manifest::DirentryBindingState::Bound {
+        display_name: loonfs_types::DisplayName::parse(&name).expect("display name"),
+        revision: Some(crate::test_support::revision_summary()),
+    };
+    row
+}
+
+/// Checks that a cold lookup in a segment of less than 256 KiB stored, which
+/// decodes to many times that size, fetches the segment's filter and index in
+/// one ranged GET and leaves none of its data blocks in the block cache or
+/// the memo when the filter rejects the key. A lookup whose key the filter
+/// admits then fetches the one data block that has the key.
+#[tokio::test]
+async fn a_lookup_in_a_small_segment_fetches_its_filter_and_index_and_one_block() {
+    let temp = tempdir().expect("tempdir");
+    let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
+    let expected = compressible_rows(4_000);
+    let (descriptor, index) =
+        segment_with_block_target(&store, &expected, DEFAULT_TARGET_BLOCK_BYTES.get()).await;
+    let object_bytes = index_block_load::segment_object_bytes(&descriptor);
+    let decoded_bytes: u64 = index
+        .iter()
+        .map(|entry| u64::from(entry.block.decoded_bytes))
+        .sum();
+    assert!(object_bytes <= 256 * 1024, "{object_bytes} stored");
+    assert!(
+        decoded_bytes > 8 * object_bytes,
+        "{decoded_bytes} decoded, {object_bytes} stored"
+    );
+    assert!(descriptor.filter_inline.is_none(), "a filter in the object");
+    let object_key = metadata_segment_object_key(&descriptor);
+    let lookup = |row: &MetadataRow| {
+        (
+            row.row_key_for_family(FAMILY),
+            row.filter_key_for_family(FAMILY),
+        )
+    };
+    let cache = MetadataSegmentCache::unshared(usize::MAX);
+    let view = scan::VerifiedMetadataSegments::from_runs(
+        &store,
+        &cache,
+        one_segment_runs(descriptor.clone()),
+    );
+    // The fixture's names are fixed, so this filter rejects this key in
+    // every run.
+    let absent = compressible_row(rows(1, 1, 1).remove(0), 2_001);
+    let (key, probe) = lookup(&absent);
+    store.reset();
+    let found = view
+        .find_row(FAMILY, &key, &probe, scan::BlocksPerRefill::One)
+        .await
+        .expect("look up an absent key");
+    assert_eq!(found, None);
+    assert_eq!(
+        store.take_gets(),
+        vec![(
+            object_key.clone(),
+            Some((descriptor.filter_block.offset, object_bytes))
+        )],
+        "one GET of the filter and the index"
+    );
+    // A filter load through another cache fetches the sections again and
+    // records them in the memo.
+    let memo = SessionBlockMemo::default();
+    let fresh_cache = MetadataSegmentCache::unshared(usize::MAX);
+    index_block_load::load_segment_filter(&store, Some(&fresh_cache), &memo, &descriptor)
+        .await
+        .expect("filter");
+    assert_eq!(store.take_gets().len(), 1);
+    for entry in index.iter() {
+        let data_key = index_block_load::segment_block_cache_key(
+            &descriptor,
+            SegmentBlockKind::Data,
+            entry.block.offset,
+        );
+        assert!(cache.get(&data_key).is_none(), "{data_key:?} is cached");
+        assert!(memo.get(&data_key).is_none(), "{data_key:?} is memoized");
+    }
+
+    let block = index.len() / 2;
+    let present = first_row_of_block(&expected, &index, block);
+    let (key, probe) = lookup(present);
+    let view = scan::VerifiedMetadataSegments::from_runs(
+        &store,
+        &cache,
+        one_segment_runs(descriptor.clone()),
+    );
+    store.reset();
+    let found = view
+        .find_row(FAMILY, &key, &probe, scan::BlocksPerRefill::One)
+        .await
+        .expect("look up a present key");
+    assert_eq!(found.as_ref(), Some(present));
+    assert_eq!(
+        store.take_gets(),
+        vec![(object_key, Some(stored_range(&index, block..block + 1)))],
+        "one GET of the block that has the key"
+    );
 }
 
 /// Checks that a cold scan of a key range sends ranged GETs that cover the
@@ -606,17 +726,17 @@ async fn a_cold_listing_page_fetches_its_blocks_in_one_get() {
     }
 }
 
-/// Checks that a segment that a read fetches whole is checked against the
-/// checksum that its descriptor records, by a lookup's index load and by a
-/// compaction's, and that a wrong recorded checksum is corruption.
+/// Checks that a compaction input segment that a compaction fetches whole is
+/// checked against the checksum that its descriptor records, and that a wrong
+/// recorded checksum is corruption.
 #[tokio::test]
-async fn a_segment_read_whole_is_checked_against_its_descriptors_checksum() {
+async fn a_compaction_input_read_whole_is_checked_against_its_descriptors_checksum() {
     let temp = tempdir().expect("tempdir");
     let store = LocalFsStore::new(temp.path()).expect("store");
     let (descriptor, _) = segment_with_block_target(&store, &rows(0, 2, 1), 64 * 1024).await;
     assert!(
         index_block_load::segment_object_bytes(&descriptor) <= 256 * 1024,
-        "the fixture segment is small enough to fetch whole"
+        "the fixture segment is small enough for a compaction to fetch whole"
     );
     index_block_load::load_segment_index_for_compaction(&store, &descriptor)
         .await
@@ -624,15 +744,9 @@ async fn a_segment_read_whole_is_checked_against_its_descriptors_checksum() {
     let mut wrong = descriptor;
     wrong.checksum = loonfs_types::Checksum::crc64nvme(b"another segment");
     let object_key = metadata_segment_object_key(&wrong);
-    assert_matches!(
-        index_block_load::load_segment_index(&store, None, &SessionBlockMemo::default(), &wrong)
-            .await,
-        Err(ManifestLoadError::SegmentChecksumMismatch { object_key: key, .. })
-            if key == object_key
-    );
     let error = index_block_load::load_segment_index_for_compaction(&store, &wrong)
         .await
-        .expect_err("a compaction's whole read checks the checksum too");
+        .expect_err("a compaction's whole read checks the checksum");
     assert_matches!(
         &error,
         ManifestLoadError::SegmentChecksumMismatch { object_key: key, .. } if *key == object_key

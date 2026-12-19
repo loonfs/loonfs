@@ -592,11 +592,15 @@ async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
             "get main-fork Boundary",
             "get main-fork WalObject 00000000000000000005",
             // The read of the new fork through its fork point snapshot, and
-            // the three segments both forks inherited from main.
+            // the three segments both forks inherited from main (each
+            // segment's index, then a data block).
             "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
             "get main-rebase Snapshot",
             "get main-rebase MetadataManifest 00000000000000000001",
+            "get main MetadataSegment",
+            "get main MetadataSegment",
+            "get main MetadataSegment",
             "get main MetadataSegment",
             "get main MetadataSegment",
             "get main MetadataSegment",

@@ -97,8 +97,9 @@ impl Fixture {
 }
 
 /// Checks that after a fold, each snapshot creation on the writer's runtime
-/// costs 3 store requests, each read at a snapshot costs 3, and each
-/// deletion costs 2, whichever fold folded the tail.
+/// costs 3 store requests, each read at a snapshot costs 3 (5 for the first
+/// read after session folds), and each deletion costs 2, whichever fold
+/// folded the tail.
 ///
 /// A creation folds from the session's position and finds nothing to fold,
 /// so it writes the snapshot and then verifies it: it checks that the fold's
@@ -107,8 +108,11 @@ impl Fixture {
 /// so the first creation after an explicit fold costs the same.
 /// A read at a snapshot checks the writer position's manifest with one HEAD
 /// for a successor and a read of the manifest boundary, and loads the
-/// snapshot, and the segments of the
-/// snapshot's manifest are cached. A deletion loads the snapshot and deletes it.
+/// snapshot. The session's folds leave runs that the session compacts, and a
+/// compaction inserts no data block of its segments into the cache, so the
+/// first read after session folds also gets the data blocks of the two
+/// compacted segments that it reads. Every other block of the snapshot's
+/// manifest is cached. A deletion loads the snapshot and deletes it.
 #[tokio::test]
 async fn snapshot_calls_after_a_fold_cost_a_snapshot_record_and_its_verification() {
     for fold in [Fold::Session, Fold::Explicit] {
@@ -134,7 +138,11 @@ async fn snapshot_calls_after_a_fold_cost_a_snapshot_record_and_its_verification
             let view = reader.read_view_at_snapshot(snapshot).await;
             let stat = view.expect("view").stat(&format!("/doc-{index}")).await;
             stat.expect("stat");
-            fixture.assert_requests(&format!("{fold:?}: read at {index}"), 3);
+            let expected = match (fold, index) {
+                (Fold::Session, 0) => 5,
+                _ => 3,
+            };
+            fixture.assert_requests(&format!("{fold:?}: read at {index}"), expected);
         }
         for (index, snapshot) in snapshots.iter().enumerate() {
             fixture.recording.reset();

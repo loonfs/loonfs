@@ -120,10 +120,10 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
                 )
             })
             .collect();
-    // A segment of at most 256 KiB is fetched whole on its first read.
+    // Each segment has the many blocks that a lookup's read-ahead covers.
     assert!(
         data_ends.values().all(|end| *end > 256 * 1024),
-        "each segment is too large to fetch whole: {data_ends:?}"
+        "each segment is larger than 256 KiB: {data_ends:?}"
     );
 
     let recording = Arc::new(RecordingStore::metadata_segments(store));

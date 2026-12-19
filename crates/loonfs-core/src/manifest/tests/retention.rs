@@ -518,7 +518,7 @@ async fn commit_segment_with_index<S: ObjectStore + ?Sized>(
 }
 
 /// A namespace whose 128 commits are folded into one segment of commit rows,
-/// which is too large to be fetched whole. Each commit has a long message, so
+/// which is larger than 256 KiB stored. Each commit has a long message, so
 /// each data block of the segment contains 14 commit rows.
 struct LongCommitHistory {
     _temp_dir: tempfile::TempDir,

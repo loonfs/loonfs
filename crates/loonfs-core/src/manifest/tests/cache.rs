@@ -865,9 +865,10 @@ async fn point_lookups_skip_inline_filtered_runs_without_fetches() {
     );
     assert_eq!(
         store.count(OperationSelector::Read),
-        admitted_segments,
+        2 * admitted_segments,
         "inline filters reject the other runs without fetches, and each \
-         admitted small segment loads whole with a single ranged GET"
+         admitted segment costs a GET of its index and a GET of the block \
+         with the key"
     );
 
     // The same lookup against the same manifest with the inline copies
@@ -1571,11 +1572,13 @@ async fn current_segment_refs<S: ObjectStore + ?Sized>(
         .collect()
 }
 
-/// The number of blocks that inserting `descriptors` adds to a segment cache:
-/// each segment's index and filter blocks, and its data blocks, because the
-/// fixture's segments are small enough to fetch whole.
+/// The number of blocks that a compaction's insert of `descriptors` adds to
+/// `cache`: each segment's index and filter blocks and its extent filter.
+/// Checks that `cache` has none of the segments' data blocks, although each
+/// segment is small enough that a compaction reads it whole as an input.
 async fn written_segment_blocks<S: ObjectStore + ?Sized>(
     store: &S,
+    cache: &MetadataSegmentCache,
     descriptors: &[MetadataSegmentRef],
 ) -> usize {
     let mut blocks = 0;
@@ -1584,7 +1587,15 @@ async fn written_segment_blocks<S: ObjectStore + ?Sized>(
         let (index, _) = index_block_load::load_segment_index_for_compaction(store, descriptor)
             .await
             .expect("load the segment index");
-        blocks += 2 + index.len();
+        for entry in index.iter() {
+            let key = index_block_load::segment_block_cache_key(
+                descriptor,
+                SegmentBlockKind::Data,
+                entry.block.offset,
+            );
+            assert!(cache.get(&key).is_none(), "a data block of {key:?}");
+        }
+        blocks += 2 + usize::from(descriptor.extent_filter_block.is_some());
     }
     blocks
 }
@@ -1651,7 +1662,7 @@ async fn compactions_read_input_without_the_cache_and_insert_only_their_output()
     );
     assert_eq!(
         stats.inserts,
-        written_segment_blocks(&store, &output).await,
+        written_segment_blocks(&store, &cache, &output).await,
         "a compaction inserts its output's blocks and nothing else"
     );
 }

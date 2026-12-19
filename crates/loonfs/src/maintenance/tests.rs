@@ -625,8 +625,9 @@ async fn an_advance_that_moves_no_floor_checks_its_position_and_writes_nothing()
                     },
                     false,
                 ),
-                // The scan reads commit 2 from the commits segment, and
-                // commit 2 is later than the cutoff.
+                // The scan reads commit 2 from the commits segment (the
+                // segment's index, then its data block), and commit 2 is
+                // later than the cutoff.
                 (RetentionTarget::Cutoff { cutoff_at_ms: 0 }, true),
             ],
         ),
@@ -708,7 +709,7 @@ async fn an_advance_that_moves_no_floor_checks_its_position_and_writes_nothing()
                 .collect();
             let mut expected = vec!["next manifest", "boundary"];
             if reads_a_segment {
-                expected.push("segment");
+                expected.extend(["segment", "segment"]);
             }
             assert_eq!(
                 operations, expected,
@@ -1280,7 +1281,7 @@ const LARGE_FOLD_FILE: &str = "/large/f-02048.txt";
 /// Commits 8,192 new files under `/large`, whose bytes are their paths, in
 /// two commits, and folds them with one explicit fold. Checks that the fold's
 /// revisions segment, which a read of one of the files looks in, is larger
-/// than 256 KiB stored, the largest segment that LoonFS fetches whole.
+/// than 256 KiB stored.
 async fn write_a_large_batch_and_fold<S: ObjectStore + ?Sized>(
     store: &S,
     namespace: &crate::Namespace<Writable>,
@@ -1341,12 +1342,14 @@ async fn write_a_large_batch_and_fold<S: ObjectStore + ?Sized>(
     );
 }
 
-/// Checks that the first read after an explicit fold, again after bounded
-/// compaction units, and again after a fold whose segments are larger than a
-/// segment that LoonFS fetches whole, finds the segments that maintenance
-/// wrote in the runtime's segment cache and sends no segment GET.
+/// Checks that the first read after an explicit fold, and again after a fold
+/// whose segments are larger than 256 KiB, finds the blocks that the fold
+/// wrote in the runtime's segment cache and sends no segment GET. After
+/// bounded compaction units, which insert each new segment's index and filter
+/// and no data block, the read sends one GET for a data block of each of the
+/// three segments that it reads (bindings, revisions and layouts).
 #[tokio::test]
-async fn a_read_after_a_fold_or_a_compaction_unit_sends_no_segment_get() {
+async fn a_read_after_a_fold_sends_no_segment_get_and_after_a_compaction_only_data_gets() {
     use loonfs_objectstore::layout::{parse_object_key, DurableObjectFamily};
     use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
     use std::collections::HashMap;
@@ -1421,7 +1424,11 @@ async fn a_read_after_a_fold_or_a_compaction_unit_sends_no_segment_get() {
     let manifest = current_manifest_payload(store.as_ref(), &namespace_id).await;
     assert!(manifest.runs.iter().all(|run| run.tier == RunTier::Base));
     let gets = read_gets_by_key_class("/docs/second.txt").await;
-    assert_eq!(gets.get(&segment), None, "GETs after compaction: {gets:?}");
+    assert_eq!(
+        gets.get(&segment),
+        Some(&3),
+        "GETs after compaction: {gets:?}"
+    );
 
     write_a_large_batch_and_fold(store.as_ref(), &namespace, &maintenance, &namespace_id).await;
     let gets = read_gets_by_key_class(LARGE_FOLD_FILE).await;

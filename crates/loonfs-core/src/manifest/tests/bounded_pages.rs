@@ -582,10 +582,9 @@ async fn a_prefix_scan_through_a_small_block_cache_fetches_and_decodes_each_bloc
     );
 }
 
-/// Checks that a damaged data block fails only the reads that decode it. A
-/// read of a segment small enough to fetch whole decodes every block of the
-/// segment, so each read of it fails, and a ranged read fetches and decodes
-/// only the block that it asks for.
+/// Checks that a damaged data block fails only the reads that decode it, in a
+/// small segment and in a large one, because a read fetches and decodes only
+/// the blocks that it asks for.
 #[tokio::test]
 async fn a_damaged_block_fails_only_the_reads_that_decode_it() {
     for count in [16, 1024] {
@@ -611,10 +610,6 @@ async fn a_damaged_block_fails_only_the_reads_that_decode_it() {
         .write_manifest_segment(FAMILY, built)
         .await
         .expect("write segment");
-        assert_eq!(
-            index_block_load::segment_object_bytes(&descriptor) <= 256 * 1024,
-            count == 16
-        );
         let index = index_block_load::load_segment_index(
             &store,
             None,
@@ -650,15 +645,7 @@ async fn a_damaged_block_fails_only_the_reads_that_decode_it() {
                 scan::BlocksPerRefill::One,
             )
             .await;
-            let whole_object = count == 16;
-            // A whole-object read checks the segment's checksum before it
-            // decodes any block, so the damage fails every read of the object.
-            if whole_object {
-                assert!(matches!(
-                    loaded,
-                    Err(ManifestLoadError::SegmentChecksumMismatch { .. })
-                ));
-            } else if position == 2 {
+            if position == 2 {
                 assert!(matches!(
                     loaded,
                     Err(ManifestLoadError::SegmentCodec { .. })
@@ -667,16 +654,12 @@ async fn a_damaged_block_fails_only_the_reads_that_decode_it() {
                 let loaded = loaded.expect("intact requested block");
                 assert_eq!(loaded.rows().collect::<Vec<_>>(), vec![&expected[position]]);
             }
-            // A whole-object read publishes nothing when a block fails, so
-            // each read fetches the object again. A ranged read fetches the
-            // index once and then each block that it asks for.
+            // The reads fetch the index once and then each block that they
+            // ask for.
             assert_eq!(
                 store.count(OperationSelector::Read),
-                if whole_object {
-                    position + 1
-                } else {
-                    position + 2
-                }
+                position + 2,
+                "{count} rows"
             );
         }
     }

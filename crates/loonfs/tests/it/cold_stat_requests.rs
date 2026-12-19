@@ -1,9 +1,9 @@
 //! Pins the cold first-stat request shape: a fresh handle resolving a path
 //! over a manifest that carries several uncompacted delta runs must not pay a
 //! per-run filter fetch (the manifest's inline filter copies answer those),
-//! every metadata-segment object it does touch is small enough to load
-//! whole with a single ranged GET, and a file written in every run costs
-//! the segments of its newest runs, not of all of them.
+//! every metadata-segment object it does touch costs one GET of its index
+//! and one GET of the data block with the key, and a file written in every
+//! run costs the segments of its newest runs, not of all of them.
 //!
 //! This is the regression guard for the cold-stat latency cliff: the run
 //! count multiplying into filter-block round-trips on `DirentryBinds`
@@ -42,8 +42,8 @@ async fn publish_candidates(
 
 /// How many segments of `family` in `runs` have a key range that meets
 /// `prefix` and an inline filter that admits `probe`. A newest-first lookup
-/// that reaches such a segment before the run with its row pays one
-/// whole-segment GET for it.
+/// that reaches such a segment before the run with its row pays a GET of
+/// its index and a GET of a data block for it.
 fn segments_admitting(
     runs: &[&loonfs_types::format::manifest::MetadataRunRef],
     family: MetadataRowFamily,
@@ -233,6 +233,18 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
             )
         })
         .collect();
+    let index_offsets: std::collections::BTreeMap<String, u64> = manifest
+        .payload()
+        .runs
+        .iter()
+        .flat_map(|run| &run.segments)
+        .map(|descriptor| {
+            (
+                metadata_segment_object_key(descriptor),
+                descriptor.index_block.offset,
+            )
+        })
+        .collect();
     let segment_keys: BTreeSet<String> = manifest
         .payload()
         .runs
@@ -286,19 +298,34 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
             assert!(
                 !filter_offsets.contains(&(key.clone(), start.unwrap_or(0))),
                 "cold stat fetched a filter block from `{key}`: inline copies \
-                 and whole-object reads should answer every filter consultation"
-            );
-            assert_eq!(
-                start,
-                Some(0),
-                "small segments should load whole with one ranged GET, got a \
-                 partial read of `{key}` at {start:?}"
+                 should answer every filter consultation"
             );
         }
-        // The wave budget: a handful of control-plane reads plus one
-        // whole-object read per touched segment. The exact count is pinned
+        let touched: BTreeSet<&String> = segment_gets.iter().map(|(key, _)| key).collect();
+        for key in &touched {
+            let index_gets = segment_gets
+                .iter()
+                .filter(|(get_key, range)| {
+                    get_key == *key
+                        && range.map(|(start, _)| start) == index_offsets.get(*key).copied()
+                })
+                .count();
+            assert_eq!(
+                (
+                    index_gets,
+                    segment_gets
+                        .iter()
+                        .filter(|(get_key, _)| get_key == *key)
+                        .count()
+                ),
+                (1, 2),
+                "one GET of the index of `{key}` and one of a data block: {segment_gets:?}"
+            );
+        }
+        // The wave budget: a handful of control-plane reads plus an index
+        // read and a data read per touched segment. The exact count is pinned
         // loosely so genuine wave regressions (per-run filter sweeps, split
-        // filter/index/data fetches) trip it while block-size tuning does not.
+        // filter/index fetches) trip it while block-size tuning does not.
         assert!(
             gets.len() <= 16,
             "cold stat issued {} GETs; expected a bounded, near-flat set: {:?}",
@@ -310,9 +337,9 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
         inode_ids.push(entry.inode_id);
     }
 
-    // Each stat reads three segments: the first run's bindings for the parent
-    // directories, the newest run with a row of the file's binding, and the
-    // run with its newest revision. Each revision writes a summary row under
+    // Each stat reads three segments, with two GETs each: the first run's
+    // bindings for the parent directories, the newest run with a row of the
+    // file's binding, and the run with its newest revision. Each revision writes a summary row under
     // the file's binding, so the hot file's newest binding row is in the run
     // with its newest revision. The file's keys contain its inode ID, whose low bits
     // are random, so a newer run's inline filter can admit a key by a false
@@ -355,11 +382,16 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
         [
             (
                 "file-000000042.txt",
-                3 + false_positive_gets("file-000000042.txt", inode_ids[0], 42 % RUNS, 42 % RUNS)
+                2 * (3 + false_positive_gets(
+                    "file-000000042.txt",
+                    inode_ids[0],
+                    42 % RUNS,
+                    42 % RUNS
+                ))
             ),
             (
                 "hot.txt",
-                3 + false_positive_gets("hot.txt", inode_ids[1], RUNS - 1, RUNS - 1)
+                2 * (3 + false_positive_gets("hot.txt", inode_ids[1], RUNS - 1, RUNS - 1))
             ),
         ],
         "segment GETs of each cold stat, of {gets_per_stat:?} GETs in all"

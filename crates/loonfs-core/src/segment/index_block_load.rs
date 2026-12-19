@@ -138,15 +138,6 @@ pub fn decode_stored_block(
     }
 }
 
-/// Largest segment object fetched whole on first touch, in stored bytes.
-/// Below this, splitting the index and data reads into separate ranged GETs
-/// costs more round-trips than the whole object costs bytes. A lookup's one
-/// GET publishes every section to the memo and shared cache, and a
-/// compaction decodes the input's data blocks from the same bytes. Sized to
-/// catch delta-run segments (one or two data blocks) while leaving base
-/// segments on the per-section path.
-const MAX_WHOLE_SEGMENT_LOAD_BYTES: u64 = 256 * 1024;
-
 /// A segment object's total stored length: the index block is the last
 /// section, so it ends the object.
 pub(crate) fn segment_object_bytes(descriptor: &MetadataSegmentRef) -> u64 {
@@ -162,7 +153,6 @@ async fn load_and_publish_segment_sections<S: ObjectStore + ?Sized>(
 ) -> Result<LoadedSegmentBlock, ManifestLoadError> {
     let object_key = metadata_segment_object_key(descriptor);
     let object_bytes = segment_object_bytes(descriptor);
-    let whole_object = object_bytes <= MAX_WHOLE_SEGMENT_LOAD_BYTES;
     let fetch_offset = match want {
         SegmentBlockKind::Data | SegmentBlockKind::ExtentFilter | SegmentBlockKind::Manifest => {
             return Err(segment_codec_error(
@@ -170,7 +160,6 @@ async fn load_and_publish_segment_sections<S: ObjectStore + ?Sized>(
                 "segment section fetch supports only filter and index blocks",
             ));
         }
-        _ if whole_object => 0,
         SegmentBlockKind::Filter => descriptor.filter_block.offset,
         SegmentBlockKind::Index => descriptor.index_block.offset,
     };
@@ -183,17 +172,8 @@ async fn load_and_publish_segment_sections<S: ObjectStore + ?Sized>(
         )
         .await?,
     );
-    if whole_object {
-        verify_whole_segment(descriptor, &object_key, &bytes)?;
-    }
-    let (index_block, filter_block) = publish_segment_sections(
-        segment_cache,
-        memo,
-        descriptor,
-        &bytes,
-        fetch_offset,
-        whole_object,
-    )?;
+    let (index_block, filter_block) =
+        publish_segment_sections(segment_cache, memo, descriptor, &bytes, fetch_offset, false)?;
     let wanted = match want {
         SegmentBlockKind::Filter => filter_block,
         _ => index_block,
@@ -224,24 +204,18 @@ pub(crate) enum SegmentWriter {
 ///
 /// A fold inserts every block of its segments. A compaction inserts each
 /// segment's index and filter blocks, and its extent filter when it has one,
-/// and it inserts the segment's data blocks only when the segment is small
-/// enough to fetch whole. The writer that just folded is the
-/// process most likely to read the folded rows next. No read asked for the
-/// rows that a compaction rewrites, so a compaction inserts only the blocks
-/// that the first fetch of the segment would insert. Each inserted block is
-/// charged to the cache's budget and evicted like any other block.
+/// and no data block. The writer that just folded is the process most likely
+/// to read the folded rows next. No read asked for the rows that a compaction
+/// rewrites, so a compaction inserts only the blocks that a lookup in the
+/// segment reads first. Each inserted block is charged to the cache's budget
+/// and evicted like any other block.
 pub(super) fn insert_written_segment(
     segment_cache: &MetadataSegmentCache,
     descriptor: &MetadataSegmentRef,
     bytes: &Bytes,
     writer: SegmentWriter,
 ) -> Result<(), ManifestLoadError> {
-    let data_blocks = match writer {
-        SegmentWriter::Fold => true,
-        SegmentWriter::Compaction => {
-            segment_object_bytes(descriptor) <= MAX_WHOLE_SEGMENT_LOAD_BYTES
-        }
-    };
+    let data_blocks = writer == SegmentWriter::Fold;
     publish_segment_sections(Some(segment_cache), None, descriptor, bytes, 0, data_blocks)?;
     if let Some(handle) = descriptor.extent_filter_block {
         let object_key = metadata_segment_object_key(descriptor);
@@ -423,10 +397,17 @@ pub(crate) async fn load_segment_index<S: ObjectStore + ?Sized>(
     block.into_index(&metadata_segment_object_key(descriptor))
 }
 
+/// Largest compaction input segment that a compaction fetches whole, in
+/// stored bytes. Below this size, a separate GET for the index and another
+/// for the data blocks cost more in round trips than the whole object costs
+/// in bytes. The size covers the segments of delta runs (one or two data
+/// blocks) and leaves the segments of base runs to the per-section reads.
+const MAX_WHOLE_COMPACTION_INPUT_BYTES: u64 = 256 * 1024;
+
 /// Loads the index of a compaction input segment, without the memo or the
 /// block cache.
 ///
-/// A segment object of at most [`MAX_WHOLE_SEGMENT_LOAD_BYTES`] is fetched
+/// A segment object of at most [`MAX_WHOLE_COMPACTION_INPUT_BYTES`] is fetched
 /// whole in one GET and returned with the index, so the compaction decodes
 /// the segment's data blocks from the same bytes. A larger segment fetches
 /// its index section alone and returns `None` for the object. Either way no
@@ -439,7 +420,7 @@ pub(crate) async fn load_segment_index_for_compaction<S: ObjectStore + ?Sized>(
     let handle = descriptor.index_block;
     let object_key = metadata_segment_object_key(descriptor);
     let object_bytes = segment_object_bytes(descriptor);
-    let whole_object = object_bytes <= MAX_WHOLE_SEGMENT_LOAD_BYTES;
+    let whole_object = object_bytes <= MAX_WHOLE_COMPACTION_INPUT_BYTES;
     let fetch_offset = if whole_object { 0 } else { handle.offset };
     let bytes = Bytes::from(
         load_section_bytes(
@@ -463,10 +444,9 @@ pub(crate) async fn load_segment_index_for_compaction<S: ObjectStore + ?Sized>(
 
 /// Loads a segment's bloom filter block: the cheap pre-index check a lookup
 /// consults to skip the segment entirely. A copy inlined in the manifest
-/// descriptor returns without any object fetch; otherwise one ranged GET
-/// covers the filter together with the adjacent index block (and the whole
-/// object when it is small), so an admitted lookup does not pay a second
-/// round-trip for the index.
+/// descriptor returns without any object fetch. Otherwise one ranged GET
+/// covers the filter together with the adjacent index block, so an admitted
+/// lookup doesn't pay a second round trip for the index.
 pub(crate) async fn load_segment_filter<S: ObjectStore + ?Sized>(
     store: &S,
     segment_cache: Option<&MetadataSegmentCache>,

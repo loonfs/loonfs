@@ -50,7 +50,7 @@ impl SessionBlockMemo {
         }
     }
 
-    pub(super) fn get(
+    pub(crate) fn get(
         &self,
         cache_key: &MetadataSegmentCacheKey,
     ) -> Option<DecodedMetadataSegmentBlock> {

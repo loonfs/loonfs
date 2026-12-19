@@ -218,7 +218,8 @@ async fn cold_read_layout_fetches(
 /// run stores a copy of the file's bytes up to that fold. Twenty lines of
 /// 100 bytes that don't compress are folded one at a time. Before the
 /// compaction the read fetches the layout segments of more than one of those
-/// runs, and at most one for each run. The read sends no content request and
+/// runs, with at most two GETs for each run (the segment's index, then the
+/// data block with the file's row). The read sends no content request and
 /// fetches no segment of another family than the layouts family and the two
 /// that resolve the path.
 #[tokio::test]
@@ -270,7 +271,7 @@ async fn a_cold_read_of_a_file_folded_many_times_fetches_fewer_layout_segments_a
     let (fetches, fetched_bytes) =
         cold_read_layout_fetches(&memory, &namespace_id, &expected).await;
     assert!(
-        fetches > 1 && fetches <= layout_runs,
+        fetches > 2 && fetches <= 2 * layout_runs,
         "{fetches} of {layout_runs}"
     );
 
@@ -290,7 +291,7 @@ async fn a_cold_read_of_a_file_folded_many_times_fetches_fewer_layout_segments_a
     let (compacted_runs, _) = layout_runs_and_families(&memory, &namespace_id).await;
     let (compacted_fetches, compacted_bytes) =
         cold_read_layout_fetches(&memory, &namespace_id, &expected).await;
-    assert!(compacted_fetches <= compacted_runs);
+    assert!(compacted_fetches <= 2 * compacted_runs);
     assert!(
         compacted_fetches < fetches,
         "{compacted_fetches} < {fetches}"

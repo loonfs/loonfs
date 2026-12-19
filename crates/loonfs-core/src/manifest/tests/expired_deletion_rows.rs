@@ -1184,8 +1184,8 @@ async fn a_compaction_whose_kept_inode_walk_reaches_its_limit_skips_hidden_row_r
 /// a unit would fetch a block again for each directory whose rows the block
 /// contains, so each base compaction unit over this chain of 1,000
 /// directories would send about 1,000 GETs to the slot index. With the cache,
-/// a unit reads each segment of the slot index once for its walk, and a unit
-/// of the `bindings` group reads each segment once more as its input.
+/// a unit reads each block of the slot index once for its walk, and a unit
+/// of the `bindings` group reads each segment once more, whole, as its input.
 #[tokio::test]
 async fn a_compaction_unit_reads_each_slot_index_segment_at_most_twice() {
     let temp = tempdir().expect("tempdir");
@@ -1205,10 +1205,18 @@ async fn a_compaction_unit_reads_each_slot_index_segment_at_most_twice() {
             .load_current_manifest()
             .await
             .expect("load the current manifest");
-        let slot_index = segment_keys(
-            &runs_newest_first(current.payload()),
-            ApiMetadataRowFamily::DirentryBindings,
-        );
+        let slot_index: BTreeMap<String, u64> = runs_newest_first(current.payload())
+            .iter()
+            .flat_map(|run| &run.segments)
+            .filter(|segments| segments.family == ApiMetadataRowFamily::DirentryBindings)
+            .flat_map(|segments| &segments.segments)
+            .map(|descriptor| {
+                (
+                    metadata_segment_object_key(descriptor),
+                    index_block_load::segment_object_bytes(descriptor),
+                )
+            })
+            .collect();
         let mut fixture =
             crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
         fixture = crate::test_support::NamespaceFixture::writer(
@@ -1224,17 +1232,31 @@ async fn a_compaction_unit_reads_each_slot_index_segment_at_most_twice() {
             .compact_from_current()
             .await
             .expect("run a compaction unit");
-        let slot_index_reads = reads_of(&store.take_gets(), &slot_index);
+        let gets = store.take_gets();
+        let slot_index_reads = reads_of(&gets, &slot_index.keys().cloned().collect());
         match outcome {
             CompactionUnitOutcome::Published { .. } => {}
             CompactionUnitOutcome::NotNeeded => break,
             other => panic!("no other publisher runs in this test, got {other:?}"),
         }
-        assert!(
-            slot_index_reads <= 2 * slot_index.len(),
-            "a unit read the slot index's {} segments {slot_index_reads} times",
-            slot_index.len()
-        );
+        for (key, object_bytes) in &slot_index {
+            let whole = Some((0, *object_bytes));
+            let ranges: Vec<_> = gets.iter().filter(|(get, _)| get == key).collect();
+            assert!(
+                ranges.iter().filter(|(_, range)| *range == whole).count() <= 1,
+                "a unit read `{key}` whole more than once: {ranges:?}"
+            );
+            let mut parts: Vec<_> = ranges
+                .iter()
+                .filter_map(|(_, range)| *range)
+                .filter(|range| Some(*range) != whole)
+                .collect();
+            parts.sort_unstable();
+            assert!(
+                parts.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+                "a unit read a block of `{key}` twice: {parts:?}"
+            );
+        }
         walked_units += usize::from(slot_index_reads > 0);
     }
     assert!(walked_units > 0, "a base compaction unit walks the tree");
@@ -1343,8 +1365,8 @@ fn reads_of(gets: &[loonfs_test_support::stores::RecordedGet], keys: &BTreeSet<S
     gets.iter().filter(|(key, _)| keys.contains(key)).count()
 }
 
-/// Checks that a capped filter still removes hidden rows and walks each
-/// small slot-index segment once.
+/// Checks that a capped filter still removes hidden rows and reads the index
+/// and the data block of each small slot-index segment once.
 #[tokio::test]
 async fn a_kept_inode_filter_over_its_byte_limit_still_removes_hidden_rows() {
     let temp = tempdir().expect("tempdir");
@@ -1440,8 +1462,8 @@ async fn a_kept_inode_filter_over_its_byte_limit_still_removes_hidden_rows() {
         assert_eq!(hidden_rows, 0, "{inode_rows:?}: the hidden revision goes");
         assert_eq!(
             walk_reads,
-            walked.len(),
-            "{inode_rows:?}: the walk reads each small segment once, whole"
+            2 * walked.len(),
+            "{inode_rows:?}: the walk reads the index and the data block of each small segment once"
         );
     }
 }

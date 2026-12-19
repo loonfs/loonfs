@@ -113,8 +113,8 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
         .await
         .expect("fold the later directory");
     // Each segment's data blocks end where its filter and index blocks
-    // start. A segment of at most 256 KiB is fetched whole on its first
-    // read, so the test checks the larger ones.
+    // start. The test checks the segments larger than 256 KiB, which have
+    // the many blocks that a lookup's read-ahead covers.
     let large_segments: Vec<_> = loonfs_core::test_support::namespace_store(&store, &fork)
         .load_current_manifest()
         .await
@@ -147,7 +147,7 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
             MetadataRowFamily::Inodes,
             MetadataRowFamily::DirentryBindingsByChild
         ]),
-        "each family has a segment too large to fetch whole: {large_segments:?}"
+        "each family has a segment larger than 256 KiB: {large_segments:?}"
     );
     let data_ends: BTreeMap<String, u64> = large_segments
         .into_iter()

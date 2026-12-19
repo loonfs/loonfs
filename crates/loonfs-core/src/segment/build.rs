@@ -483,8 +483,8 @@ mod tests {
     }
 
     /// Returns a segment of 20,000 inode rows, each with a commit ID of its
-    /// own, so the rows compress poorly and the segment is larger than a
-    /// segment that LoonFS fetches whole.
+    /// own, so the rows compress poorly and the segment is larger than
+    /// 256 KiB stored.
     fn large_inode_segment(namespace_id: &NamespaceId) -> (MetadataSegmentRef, Bytes) {
         let family = MetadataRowFamily::Inodes;
         let mut builder = SegmentBlocksBuilder::default();
@@ -621,10 +621,10 @@ mod tests {
         }
     }
 
-    /// Checks that a fold inserts every block of a segment larger than a
-    /// segment that LoonFS fetches whole, that a compaction inserts only the
-    /// segment's index and filter blocks, and that a fold's data blocks are
-    /// charged to the cache's budget and evicted like any other block.
+    /// Checks that a fold inserts every block of a segment larger than
+    /// 256 KiB stored, that a compaction inserts only the segment's index and
+    /// filter blocks, and that a fold's data blocks are charged to the
+    /// cache's budget and evicted like any other block.
     #[tokio::test]
     async fn a_fold_inserts_every_block_of_a_large_segment_and_a_compaction_none_of_its_data() {
         let namespace_id = NamespaceId::parse("written-blocks").expect("namespace id");

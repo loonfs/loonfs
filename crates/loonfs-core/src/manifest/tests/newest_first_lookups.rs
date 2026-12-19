@@ -587,8 +587,10 @@ async fn cold_lookup_gets(
 }
 
 /// Checks that a lookup whose newest admitted run is a filter false
-/// positive returns the older run's row, at the cost of one more GET (and
-/// round trip) than a lookup that no newer filter admits.
+/// positive returns the older run's row, at the cost of two more GETs (and
+/// round trips) than a lookup that no newer filter admits: the index of the
+/// segment that the filter admits, and the data block that the index points
+/// to.
 #[tokio::test]
 async fn a_false_positive_in_a_newer_run_falls_through_to_the_run_with_the_row() {
     let (fixture, keys) = fixture_with_false_positive_keys().await;
@@ -623,8 +625,9 @@ async fn a_false_positive_in_a_newer_run_falls_through_to_the_run_with_the_row()
     let false_positive = cold_lookup_gets(&fixture, &keys.binding, keys.revision).await;
     assert_eq!(
         false_positive,
-        plain.map(|gets| gets + 1),
-        "a false positive costs the GET of the small delta segment it admits"
+        plain.map(|gets| gets + 2),
+        "a false positive costs the GETs of the index and a data block of the \
+         small delta segment it admits"
     );
 }
 
@@ -788,11 +791,12 @@ async fn a_lookup_of_a_key_in_many_runs_reads_only_the_newest_run() {
     assert_eq!(
         measured,
         [
-            (HotLookup::Revision, 1, 2),
-            (HotLookup::Binding, 1, 2),
-            (HotLookup::Attributes, 1, 2),
+            (HotLookup::Revision, 2, 2),
+            (HotLookup::Binding, 2, 2),
+            (HotLookup::Attributes, 2, 2),
         ],
         "(lookup, cold segment GETs, warm decoded blocks) for a key in {HOT_KEY_RUNS} runs: \
-         a lookup reads only the newest run, whose small segment loads whole with one GET"
+         a lookup reads only the newest run, with one GET of its segment's index and one of a \
+         data block"
     );
 }

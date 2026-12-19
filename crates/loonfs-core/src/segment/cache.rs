@@ -376,7 +376,7 @@ impl MetadataSegmentCache {
     }
 
     #[cfg(test)]
-    pub(super) fn get(&self, key: &MetadataSegmentCacheKey) -> Option<DecodedMetadataSegmentBlock> {
+    pub(crate) fn get(&self, key: &MetadataSegmentCacheKey) -> Option<DecodedMetadataSegmentBlock> {
         self.shared
             .entries(key.block_kind)
             .get(&(self.scope, key.clone()))

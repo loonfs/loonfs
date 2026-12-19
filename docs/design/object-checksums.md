@@ -43,7 +43,7 @@ A verification job could check every object that a namespace's references reach 
 A read that already fetches a whole object checks it against the recorded value, with no extra request:
 
 - A ranged GET that returns a complete object (from offset 0 to the object's length), whether an upload's whole object or a [span object](../specs/glossary.md#span-object), is checked against the extent's object checksum. This covers each object that a whole-file read fetches in full, and each object that a [ranged read](../specs/glossary.md#ranged-read) covers completely. An object that an extent takes only part of, such as a shared base extent of 100 bytes in a 130-byte object, isn't checked.
-- A segment small enough to fetch whole (up to 256 KiB) is checked against its descriptor's checksum, both when a lookup loads it and when a compaction reads it as an input.
+- A compaction input segment small enough for a compaction to fetch whole (up to 256 KiB) is checked against its descriptor's checksum.
 
 A mismatch is corruption, and the error identifies the object's key, so an operator knows which object to look at, rather than only which file failed its whole-file check.
 
@@ -53,7 +53,7 @@ When LoonFS assembles a new span object from a chain's existing extents (in a fo
 
 A ranged read inside one object isn't checked. The object checksum is a CRC of the whole object, and a CRC of the whole object can't check a slice taken from the middle of it. For example, a ranged read of bytes 110 to 120 of a chain whose layout lists a 30-byte span object that starts at chain offset 100 reads 10 bytes from the middle of that object, and the reader checks only the length of the response.
 
-A segment larger than 256 KiB is read in sections, and each section is already checked against the CRC32C in its block handle.
+A lookup reads a segment in sections, and so does a compaction for an input segment larger than 256 KiB. Each section is already checked against the CRC32C in its block handle.
 
 ## Costs
 

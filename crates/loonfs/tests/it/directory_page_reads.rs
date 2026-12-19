@@ -206,11 +206,13 @@ fn spread_tree(
 /// three levels deep) and 5,000 files spread over the deepest ones, so a
 /// page of 1,000 entries scans about 470 directories one after another. The tree is committed in
 /// path order in batches of 500 operations, each folded, and then compacted,
-/// so one `direntry_bindings` segment is too large to fetch whole and the page
+/// so one `direntry_bindings` segment is larger than 256 KiB and the page
 /// reads it in refills. If a refill stopped at the end of each directory's
 /// rows, the scan of the next directory would fetch the next block alone, so
 /// the page would send one GET for each block of that segment that it
-/// reads.
+/// reads. The reader stats `/deps` before the page, so the lookups that
+/// resolve the path have their blocks in the cache, and the page's GETs of
+/// data blocks are its scan's alone.
 #[tokio::test]
 async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
     use loonfs::publish::{CommitIntent, FilesystemOperation};
@@ -307,7 +309,7 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
             .collect();
     assert!(
         data_ends.values().any(|end| *end > 256 * 1024),
-        "a segment is too large to fetch whole: {data_ends:?}"
+        "a segment is larger than 256 KiB: {data_ends:?}"
     );
 
     let recording = Arc::new(RecordingStore::metadata_segments(store));
@@ -316,6 +318,12 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
         .build()
         .await
         .expect("fresh reader");
+    reader
+        .namespace(&namespace_id)
+        .stat("/deps")
+        .await
+        .expect("stat the listed directory");
+    recording.reset();
     let page = reader
         .namespace(&namespace_id)
         .list_with_options(
