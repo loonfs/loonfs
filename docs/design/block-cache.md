@@ -145,7 +145,7 @@ The check of each plan's targets doesn't load, because it reads a plan's inode i
 
 A new read of the rows of many inodes picks one of three mechanisms. A walk that reads the states of a known, sorted list of inodes one after another uses this load. A read whose lookups of many inodes can run concurrently, such as a stat of many files by inode ID or a page of a listing, uses the grouped lookups of `preload_inode_groups`, which run up to 16 lookups at once, each group in its own part of the inode ID range. A scan whose next keys are likely to be read next, such as a recursive listing's scan of each directory's children, uses the scan's read-ahead.
 
-For example, on the local store, a plan of 256 files spread among 32,000 directories sent 21 GETs of metadata segments, up to 3 GETs of data blocks at a time, and fetched 3.5 MB. With lookups that read ahead one after another, the same plan sent 28 GETs, one at a time, and fetched 3.2 MB. The cost is the bytes between joined blocks, which a GET fetches only to save a request. (The gap of 256 KiB is the constant `MAX_JOINED_READ_GAP_BYTES`, the 32 MiB is `MAX_KEY_LOAD_DECODED_BYTES`, and the 16,384 inodes are `MAX_INODES_PER_LOAD`.)
+For example, on the local store, a plan of 256 files spread among 32,000 directories sent 22 GETs of metadata segments, up to 3 GETs of data blocks at a time, and fetched 3.5 MB. Without loads, the same plan sent 50 GETs, one at a time, and fetched 0.5 MB. The cost is the bytes between joined blocks, which a GET fetches only to save a request. (The gap of 256 KiB is the constant `MAX_JOINED_READ_GAP_BYTES`, the 32 MiB is `MAX_KEY_LOAD_DECODED_BYTES`, and the 16,384 inodes are `MAX_INODES_PER_LOAD`.)
 
 ## Budgets and counters
 
