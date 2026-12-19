@@ -6,7 +6,9 @@
 use super::memory::PlanningMemory;
 #[cfg(doc)]
 use super::net_change::range_commits;
-use super::net_change::{fork_layout_extents, inode_change, Changed, InodeChange};
+use super::net_change::{
+    fork_layout_extents, inode_change, Changed, InodeChange, MERGE_LAYOUT_LOOKUPS,
+};
 use super::operations::{
     access_update, attributes_update, create_plan, delete_change, move_change, restore_change,
     revision_update, BindingChange, InodePlan, Skip,
@@ -90,7 +92,7 @@ pub(super) struct Classifier<'v, S: ObjectStore + ?Sized> {
     pub(super) layout_bytes: usize,
     /// The content references of the plans' operations whose layouts
     /// `layout_bytes` doesn't count yet, fewer than
-    /// [`STORE_READS_IN_FLIGHT`] between inodes (see [`Self::add_plan`]).
+    /// [`MERGE_LAYOUT_LOOKUPS`] between inodes (see [`Self::add_plan`]).
     pub(super) unsized_layouts: Vec<ContentRef>,
     /// The directories that the fork deleted or moved with no other
     /// conflict, which [`Self::check_subtrees`] checks after the inodes are
@@ -428,12 +430,9 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// temporary moves that ordering the operations can add, and the planner
     /// checks the ordered commit against the same bounds.
     ///
-    /// The layouts are looked up [`STORE_READS_IN_FLIGHT`] at a time, so the
-    /// bound counts an operation's layout once that many references wait
-    /// for one, or when classification ends, before anything orders the
-    /// plans or writes content. Between inodes, the bound leaves out the
-    /// layouts of at most that many operations less one, and the plans
-    /// don't hold those layouts.
+    /// The bound counts an operation's layout once [`MERGE_LAYOUT_LOOKUPS`]
+    /// references wait for one, or when classification ends, which is
+    /// before anything orders the plans or writes content.
     async fn add_plan(&mut self, plan: InodePlan) -> Result<()> {
         let operations = plan.operations();
         if operations.is_empty() {
@@ -446,7 +445,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
             self.unsized_layouts
                 .extend(operation.content_ref().cloned());
         }
-        if self.unsized_layouts.len() >= STORE_READS_IN_FLIGHT {
+        if self.unsized_layouts.len() >= MERGE_LAYOUT_LOOKUPS {
             self.add_layouts().await?;
         }
         self.memory.check_planned(self.planned_bytes)?;

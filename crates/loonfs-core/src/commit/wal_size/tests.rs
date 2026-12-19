@@ -522,3 +522,12 @@ fn a_merges_creates_plan_the_bytes_that_the_docs_state() {
     assert_eq!(merge_operation_bytes(&file, Some(1)), 5_455);
     assert_eq!(merge_operation_bytes(&directory, None), 1_844);
 }
+
+/// Checks the bounds of a layout that the running size bound of a merge
+/// leaves out between its checks, as `MERGE_LAYOUT_LOOKUPS` states them: 809
+/// bytes for a layout of one extent, and 557 for each further extent.
+#[test]
+fn a_layout_of_one_extent_bounds_809_bytes_and_each_further_extent_557() {
+    assert_eq!(layout_bytes(1), 809);
+    assert_eq!(layout_bytes(2) - layout_bytes(1), 557);
+}
