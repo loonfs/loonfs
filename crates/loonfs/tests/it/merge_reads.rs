@@ -1,17 +1,19 @@
 //! Store reads of a merge of many commits.
 
-use loonfs::publish::{CommitIntent, FilesystemOperation};
+use loonfs::publish::{CommitCandidate, CommitIntent, FilesystemOperation, InlineContent};
 use loonfs::test_support::writer;
 use loonfs::{
     CommitId, MaintenanceCancellation, MergeForkOptions, MetadataMaintenanceOutcome,
     SharedObjectStore,
 };
+use loonfs_core::test_support::STORE_READS_IN_FLIGHT;
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
+use loonfs_test_support::bytes::incompressible_bytes;
 use loonfs_test_support::ids::namespace_id;
-use loonfs_test_support::stores::RecordingStore;
+use loonfs_test_support::stores::{ConcurrencyWatchStore, KeyPredicate, RecordingStore};
 use loonfs_types::format::manifest::MetadataRowFamily;
-use loonfs_types::AbsolutePath;
+use loonfs_types::{AbsolutePath, ChecksumAlgorithm, ContentId, FileContent};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -183,4 +185,96 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
             data_gets.len()
         );
     }
+}
+
+/// Checks that a cold merge looks up the layouts of the files that it merges
+/// several at a time.
+///
+/// The fork creates 600 files of 2 KiB of bytes that don't compress, and a
+/// fold stores each file's bytes in its layout row's inline extent. The
+/// layout rows fill one segment of about 1.2 MB, ordered by content ID, which
+/// is random, so the files' layouts are in different blocks in no order. A
+/// merge that looked the layouts up one at a time would keep one GET of the
+/// segment in flight at once, and the lookups keep at most
+/// `STORE_READS_IN_FLIGHT` in flight.
+#[tokio::test]
+async fn a_cold_merge_looks_up_a_forks_layouts_several_at_a_time() {
+    const FILES: usize = 600;
+    let temporary = tempdir().expect("temporary directory");
+    let store: SharedObjectStore =
+        Arc::new(LocalFsStore::new(temporary.path()).expect("local store"));
+    let [source, fork] = ["layout-merge-source", "layout-merge-fork"].map(namespace_id);
+    let writer = writer(store.clone(), "layout-merge-writer").await;
+    writer.create_namespace(&source).await.expect("source");
+    writer.fork_namespace(&source, &fork).await.expect("fork");
+    let fork_writer = writer.open_namespace(&fork).await.expect("open the fork");
+    for batch in 0..FILES / 200 {
+        let values: Vec<_> = (0..200)
+            .map(|index| {
+                InlineContent::new(
+                    ContentId::generate(),
+                    incompressible_bytes((batch * 200 + index) as u64, 2048).into(),
+                    ChecksumAlgorithm::Crc64nvme,
+                )
+            })
+            .collect();
+        let operations = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| FilesystemOperation::PutFile {
+                path: AbsolutePath::parse(format!("/f-{batch}-{index:03}")).expect("path"),
+                content: FileContent::Ref(value.content_ref().clone()),
+                behavior: loonfs::DestinationBehavior::Replace,
+                expected_inode_id: None,
+                expected_revision_no: None,
+            })
+            .collect();
+        fork_writer
+            .commit_candidate(CommitCandidate::with_inline_content(
+                CommitIntent {
+                    commit_id: CommitId::parse(format!("files-{batch}")).expect("commit id"),
+                    actor_id: loonfs_test_support::test_actor(),
+                    subject: None,
+                    message: None,
+                    operations,
+                    preconditions: Vec::new(),
+                },
+                Vec::new(),
+                values,
+            ))
+            .await
+            .expect("commit the files");
+    }
+    fork_writer.fold_wal().await.expect("fold the files");
+    let layout_segments: Vec<_> = loonfs_core::test_support::namespace_store(&store, &fork)
+        .load_current_manifest()
+        .await
+        .expect("load manifest")
+        .payload()
+        .runs
+        .iter()
+        .flat_map(|run| &run.segments)
+        .filter(|segment| segment.family == MetadataRowFamily::ContentLayouts)
+        .map(metadata_segment_object_key)
+        .collect();
+    assert_eq!(layout_segments.len(), 1, "{layout_segments:?}");
+    let layouts = layout_segments[0].clone();
+
+    let watched = Arc::new(ConcurrencyWatchStore::new(
+        store,
+        KeyPredicate::exact(layouts),
+    ));
+    let merger = loonfs::test_support::writer(watched.clone(), "layout-merge-merger").await;
+    merger
+        .open_namespace(&source)
+        .await
+        .expect("open the source")
+        .merge_fork_with_options(&fork, &MergeForkOptions::default())
+        .await
+        .expect("merge");
+    let reads = watched.reads();
+    assert!(
+        (2..=STORE_READS_IN_FLIGHT).contains(&reads.peak_in_flight),
+        "{reads:?}"
+    );
 }
