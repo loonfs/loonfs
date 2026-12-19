@@ -61,6 +61,14 @@ struct SegmentInfo {
     first_phase: String,
     min_row_key: String,
     max_row_key: String,
+    /// The segment's index block handle, to decode it after the merge.
+    #[serde(skip)]
+    index_handle: loonfs_types::format::segment_blocks::BlockHandle,
+    /// Filled after the merge for segments the merge read: the object's
+    /// stored bytes, its data block count and their decoded bytes.
+    stored_bytes: Option<u64>,
+    data_blocks: Option<u64>,
+    decoded_data_bytes: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -119,6 +127,10 @@ impl Recorder {
                     first_phase: phase.clone(),
                     min_row_key: segment.min_row_key.chars().take(60).collect(),
                     max_row_key: segment.max_row_key.chars().take(60).collect(),
+                    index_handle: segment.index_block,
+                    stored_bytes: None,
+                    data_blocks: None,
+                    decoded_data_bytes: None,
                 });
             }
         }
@@ -396,6 +408,133 @@ async fn diag_writer(store: SharedObjectStore, segment_cache_mb: usize) -> loonf
         .with_actor(loonfs_types::ActorId::parse("test-actor").expect("actor"))
 }
 
+/// Fills the stored bytes, data block count and decoded data bytes of each
+/// segment in `read_keys`, from its index block.
+async fn describe_segments(
+    store: &SharedObjectStore,
+    segments: &mut BTreeMap<String, SegmentInfo>,
+    read_keys: &std::collections::BTreeSet<String>,
+) {
+    use loonfs_objectstore::ObjectStore as _;
+    for key in read_keys {
+        let Some(info) = segments.get_mut(key) else {
+            continue;
+        };
+        let Ok(Some(bytes)) = store.get(key, None).await else {
+            continue;
+        };
+        let handle = info.index_handle;
+        let start = handle.offset as usize;
+        let stored = &bytes[start..start + handle.stored_bytes as usize];
+        let Ok(entries) = loonfs_types::format::segment_blocks::decode_index_block(stored, &handle)
+        else {
+            continue;
+        };
+        info.stored_bytes = Some(bytes.len() as u64);
+        info.data_blocks = Some(entries.len() as u64);
+        info.decoded_data_bytes = Some(
+            entries
+                .iter()
+                .map(|entry| u64::from(entry.block.decoded_bytes))
+                .sum(),
+        );
+    }
+}
+
+/// Decodes every data block of the content_layouts segments that the merge
+/// read, and prints, per owner, the rows per data block, the decoded bytes
+/// per row, and the decoded bytes per row once each row's inline extent
+/// bytes are left out (measured by building a segment of the stripped rows).
+async fn layout_row_study(
+    store: &SharedObjectStore,
+    segments: &BTreeMap<String, SegmentInfo>,
+    read_keys: &std::collections::BTreeSet<String>,
+) {
+    use loonfs_objectstore::ObjectStore as _;
+    use loonfs_types::format::manifest::MetadataRow;
+    use loonfs_types::format::segment_blocks::{
+        decode_data_block, decode_index_block, SegmentBlocksBuilder,
+    };
+    // owner -> [segments, blocks, rows, decoded bytes, stripped decoded
+    // bytes, inline bytes, rows with inline, stored bytes, stripped blocks,
+    // stripped stored bytes]
+    let mut totals: BTreeMap<String, [u64; 10]> = BTreeMap::new();
+    for key in read_keys {
+        let Some(info) = segments.get(key) else {
+            continue;
+        };
+        if info.family != "ContentLayouts" {
+            continue;
+        }
+        let Ok(Some(bytes)) = store.get(key, None).await else {
+            continue;
+        };
+        let handle = info.index_handle;
+        let start = handle.offset as usize;
+        let Ok(entries) =
+            decode_index_block(&bytes[start..start + handle.stored_bytes as usize], &handle)
+        else {
+            continue;
+        };
+        let owner = if info.owner.ends_with("fork") { "fork" } else { "main" };
+        let total = totals.entry(owner.to_owned()).or_default();
+        total[0] += 1;
+        total[7] += bytes.len() as u64;
+        // The same rows without their inline bytes, in a segment built with
+        // the default block size.
+        let mut stripped = SegmentBlocksBuilder::default();
+        for entry in &entries {
+            let b = entry.block;
+            let stored = &bytes[b.offset as usize..b.offset as usize + b.stored_bytes as usize];
+            let Ok(block) = decode_data_block(stored, &b) else {
+                continue;
+            };
+            for (row_key, row) in block.row_keys.iter().zip(&block.rows) {
+                let mut row = row.clone();
+                if let MetadataRow::ContentLayout(record) = &mut row {
+                    if !record.inline_extent.is_empty() {
+                        total[5] += record.inline_extent.len() as u64;
+                        total[6] += 1;
+                    }
+                    record.inline_extent = bytes::Bytes::new();
+                }
+                stripped.push(row_key, row_key, &row).expect("push");
+            }
+            total[1] += 1;
+            total[2] += block.rows.len() as u64;
+            total[3] += u64::from(b.decoded_bytes);
+        }
+        total[4] += stripped.decoded_data_bytes() as u64;
+        let built = stripped.build().expect("build stripped");
+        let index_at = built.index.offset as usize;
+        let stripped_entries = decode_index_block(
+            &built.bytes[index_at..index_at + built.index.stored_bytes as usize],
+            &built.index,
+        )
+        .expect("stripped index");
+        total[8] += stripped_entries.len() as u64;
+        total[9] += stripped_entries
+            .iter()
+            .map(|entry| u64::from(entry.block.stored_bytes))
+            .sum::<u64>();
+    }
+    for (owner, t) in totals {
+        let [segs, blocks, rows, decoded, stripped, inline, inline_rows, stored, s_blocks, s_stored] = t;
+        eprintln!(
+            "DIAG layout rows {owner}: segments {segs} stored_bytes {stored} data_blocks {blocks} rows {rows} \
+             rows_per_block {:.1} decoded_bytes {decoded} decoded_per_row {:.0} \
+             stripped_bytes {stripped} stripped_per_row {:.1} inline_bytes {inline} rows_with_inline {inline_rows} \
+             stripped_blocks {s_blocks} stripped_rows_per_block {:.1} stripped_block_stored_bytes {s_stored} \
+             stripped_stored_per_block {:.0}",
+            rows as f64 / blocks.max(1) as f64,
+            decoded as f64 / rows.max(1) as f64,
+            stripped as f64 / rows.max(1) as f64,
+            rows as f64 / s_blocks.max(1) as f64,
+            s_stored as f64 / s_blocks.max(1) as f64,
+        );
+    }
+}
+
 async fn manifest_summary(store: &SharedObjectStore, namespace: &NamespaceId) -> String {
     let manifest = loonfs_core::test_support::namespace_store(store, namespace)
         .load_current_manifest()
@@ -549,8 +688,15 @@ async fn merge_read_attribution() {
         manifest_summary(&store, &fork).await
     );
 
-    let segments = recorder.segments.lock().unwrap().clone();
     let records = std::mem::take(&mut *recorder.records.lock().unwrap());
+    let read_keys: std::collections::BTreeSet<String> = records
+        .iter()
+        .filter(|r| r.op == "get" && r.key.contains("/segments/"))
+        .map(|r| r.key.clone())
+        .collect();
+    let mut segments = recorder.segments.lock().unwrap().clone();
+    describe_segments(&store, &mut segments, &read_keys).await;
+    layout_row_study(&store, &segments, &read_keys).await;
     let path = out_dir.join(format!("{label}.jsonl"));
     let mut output = std::io::BufWriter::new(std::fs::File::create(&path).expect("output"));
     for record in &records {
