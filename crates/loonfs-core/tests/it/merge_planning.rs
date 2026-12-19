@@ -3197,3 +3197,662 @@ async fn a_namespace_that_isnt_a_fork_of_main_is_refused() {
         }
     );
 }
+
+/// A store over the family's directory that records the metadata segment
+/// reads of one namespace's engine and the most GETs of data blocks in
+/// flight at once.
+type WatchedStore = loonfs_test_support::stores::InterceptStore<
+    loonfs_test_support::stores::RecordingStore<LocalFsStore>,
+    DataGetWatch,
+>;
+
+/// Counts the ranged GETs of segments' data blocks alone, without a filter
+/// or index block (so not the GET of a whole segment), as they enter and
+/// leave the store, and keeps the most in flight at once. Each counted GET yields
+/// once before it goes on, so GETs that one task polls together are all
+/// counted before the first of them finishes.
+#[derive(Debug)]
+struct DataGetWatch {
+    /// Where each segment's data blocks end, by the segment's object key.
+    data_ends: std::collections::BTreeMap<String, u64>,
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+/// Counts one data-block GET out when it finishes or is dropped.
+struct DataGetGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for DataGetGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl loonfs_test_support::stores::Interceptor for DataGetWatch {
+    type Guard = Option<DataGetGuard>;
+
+    async fn before(
+        &self,
+        context: &loonfs_test_support::stores::OperationContext<'_>,
+    ) -> (loonfs_test_support::stores::Intercept, Self::Guard) {
+        use loonfs_test_support::stores::{Intercept, OperationKind};
+        use std::sync::atomic::Ordering;
+        let data = match context.kind() {
+            OperationKind::Get { range: Some(range) } => self
+                .data_ends
+                .get(context.key())
+                .is_some_and(|data_end| range.end_exclusive <= *data_end),
+            _ => false,
+        };
+        if !data {
+            return (Intercept::Continue, None);
+        }
+        let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(current, Ordering::SeqCst);
+        let guard = DataGetGuard(std::sync::Arc::clone(&self.in_flight));
+        tokio::task::yield_now().await;
+        (Intercept::Continue, Some(guard))
+    }
+}
+
+/// Returns a family whose fork rewrote files spread over the inode ID range
+/// after both namespaces folded their rows, and where each segment's data
+/// blocks end, by the segment's object key. The files are created between
+/// commits of many directories, so their rows are spread over the blocks of
+/// each family.
+async fn scattered_family() -> (Family, std::collections::BTreeMap<String, u64>) {
+    use std::collections::BTreeMap;
+    const COMMITS: usize = 8;
+    const DIRECTORIES_PER_COMMIT: usize = 4_000;
+    const FILES_PER_COMMIT: usize = 32;
+
+    let family = Family::empty(None);
+    family.main().create().await.expect("create main");
+    let mut files = Vec::new();
+    for commit in 0..COMMITS {
+        let directories = (0..DIRECTORIES_PER_COMMIT)
+            .map(|index| create_directory(&format!("/c{commit}/d{index}")))
+            .collect();
+        family
+            .commit_all(&family.main, directories)
+            .await
+            .expect("create directories");
+        let paths: Vec<String> = (0..FILES_PER_COMMIT)
+            .map(|index| format!("/c{commit}/f{index}.txt"))
+            .collect();
+        family
+            .main()
+            .write_files_bytes(&paths, b"main")
+            .await
+            .expect("create files");
+        files.extend(paths);
+    }
+    family.main().folded_manifest().await.expect("fold main");
+    family.fork_main().await;
+    family
+        .fork()
+        .write_files_bytes(&files, b"fork")
+        .await
+        .expect("rewrite in the fork");
+    family
+        .fork()
+        .folded_manifest()
+        .await
+        .expect("fold the fork");
+
+    // Each segment's data blocks end where its filter and index blocks
+    // start.
+    let mut data_ends = BTreeMap::new();
+    for namespace_id in [&family.main, &family.fork] {
+        let manifest = loonfs_core::test_support::namespace_store(&family.store, namespace_id)
+            .load_current_manifest()
+            .await
+            .expect("load the manifest");
+        for segment in manifest.payload().runs.iter().flat_map(|run| &run.segments) {
+            data_ends.insert(
+                loonfs_objectstore::keys::metadata_segment_object_key(segment),
+                segment.index_block.offset.min(segment.filter_block.offset),
+            );
+        }
+    }
+    (family, data_ends)
+}
+
+/// Plans a merge of the family's fork on cold caches, with the main
+/// namespace's engine reading through `main_store` and the fork's through
+/// `fork_store`.
+async fn plan_through<S: loonfs_objectstore::ObjectStore + 'static>(
+    family: &Family,
+    main_store: &S,
+    fork_store: &S,
+) -> loonfs_core::Result<MergePlan> {
+    let engine = |store, namespace_id| {
+        NamespaceWriterEngine::writer(
+            namespace_store_with_segment_cache(store, namespace_id),
+            family.writer.writer_id.clone(),
+        )
+    };
+    engine(main_store, &family.main)
+        .plan_merge(
+            &read_context(&family.store, &family.main).await,
+            &engine(fork_store, &family.fork),
+            &read_context(&family.store, &family.fork).await,
+            &family.request("plan", None),
+            family.writer.now_ms,
+            family.allowance.clone(),
+        )
+        .await
+}
+
+/// Checks that a merge of files spread over the inode ID range, planned on
+/// cold caches, keeps several GETs of data blocks in flight while it
+/// classifies the inodes, fetches no segment byte twice for one engine, and
+/// sends no more GETs of data blocks than a plan whose lookups each read
+/// ahead when they run, which sends 22 (and 28 GETs of segments in all).
+#[tokio::test]
+async fn a_merge_loads_the_rows_of_its_inodes_together() {
+    use loonfs_test_support::stores::RecordingStore;
+    let (family, data_ends) = scattered_family().await;
+    let watched = || -> WatchedStore {
+        WatchedStore::with_interceptor(
+            RecordingStore::metadata_segments(
+                LocalFsStore::new(family._directory.path()).expect("store"),
+            ),
+            DataGetWatch {
+                data_ends: data_ends.clone(),
+                in_flight: std::sync::Arc::default(),
+                peak: std::sync::atomic::AtomicUsize::new(0),
+            },
+        )
+    };
+    let (main_store, fork_store) = (watched(), watched());
+    let plan = plan_through(&family, &main_store, &fork_store)
+        .await
+        .expect("plan");
+    plan.into_candidate().expect("no conflict");
+
+    let mut data_gets = 0;
+    for store in [&main_store, &fork_store] {
+        let peak = store
+            .interceptor()
+            .peak
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(peak > 1, "{peak} GETs of data blocks in flight at most");
+        let mut gets = store.inner().take_gets();
+        gets.sort();
+        for pair in gets.windows(2) {
+            let ((key, earlier), (next_key, later)) = (&pair[0], &pair[1]);
+            let (Some(earlier), Some(later)) = (earlier, later) else {
+                panic!("a whole-object read of {key}");
+            };
+            assert!(
+                key != next_key || earlier.1 <= later.0,
+                "{key} read twice: {earlier:?} and {later:?}"
+            );
+        }
+        data_gets += gets
+            .iter()
+            .filter(|(key, range)| {
+                let start = range.expect("a ranged read").0;
+                data_ends.get(key).is_some_and(|data_end| start < *data_end)
+            })
+            .count();
+    }
+    assert!(data_gets <= 22, "{data_gets} GETs of data blocks");
+}
+
+/// Plans a merge of the family's fork through a store for each engine that
+/// `wrap` builds from a store over the family's directory and the object keys
+/// of the namespaces' segments of binding rows, and returns the plan's result
+/// with the main and fork stores.
+async fn plan_with_binding_reads<S: loonfs_objectstore::ObjectStore + 'static>(
+    family: &Family,
+    wrap: impl Fn(LocalFsStore, std::collections::BTreeSet<String>) -> S,
+) -> (loonfs_core::Result<MergePlan>, S, S) {
+    use loonfs_types::format::manifest::MetadataRowFamily;
+
+    let mut binding_segments = std::collections::BTreeSet::new();
+    for namespace_id in [&family.main, &family.fork] {
+        let manifest = loonfs_core::test_support::namespace_store(&family.store, namespace_id)
+            .load_current_manifest()
+            .await
+            .expect("load the manifest");
+        binding_segments.extend(
+            manifest
+                .payload()
+                .runs
+                .iter()
+                .flat_map(|run| &run.segments)
+                .filter(|segment| segment.family == MetadataRowFamily::DirentryBindingsByChild)
+                .map(loonfs_objectstore::keys::metadata_segment_object_key),
+        );
+    }
+    assert!(
+        binding_segments.len() > 1,
+        "the namespaces have binding segments"
+    );
+    let store = || {
+        wrap(
+            LocalFsStore::new(family._directory.path()).expect("store"),
+            binding_segments.clone(),
+        )
+    };
+    let (main_store, fork_store) = (store(), store());
+    let engine = |store, namespace_id| {
+        NamespaceWriterEngine::writer(
+            namespace_store_with_segment_cache(store, namespace_id),
+            family.writer.writer_id.clone(),
+        )
+    };
+    let plan = engine(&main_store, &family.main)
+        .plan_merge(
+            &read_context(&family.store, &family.main).await,
+            &engine(&fork_store, &family.fork),
+            &read_context(&family.store, &family.fork).await,
+            &family.request("plan", None),
+            family.writer.now_ms,
+            family.allowance.clone(),
+        )
+        .await;
+    (plan, main_store, fork_store)
+}
+
+/// Returns the family of [`Family::new`] after the fork rewrote
+/// `/docs/a.txt` and created `/docs/new.txt`, with both namespaces' rows
+/// folded into segments.
+async fn folded_family_with_a_change() -> Family {
+    let family = Family::new().await;
+    family.main().folded_manifest().await.expect("fold main");
+    family
+        .fork()
+        .write_files_bytes(
+            &["/docs/a.txt".to_owned(), "/docs/new.txt".to_owned()],
+            b"fork",
+        )
+        .await
+        .expect("write in the fork");
+    family
+        .fork()
+        .folded_manifest()
+        .await
+        .expect("fold the fork");
+    family
+}
+
+/// Fails each GET of a segment of `keys` that's sent while another such GET
+/// is in flight with a transport error, and with `fail_alone`, each other
+/// such GET with a permission error, so a merge's error shows which kind of
+/// GET it came from. A merge's lookups run one after another, so only a
+/// load sends GETs together. Each GET yields once before it's decided, so
+/// GETs that one task polls together are all in flight when they're decided.
+#[derive(Debug)]
+struct FailTogether {
+    keys: std::collections::BTreeSet<String>,
+    fail_alone: bool,
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The GETs failed while another was in flight.
+    failures: std::sync::atomic::AtomicUsize,
+}
+
+impl FailTogether {
+    fn new(keys: std::collections::BTreeSet<String>, fail_alone: bool) -> Self {
+        Self {
+            keys,
+            fail_alone,
+            in_flight: std::sync::Arc::default(),
+            failures: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl loonfs_test_support::stores::Interceptor for FailTogether {
+    type Guard = Option<DataGetGuard>;
+
+    async fn before(
+        &self,
+        context: &loonfs_test_support::stores::OperationContext<'_>,
+    ) -> (loonfs_test_support::stores::Intercept, Self::Guard) {
+        use loonfs_test_support::stores::{Intercept, OperationKind};
+        use std::sync::atomic::Ordering;
+        if !(self.keys.contains(context.key())
+            && matches!(context.kind(), OperationKind::Get { .. }))
+        {
+            return (Intercept::Continue, None);
+        }
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = DataGetGuard(std::sync::Arc::clone(&self.in_flight));
+        tokio::task::yield_now().await;
+        if self.in_flight.load(Ordering::SeqCst) == 1 {
+            if !self.fail_alone {
+                return (Intercept::Continue, Some(guard));
+            }
+            let error = loonfs_objectstore::ObjectStoreError::PermissionDenied {
+                object_key: context.key().to_owned(),
+                message: "injected lookup read failure".to_owned(),
+            };
+            return (Intercept::FailBefore(error), Some(guard));
+        }
+        self.failures.fetch_add(1, Ordering::SeqCst);
+        let error =
+            loonfs_objectstore::ObjectStoreError::transport(context.key(), "injected read failure");
+        (Intercept::FailBefore(error), Some(guard))
+    }
+}
+
+/// Checks that failed GETs of segments that only a merge's load of its
+/// inodes' blocks sends don't change the merge's plan, because the lookups
+/// that follow read the segments themselves.
+#[tokio::test]
+async fn a_merge_plan_is_the_same_when_the_reads_of_its_load_fail() {
+    use loonfs_core::test_support::merge_commit_parts;
+    use loonfs_test_support::stores::InterceptStore;
+
+    let family = folded_family_with_a_change().await;
+    let (expected, _, _) = plan_with_binding_reads(&family, |store, _| store).await;
+    let (plan, main_store, fork_store) = plan_with_binding_reads(&family, |store, keys| {
+        InterceptStore::with_interceptor(store, FailTogether::new(keys, false))
+    })
+    .await;
+    let failures: usize = [&main_store, &fork_store]
+        .iter()
+        .map(|store| {
+            store
+                .interceptor()
+                .failures
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .sum();
+    assert!(failures > 0, "no read of a load failed");
+    let (plan, expected) = (plan.expect("plan"), expected.expect("plan"));
+    assert_eq!(plan.record(), expected.record());
+    assert_eq!(
+        merge_commit_parts(&plan.into_candidate().expect("no conflict")),
+        merge_commit_parts(&expected.into_candidate().expect("no conflict"))
+    );
+}
+
+/// Checks that when the reads of both a merge's load and its lookups fail,
+/// the merge returns the error of the lookup's read: the load's reads fail
+/// with a transport error, and the lookups' reads with a permission error.
+#[tokio::test]
+async fn a_merge_returns_the_error_of_a_lookups_failed_read() {
+    use loonfs_test_support::stores::InterceptStore;
+
+    let family = folded_family_with_a_change().await;
+    let (plan, main_store, fork_store) = plan_with_binding_reads(&family, |store, keys| {
+        InterceptStore::with_interceptor(store, FailTogether::new(keys, true))
+    })
+    .await;
+    let error = plan.expect_err("a lookup's read fails");
+    assert_eq!(error.code(), ErrorCode::StoragePermissionDenied, "{error}");
+    let load_failures: usize = [&main_store, &fork_store]
+        .iter()
+        .map(|store| {
+            store
+                .interceptor()
+                .failures
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .sum();
+    assert!(load_failures > 0, "no read of a load failed");
+}
+
+/// Fails each GET of a segment's data blocks alone (not of a whole segment,
+/// a filter, or an index) that's sent while another such GET is in flight,
+/// with a transport error, and keeps its range. Only a load sends such GETs
+/// together. With `fail_lookups`, it also fails each later GET of data
+/// blocks that overlaps a failed range with a permission error, as if the
+/// failed blocks couldn't be read at all, so a merge's error shows that it
+/// came from a lookup.
+#[derive(Debug)]
+struct FailFetch {
+    data_ends: std::collections::BTreeMap<String, u64>,
+    fail_lookups: bool,
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    failed: std::sync::Mutex<Vec<(String, u64, u64)>>,
+}
+
+impl FailFetch {
+    fn new(data_ends: std::collections::BTreeMap<String, u64>, fail_lookups: bool) -> Self {
+        Self {
+            data_ends,
+            fail_lookups,
+            in_flight: std::sync::Arc::default(),
+            failed: std::sync::Mutex::default(),
+        }
+    }
+
+    fn failed(&self) -> usize {
+        self.failed.lock().expect("failed ranges").len()
+    }
+}
+
+#[async_trait::async_trait]
+impl loonfs_test_support::stores::Interceptor for FailFetch {
+    type Guard = Option<DataGetGuard>;
+
+    async fn before(
+        &self,
+        context: &loonfs_test_support::stores::OperationContext<'_>,
+    ) -> (loonfs_test_support::stores::Intercept, Self::Guard) {
+        use loonfs_test_support::stores::{Intercept, OperationKind};
+        use std::sync::atomic::Ordering;
+        let key = context.key();
+        let range = match context.kind() {
+            OperationKind::Get { range: Some(range) }
+                if self
+                    .data_ends
+                    .get(key)
+                    .is_some_and(|data_end| range.end_exclusive <= *data_end) =>
+            {
+                (range.start_inclusive, range.end_exclusive)
+            }
+            _ => return (Intercept::Continue, None),
+        };
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = DataGetGuard(std::sync::Arc::clone(&self.in_flight));
+        tokio::task::yield_now().await;
+        let mut failed = self.failed.lock().expect("failed ranges");
+        if self.in_flight.load(Ordering::SeqCst) > 1 {
+            failed.push((key.to_owned(), range.0, range.1));
+            let error =
+                loonfs_objectstore::ObjectStoreError::transport(key, "injected load fetch failure");
+            return (Intercept::FailBefore(error), Some(guard));
+        }
+        let overlaps = failed.iter().any(|(failed_key, start, end)| {
+            failed_key == key && range.0 < *end && *start < range.1
+        });
+        if self.fail_lookups && overlaps {
+            let error = loonfs_objectstore::ObjectStoreError::PermissionDenied {
+                object_key: key.to_owned(),
+                message: "injected lookup read failure".to_owned(),
+            };
+            return (Intercept::FailBefore(error), Some(guard));
+        }
+        (Intercept::Continue, Some(guard))
+    }
+}
+
+/// Checks that when a load's GETs of data blocks fail while it fetches them,
+/// the merge plans what it plans without the failures, because its lookups
+/// fetch the blocks themselves, and that when a lookup can't read a block
+/// whose fetch failed, the merge returns the lookup's error.
+#[tokio::test]
+async fn a_failed_fetch_of_a_load_changes_nothing_unless_a_lookup_fails_too() {
+    use loonfs_core::test_support::merge_commit_parts;
+    use loonfs_test_support::stores::InterceptStore;
+
+    let (family, data_ends) = scattered_family().await;
+    let store = || LocalFsStore::new(family._directory.path()).expect("store");
+    let expected = plan_through(&family, &store(), &store())
+        .await
+        .expect("plan");
+    let failing = |fail_lookups| {
+        InterceptStore::with_interceptor(store(), FailFetch::new(data_ends.clone(), fail_lookups))
+    };
+
+    let (main_store, fork_store) = (failing(false), failing(false));
+    let plan = plan_through(&family, &main_store, &fork_store)
+        .await
+        .expect("plan");
+    let failed = main_store.interceptor().failed() + fork_store.interceptor().failed();
+    assert!(failed > 0, "no fetch of a load failed");
+    assert_eq!(plan.record(), expected.record());
+    assert_eq!(
+        merge_commit_parts(&plan.into_candidate().expect("no conflict")),
+        merge_commit_parts(&expected.into_candidate().expect("no conflict"))
+    );
+
+    let (main_store, fork_store) = (failing(true), failing(true));
+    let error = plan_through(&family, &main_store, &fork_store)
+        .await
+        .expect_err("a lookup's read fails");
+    assert_eq!(error.code(), ErrorCode::StoragePermissionDenied, "{error}");
+}
+
+/// Returns a family shaped like the lab's clean merge at a fifth of its
+/// size, and, by each segment's object key, whether the segment has child
+/// binding rows and where its data blocks end. `main` has 20,000 files, 100 to a directory, written 1,000 to a
+/// commit, which create their directories as they go, and folds after every
+/// 5,000 files, so each fold's segment of child binding rows is too large to
+/// fetch whole. The fork rewrites the first file of each even directory and
+/// creates a file in each odd one, in one commit that isn't folded.
+///
+/// A directory's binding row is next to its first file's, so the even
+/// directories' rows are in blocks that the rewritten files' rows load. The
+/// odd directories' rows are in blocks between those.
+async fn directories_family() -> (Family, std::collections::BTreeMap<String, (bool, u64)>) {
+    const FILES: usize = 20_000;
+    const PER_DIRECTORY: usize = 100;
+    const PER_FOLD: usize = 5_000;
+    let family = Family::empty(None);
+    family.main().create().await.expect("create main");
+    let path = |index: usize| {
+        format!(
+            "/d{:03}/f{:03}.txt",
+            index / PER_DIRECTORY,
+            index % PER_DIRECTORY
+        )
+    };
+    for start in (0..FILES).step_by(1_000) {
+        let paths: Vec<String> = (start..start + 1_000).map(path).collect();
+        family
+            .main()
+            .write_files_bytes(&paths, b"main")
+            .await
+            .expect("write files");
+        if (start + 1_000) % PER_FOLD == 0 {
+            family.main().folded_manifest().await.expect("fold main");
+        }
+    }
+    family.fork_main().await;
+    let changed: Vec<String> = (0..FILES / PER_DIRECTORY)
+        .map(|directory| {
+            if directory % 2 == 0 {
+                path(directory * PER_DIRECTORY)
+            } else {
+                format!("/d{directory:03}/new.txt")
+            }
+        })
+        .collect();
+    family
+        .fork()
+        .write_files_bytes(&changed, b"fork")
+        .await
+        .expect("write in the fork");
+    let mut data_ends = std::collections::BTreeMap::new();
+    for namespace_id in [&family.main, &family.fork] {
+        let manifest = loonfs_core::test_support::namespace_store(&family.store, namespace_id)
+            .load_current_manifest()
+            .await
+            .expect("load the manifest");
+        for segment in manifest.payload().runs.iter().flat_map(|run| &run.segments) {
+            data_ends.insert(
+                loonfs_objectstore::keys::metadata_segment_object_key(segment),
+                (
+                    segment.family
+                        == loonfs_types::format::manifest::MetadataRowFamily::DirentryBindingsByChild,
+                    segment.index_block.offset.min(segment.filter_block.offset),
+                ),
+            );
+        }
+    }
+    (family, data_ends)
+}
+
+/// Checks that a cold merge loads the rows of its inodes' ancestors with
+/// their own rows, so the lookups of the ancestors that the merge's state
+/// reads make find their blocks in the cache.
+///
+/// The merge reads the fork's 200 changed files and, on the way up, their
+/// 200 directories. A lookup of an odd directory's binding row would fetch
+/// the directory's block alone, because the blocks around it are cached, so
+/// without the ancestors' loads the merge sends 210 GETs of the child
+/// binding segments' data blocks (220 of data blocks in all), about 27 in
+/// each of them. A merge whose lookups each read ahead, with no loads, sends
+/// 16 (and 24 in all), and this merge sends 24 or 25, from its loads, and
+/// at most two in any segment. The count depends on the fixture, not on
+/// timing: the inode IDs are random, so the segments' sizes and filters
+/// differ between fixtures, and a filter that admits a key that its segment
+/// doesn't hold makes a load fetch a block there. So the test checks the
+/// GETs of each segment instead of the total. The engines have the
+/// runtime's default block cache of 256 MiB, so each load's limit is the 32
+/// MiB that it is in a runtime.
+#[tokio::test]
+async fn a_merge_loads_the_rows_of_its_inodes_ancestors_too() {
+    use loonfs_test_support::stores::RecordingStore;
+    const RUNTIME_SEGMENT_CACHE_BYTES: usize = 256 * 1024 * 1024;
+    let (family, data_ends) = directories_family().await;
+    let store = || {
+        RecordingStore::metadata_segments(
+            LocalFsStore::new(family._directory.path()).expect("store"),
+        )
+    };
+    let (main_store, fork_store) = (store(), store());
+    let engine = |store, namespace_id| {
+        NamespaceWriterEngine::writer(
+            loonfs_core::test_support::namespace_store_with_segment_cache_bytes(
+                store,
+                namespace_id,
+                RUNTIME_SEGMENT_CACHE_BYTES,
+            ),
+            family.writer.writer_id.clone(),
+        )
+    };
+    engine(&main_store, &family.main)
+        .plan_merge(
+            &read_context(&family.store, &family.main).await,
+            &engine(&fork_store, &family.fork),
+            &read_context(&family.store, &family.fork).await,
+            &family.request("plan", None),
+            family.writer.now_ms,
+            family.allowance.clone(),
+        )
+        .await
+        .expect("plan")
+        .into_candidate()
+        .expect("no conflict");
+    // The GETs of data blocks alone in each segment, by store, and whether
+    // the segment holds child bindings.
+    let mut data_gets: std::collections::BTreeMap<(usize, String), (bool, usize)> =
+        std::collections::BTreeMap::new();
+    for (side, store) in [&main_store, &fork_store].into_iter().enumerate() {
+        for (key, range) in store.take_gets() {
+            let Some(&(bindings, data_end)) = data_ends.get(&key) else {
+                continue;
+            };
+            if range.is_some_and(|range| range.1 <= data_end) {
+                data_gets.entry((side, key)).or_insert((bindings, 0)).1 += 1;
+            }
+        }
+    }
+    assert!(
+        data_gets.values().any(|(bindings, _)| *bindings),
+        "the loads fetched the child binding segments' blocks"
+    );
+    for ((_, key), (_, gets)) in &data_gets {
+        assert!(*gets <= 2, "{gets} GETs of data blocks of {key}");
+    }
+}

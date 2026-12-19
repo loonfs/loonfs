@@ -402,8 +402,21 @@ pub fn namespace_store_with_segment_cache<S>(
     store: S,
     namespace_id: &NamespaceId,
 ) -> NamespaceStore<S> {
+    namespace_store_with_segment_cache_bytes(store, namespace_id, TEST_SEGMENT_CACHE_BYTES)
+}
+
+/// Returns the components of [`namespace_store`] with an empty segment
+/// cache of `max_bytes` in place of the cache that keeps nothing.
+///
+/// It's for a test whose reads depend on the cache's budget, as the size of
+/// a merge's loads does.
+pub fn namespace_store_with_segment_cache_bytes<S>(
+    store: S,
+    namespace_id: &NamespaceId,
+    max_bytes: usize,
+) -> NamespaceStore<S> {
     NamespaceStore {
-        segment_cache: Arc::new(segment_cache()),
+        segment_cache: Arc::new(MetadataSegmentCache::unshared(max_bytes)),
         ..namespace_store(store, namespace_id)
     }
 }
@@ -1362,4 +1375,33 @@ pub fn merge_candidate(
     created_inode_ids: std::collections::BTreeMap<usize, loonfs_types::InodeId>,
 ) -> crate::commit::engine::CommitCandidate {
     candidate.with_merge(record, fork_point_seq, created_inode_ids)
+}
+
+/// A merge's commit apart from its prepared content: the intent's
+/// operations and preconditions, and the fork's merge record, fork point,
+/// and IDs of the inodes that the creates make.
+pub type MergeCommitParts = (
+    crate::publish::CommitIntent,
+    Option<(
+        loonfs_types::format::wal::MergeRecord,
+        loonfs_types::CommitSeq,
+        std::collections::BTreeMap<usize, loonfs_types::InodeId>,
+    )>,
+);
+
+/// Returns what a merge's commit does, for a test that compares two plans.
+///
+/// The candidate's prepared content is left out, because its order isn't
+/// fixed.
+pub fn merge_commit_parts(candidate: &crate::commit::engine::CommitCandidate) -> MergeCommitParts {
+    (
+        candidate.intent().clone(),
+        candidate.merge().map(|merge| {
+            (
+                merge.record.clone(),
+                merge.fork_point_seq,
+                merge.created_inode_ids.clone(),
+            )
+        }),
+    )
 }
