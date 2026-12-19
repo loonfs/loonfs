@@ -639,3 +639,98 @@ async fn a_segment_read_whole_is_checked_against_its_descriptors_checksum() {
     );
     assert_eq!(error.code(), loonfs_types::ErrorCode::NamespaceCorrupt);
 }
+
+/// Checks that an index load of a segment small enough to fetch whole
+/// publishes the segment's data blocks only when their decoded bytes are
+/// within the whole-load limit too: a lookup after the load sends no GET for
+/// a segment of a few rows, and one data GET for a segment of compressible
+/// rows that decode to more than the limit.
+#[tokio::test]
+async fn a_whole_segment_load_publishes_data_blocks_only_within_the_decoded_limit() {
+    const LIMIT: u64 = 256 * 1024;
+    // Rows whose long names repeat one letter, so their blocks compress well.
+    let compressible = |count: usize| -> Vec<MetadataRow> {
+        rows(0, count, 1)
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let MetadataRow::DirentryBinding(mut record) = row else {
+                    panic!("the fixture rows are bindings");
+                };
+                let name = format!("file-{index:06}-{}", "a".repeat(200));
+                record.name_key = NameKey::parse(&name).expect("name");
+                if let loonfs_types::format::manifest::DirentryBindingState::Bound {
+                    display_name,
+                    ..
+                } = &mut record.state
+                {
+                    *display_name = loonfs_types::DisplayName::parse(&name).expect("display name");
+                }
+                MetadataRow::DirentryBinding(record)
+            })
+            .collect()
+    };
+
+    for (count, data_blocks_published) in [(16, true), (4_096, false)] {
+        let temp = tempdir().expect("tempdir");
+        let store =
+            RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
+        let expected = compressible(count);
+        let (descriptor, index) = segment_with_block_target(&store, &expected, 64 * 1024).await;
+        let decoded_bytes: u64 = index
+            .iter()
+            .map(|entry| u64::from(entry.block.decoded_bytes))
+            .sum();
+        assert!(
+            index_block_load::segment_object_bytes(&descriptor) <= LIMIT,
+            "{count} rows: the segment is small enough to fetch whole"
+        );
+        assert_eq!(
+            decoded_bytes <= LIMIT,
+            data_blocks_published,
+            "{count} rows decode to {decoded_bytes} bytes"
+        );
+        let cache = MetadataSegmentCache::unshared(usize::MAX);
+        store.reset();
+        index_block_load::load_segment_index(
+            &store,
+            Some(&cache),
+            &SessionBlockMemo::default(),
+            &descriptor,
+        )
+        .await
+        .expect("load the index");
+        let row = &expected[count / 2];
+        let found = scan::VerifiedMetadataSegments::from_runs(
+            &store,
+            &cache,
+            one_segment_runs(descriptor.clone()),
+        )
+        .find_row(
+            FAMILY,
+            &row.row_key_for_family(FAMILY),
+            &row.filter_key_for_family(FAMILY),
+            scan::BlocksPerRefill::One,
+        )
+        .await
+        .expect("look up the key");
+        assert_eq!(found.as_ref(), Some(row));
+        let gets: Vec<_> = store
+            .take_gets()
+            .into_iter()
+            .map(|(_, range)| range)
+            .collect();
+        let whole = Some((0, index_block_load::segment_object_bytes(&descriptor)));
+        if data_blocks_published {
+            assert_eq!(gets, vec![whole], "{count} rows: one whole GET");
+        } else {
+            let block =
+                index_blocks_for_key_range(&index, &row.row_key_for_family(FAMILY), None).start;
+            assert_eq!(
+                gets,
+                vec![whole, Some(stored_range(&index, block..block + 1))],
+                "{count} rows: the whole GET and one GET of the row's block"
+            );
+        }
+    }
+}

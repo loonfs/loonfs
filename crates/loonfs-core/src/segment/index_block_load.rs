@@ -138,12 +138,16 @@ pub fn decode_stored_block(
     }
 }
 
-/// Largest segment object fetched whole on first touch, in stored bytes.
-/// Below this, splitting the index and data reads into separate ranged GETs
-/// costs more round-trips than the whole object costs bytes. A lookup's one
-/// GET publishes every section to the memo and shared cache, and a
-/// compaction decodes the input's data blocks from the same bytes. Sized to
-/// catch delta-run segments (one or two data blocks) while leaving base
+/// Largest segment object fetched whole on first touch, in stored bytes,
+/// and largest sum of decoded data block bytes that a whole fetch publishes.
+/// Below the stored limit, splitting the index and data reads into separate
+/// ranged GETs costs more round-trips than the whole object costs bytes. A
+/// lookup's one GET publishes the index and filter to the memo and shared
+/// cache, and it publishes the data blocks too when their decoded bytes are
+/// within the same limit, because the cache charges decoded bytes and a
+/// small stored segment of compressible rows can decode to many megabytes.
+/// A compaction decodes the input's data blocks from the same bytes. Sized
+/// to catch delta-run segments (one or two data blocks) while leaving base
 /// segments on the per-section path.
 const MAX_WHOLE_SEGMENT_LOAD_BYTES: u64 = 256 * 1024;
 
@@ -192,7 +196,7 @@ async fn load_and_publish_segment_sections<S: ObjectStore + ?Sized>(
         descriptor,
         &bytes,
         fetch_offset,
-        whole_object,
+        DataBlocks::WhenSmall,
     )?;
     let wanted = match want {
         SegmentBlockKind::Filter => filter_block,
@@ -224,8 +228,8 @@ pub(crate) enum SegmentWriter {
 ///
 /// A fold inserts every block of its segments. A compaction inserts each
 /// segment's index and filter blocks, and its extent filter when it has one,
-/// and it inserts the segment's data blocks only when the segment is small
-/// enough to fetch whole. The writer that just folded is the
+/// and it inserts the segment's data blocks only when a lookup's whole fetch
+/// of the segment would publish them. The writer that just folded is the
 /// process most likely to read the folded rows next. No read asked for the
 /// rows that a compaction rewrites, so a compaction inserts only the blocks
 /// that the first fetch of the segment would insert. Each inserted block is
@@ -237,10 +241,8 @@ pub(super) fn insert_written_segment(
     writer: SegmentWriter,
 ) -> Result<(), ManifestLoadError> {
     let data_blocks = match writer {
-        SegmentWriter::Fold => true,
-        SegmentWriter::Compaction => {
-            segment_object_bytes(descriptor) <= MAX_WHOLE_SEGMENT_LOAD_BYTES
-        }
+        SegmentWriter::Fold => DataBlocks::All,
+        SegmentWriter::Compaction => DataBlocks::WhenSmall,
     };
     publish_segment_sections(Some(segment_cache), None, descriptor, bytes, 0, data_blocks)?;
     if let Some(handle) = descriptor.extent_filter_block {
@@ -272,9 +274,22 @@ pub(super) fn insert_written_segment(
     Ok(())
 }
 
+/// The data blocks that [`publish_segment_sections`] publishes with a
+/// segment's index and filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataBlocks {
+    /// Every data block, which requires the bytes to be the whole object.
+    All,
+    /// Every data block when the segment object's stored bytes and the sum
+    /// of its data blocks' decoded bytes are both at most
+    /// [`MAX_WHOLE_SEGMENT_LOAD_BYTES`], and none otherwise. A segment within
+    /// the stored limit is fetched whole, so the bytes have its data blocks.
+    WhenSmall,
+}
+
 /// Decodes and publishes the index and filter sections in `bytes`, which
 /// start at `fetch_offset` in the segment object, and the data sections too
-/// when `data_blocks` is set, which requires `bytes` to be the whole object.
+/// as `data_blocks` says.
 /// Returns the index and filter blocks with their stored bytes, or `None`
 /// for a section outside `bytes`.
 ///
@@ -286,7 +301,7 @@ fn publish_segment_sections(
     descriptor: &MetadataSegmentRef,
     bytes: &Bytes,
     fetch_offset: u64,
-    data_blocks: bool,
+    data_blocks: DataBlocks,
 ) -> Result<(Option<LoadedSegmentBlock>, Option<LoadedSegmentBlock>), ManifestLoadError> {
     let object_key = metadata_segment_object_key(descriptor);
     let decode =
@@ -301,12 +316,20 @@ fn publish_segment_sections(
     let index_block = decode(SegmentBlockKind::Index, &descriptor.index_block)?;
     let filter_block = decode(SegmentBlockKind::Filter, &descriptor.filter_block)?;
     let mut data = Vec::new();
-    if data_blocks {
-        if let Some(LoadedSegmentBlock {
-            block: DecodedMetadataSegmentBlock::Index { entries, .. },
-            ..
-        }) = &index_block
-        {
+    if let Some(LoadedSegmentBlock {
+        block: DecodedMetadataSegmentBlock::Index { entries, .. },
+        ..
+    }) = &index_block
+    {
+        let small = || {
+            let decoded_bytes: u64 = entries
+                .iter()
+                .map(|entry| u64::from(entry.block.decoded_bytes))
+                .sum();
+            segment_object_bytes(descriptor) <= MAX_WHOLE_SEGMENT_LOAD_BYTES
+                && decoded_bytes <= MAX_WHOLE_SEGMENT_LOAD_BYTES
+        };
+        if data_blocks == DataBlocks::All || small() {
             for entry in entries.iter() {
                 let Some(data_block) = decode(SegmentBlockKind::Data, &entry.block)? else {
                     return Err(segment_codec_error(

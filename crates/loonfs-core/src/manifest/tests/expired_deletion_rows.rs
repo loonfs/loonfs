@@ -1184,10 +1184,13 @@ async fn a_compaction_whose_kept_inode_walk_reaches_its_limit_skips_hidden_row_r
 /// a unit would fetch a block again for each directory whose rows the block
 /// contains, so each base compaction unit over this chain of 1,000
 /// directories would send about 1,000 GETs to the slot index. With the cache,
-/// a unit reads each segment of the slot index once for its walk, and a unit
-/// of the `bindings` group reads each segment once more as its input.
+/// a unit reads each byte range of the slot index once for its walk, and a
+/// unit of the `bindings` group reads each segment once more as its input.
+/// A small segment is one range, fetched whole. A segment whose data blocks
+/// decode to more than a whole fetch publishes is fetched whole for its
+/// filter and index, and its data blocks are fetched in ranges of their own.
 #[tokio::test]
-async fn a_compaction_unit_reads_each_slot_index_segment_at_most_twice() {
+async fn a_compaction_unit_reads_each_slot_index_range_at_most_twice() {
     let temp = tempdir().expect("tempdir");
     let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
     let namespace_id = NamespaceId::parse("walk-reads").expect("namespace id");
@@ -1224,16 +1227,20 @@ async fn a_compaction_unit_reads_each_slot_index_segment_at_most_twice() {
             .compact_from_current()
             .await
             .expect("run a compaction unit");
-        let slot_index_reads = reads_of(&store.take_gets(), &slot_index);
+        let gets = store.take_gets();
+        let slot_index_reads = reads_of(&gets, &slot_index);
+        let mut reads_per_range = BTreeMap::<_, usize>::new();
+        for get in gets.iter().filter(|(key, _)| slot_index.contains(key)) {
+            *reads_per_range.entry(get).or_default() += 1;
+        }
         match outcome {
             CompactionUnitOutcome::Published { .. } => {}
             CompactionUnitOutcome::NotNeeded => break,
             other => panic!("no other publisher runs in this test, got {other:?}"),
         }
         assert!(
-            slot_index_reads <= 2 * slot_index.len(),
-            "a unit read the slot index's {} segments {slot_index_reads} times",
-            slot_index.len()
+            reads_per_range.values().all(|reads| *reads <= 2),
+            "a unit read a range of the slot index more than twice: {reads_per_range:?}"
         );
         walked_units += usize::from(slot_index_reads > 0);
     }
