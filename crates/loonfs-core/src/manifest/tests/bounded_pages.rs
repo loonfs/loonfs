@@ -682,6 +682,108 @@ async fn a_damaged_block_fails_only_the_reads_that_decode_it() {
     }
 }
 
+/// Checks that whether a damaged block fails a scan depends on the block
+/// cache. One edge's rows take blocks 1 to 96 of a segment, and block 2 is
+/// damaged. A cold scan of the edge's first row fetches the blocks of its key
+/// range in one GET and fails on block 2. A scan that finds block 1 in the
+/// block cache, whichever read left it there, returns cached blocks only,
+/// ends its refill at block 2, which the cache doesn't have, and returns the
+/// row from block 1, so it doesn't decode the damaged block.
+#[tokio::test]
+async fn a_damaged_block_after_a_cached_block_fails_only_a_cold_scan() {
+    let temp = tempdir().expect("tempdir");
+    let store = RecordingStore::metadata_segments(LocalFsStore::new(temp.path()).expect("store"));
+    let expected: Vec<_> = (1..=96)
+        .rev()
+        .flat_map(|sequence| rows(1, 1, sequence))
+        .collect();
+    let mut segment_rows = rows(0, 1, 1);
+    segment_rows.extend(expected.clone());
+    segment_rows.extend(rows(2, 1024, 1));
+    let descriptor = segment(&store, &segment_rows).await;
+    let index = index_block_load::load_segment_index(
+        &store,
+        None,
+        &SessionBlockMemo::default(),
+        &descriptor,
+    )
+    .await
+    .expect("index");
+    let key = metadata_segment_object_key(&descriptor);
+    let mut bytes = store
+        .get(&key, None)
+        .await
+        .expect("read segment")
+        .expect("segment")
+        .to_vec();
+    bytes[loonfs_types::usize_from_u64(index[2].block.offset)] ^= 1;
+    replace_object(&store, &key, Bytes::from(bytes))
+        .await
+        .expect("damage block 2");
+    let runs = || {
+        vec![MetadataRunManifest {
+            run_no: RunNo(1),
+            run_seq: CommitSeq(96),
+            tier: RunTier::Delta,
+            segments: vec![MetadataFamilySegments {
+                family: FAMILY,
+                segments: vec![descriptor.clone()],
+            }],
+        }]
+    };
+    let filter_probe = expected[0].filter_key_for_family(FAMILY);
+    let prefix = format!("{filter_probe}-");
+    let upper_bound = string_prefix_upper_bound(&prefix);
+    let scan = async |view: &scan::VerifiedMetadataSegments<'_, _>| {
+        view.scan_range(
+            FAMILY,
+            &prefix,
+            upper_bound.as_deref(),
+            1,
+            Some(&filter_probe),
+            scan::BlocksPerRefill::KeyRange,
+        )
+        .await
+    };
+
+    // A cold scan fails, and leaves block 1, which it decoded before the
+    // damaged block, in the cache, so the same scan then succeeds.
+    let cache = MetadataSegmentCache::unshared(usize::MAX);
+    let view = scan::VerifiedMetadataSegments::from_runs(&store, &cache, runs());
+    let error = scan(&view).await.expect_err("the cold scan decodes block 2");
+    assert_eq!(error.code(), ErrorCode::NamespaceCorrupt, "{error}");
+    let retried = scan(&view).await.expect("the retry reads block 1 alone");
+    assert_eq!(
+        retried,
+        vec![(expected[0].row_key_for_family(FAMILY), expected[0].clone())]
+    );
+
+    // A lookup of one block leaves block 1 in another cache, and a scan
+    // after it succeeds without a GET of a data block.
+    let cache = MetadataSegmentCache::unshared(usize::MAX);
+    data_block_load::load_segment_data_block_span(
+        &store,
+        Some(&cache),
+        None,
+        &descriptor,
+        std::slice::from_ref(&index[1]),
+    )
+    .await
+    .expect("block 1 is intact");
+    let view = scan::VerifiedMetadataSegments::from_runs(&store, &cache, runs());
+    store.reset();
+    let warm = scan(&view).await.expect("the scan reads block 1 alone");
+    assert_eq!(warm, retried);
+    assert!(
+        store
+            .take_gets()
+            .iter()
+            .filter_map(|(_, range)| *range)
+            .all(|(start, _)| start >= descriptor.filter_block.offset.min(descriptor.index_block.offset)),
+        "no GET of a data block"
+    );
+}
+
 #[tokio::test]
 async fn a_memo_counts_large_indexes_and_filters() {
     use crate::heap_bytes::index_block_heap_bytes;

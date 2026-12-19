@@ -3722,6 +3722,146 @@ async fn a_failed_fetch_of_a_load_changes_nothing_unless_a_lookup_fails_too() {
     assert_eq!(error.code(), ErrorCode::StoragePermissionDenied, "{error}");
 }
 
+/// Checks the documented rule that a merge reports the errors of the blocks
+/// that its lookups need, and not of a block that a cold lookup would fetch
+/// with its first block without needing it.
+///
+/// The fork writes `/big.txt` 12,000 times and then creates `/after.txt`,
+/// and the merge ends before `/after.txt`, below the fork's folded head. So
+/// the merge looks up the newest revision of `/big.txt` at the range's end
+/// as a key range over the revision rows, which sort newest first, and the
+/// first page of 16 rows comes from the first block of the rows. The rows
+/// take several blocks of one segment too large to fetch whole, and the
+/// second block is damaged. Without loads (a block cache that keeps
+/// nothing), the cold lookup fetches both blocks in one GET and fails on the
+/// second, so the merge fails with `namespace_corrupt`. With loads, the load
+/// fetches the same two blocks, inserts the first into the block cache, and
+/// drops the error of the second. The lookup then starts from the cached
+/// block, ends its refill at the first block that the cache doesn't have,
+/// and fills its page from the cached block, so the merge succeeds with the
+/// plan that it makes before the damage. A scan with the first block in the
+/// cache does the same without a load (see the segment test
+/// `a_damaged_block_after_a_cached_block_fails_only_a_cold_scan`).
+#[tokio::test]
+async fn a_merge_with_loads_reports_only_the_damaged_blocks_that_its_lookups_need() {
+    use loonfs_core::test_support::merge_commit_parts;
+    use loonfs_objectstore::ObjectStore;
+    use loonfs_types::format::manifest::{MetadataRow, MetadataRowFamily};
+    use loonfs_types::format::segment_blocks::{decode_data_block, decode_index_block};
+    const REVISIONS: usize = 12_000;
+    const PER_COMMIT: usize = 500;
+
+    let family = Family::new().await;
+    family.main().folded_manifest().await.expect("fold main");
+    let fork = family.fork();
+    let mut through_seq = CommitSeq(0);
+    for _ in 0..REVISIONS / PER_COMMIT {
+        through_seq = fork
+            .write_files_bytes(&vec!["/big.txt".to_owned(); PER_COMMIT], b"big")
+            .await
+            .expect("rewrite the file")
+            .committed_seq;
+    }
+    fork.write_file_bytes("/after.txt", b"after", None)
+        .await
+        .expect("write after the range");
+    let fork_context = fork
+        .snapshot_read_context()
+        .await
+        .expect("read the fork through a snapshot");
+    let big = family.inode(&family.fork, "/big.txt").await;
+
+    // The fork's segment of revision rows, which is too large to fetch whole.
+    let manifest = loonfs_core::test_support::namespace_store(&family.store, &family.fork)
+        .load_current_manifest()
+        .await
+        .expect("load the manifest");
+    let segments: Vec<_> = manifest
+        .payload()
+        .runs
+        .iter()
+        .flat_map(|run| &run.segments)
+        .filter(|segment| {
+            segment.family == MetadataRowFamily::FileRevisions
+                && segment.index_block.offset.min(segment.filter_block.offset) > 256 * 1024
+        })
+        .collect();
+    let [segment] = segments[..] else {
+        panic!("{} large segments of revision rows", segments.len());
+    };
+    let key = loonfs_objectstore::keys::metadata_segment_object_key(segment);
+    let section = |bytes: &[u8], handle: &loonfs_types::format::segment_blocks::BlockHandle| {
+        let start = usize::try_from(handle.offset).expect("offset");
+        bytes[start..start + handle.stored_bytes as usize].to_vec()
+    };
+    let mut bytes = family
+        .store
+        .get(&key, None)
+        .await
+        .expect("read the segment")
+        .expect("the segment")
+        .to_vec();
+    let index = decode_index_block(&section(&bytes, &segment.index_block), &segment.index_block)
+        .expect("index");
+    assert!(index.len() > 2, "{} blocks", index.len());
+    let first = decode_data_block(&section(&bytes, &index[0].block), &index[0].block)
+        .expect("the first block");
+    let rows_of_big = first
+        .rows
+        .iter()
+        .filter(|row| matches!(row, MetadataRow::FileRevision(revision) if revision.inode_id == big))
+        .count();
+    assert!(rows_of_big >= 16, "{rows_of_big} rows of the file in the first block");
+    assert!(
+        index[1].block.offset + u64::from(index[1].block.stored_bytes) - index[0].block.offset
+            <= 1024 * 1024,
+        "a cold lookup fetches the first two blocks in one GET"
+    );
+    let plan = |cache_bytes: usize| {
+        let (family, fork_context) = (&family, &fork_context);
+        async move {
+            let engine = |namespace_id| {
+                NamespaceWriterEngine::writer(
+                    loonfs_core::test_support::namespace_store_with_segment_cache_bytes(
+                        &family.store,
+                        namespace_id,
+                        cache_bytes,
+                    ),
+                    family.writer.writer_id.clone(),
+                )
+            };
+            engine(&family.main)
+                .plan_merge(
+                    &read_context(&family.store, &family.main).await,
+                    &engine(&family.fork),
+                    fork_context,
+                    &family.request("plan", Some(through_seq)),
+                    family.writer.now_ms,
+                    family.allowance.clone(),
+                )
+                .await
+        }
+    };
+    let expected = plan(64 * 1024 * 1024)
+        .await
+        .expect("plan before the damage")
+        .into_candidate()
+        .expect("no conflict");
+    bytes[usize::try_from(index[1].block.offset).expect("offset")] ^= 1;
+    loonfs_test_support::stores::replace_object(&family.store, &key, bytes.into())
+        .await
+        .expect("damage the second block");
+
+    let error = plan(0).await.expect_err("the cold lookup decodes the damaged block");
+    assert_eq!(error.code(), ErrorCode::NamespaceCorrupt, "{error}");
+    let candidate = plan(64 * 1024 * 1024)
+        .await
+        .expect("the lookup reads the cached first block alone")
+        .into_candidate()
+        .expect("no conflict");
+    assert_eq!(merge_commit_parts(&candidate), merge_commit_parts(&expected));
+}
+
 /// Returns a family shaped like the lab's clean merge at a fifth of its
 /// size, a read context of the fork through a snapshot of its head, and, by
 /// each segment's object key, whether the segment has child binding rows and
