@@ -11,7 +11,9 @@ use futures::{stream, StreamExt, TryStreamExt};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{MetadataRowFamily, MetadataSegmentRef};
-use loonfs_types::format::segment_blocks::{string_prefix_upper_bound, SegmentIndexEntry};
+use loonfs_types::format::segment_blocks::{
+    index_blocks_for_key_range, string_prefix_upper_bound, SegmentIndexEntry,
+};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -272,7 +274,17 @@ impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
                 let blocks = chosen[candidate]
                     .as_mut()
                     .expect("a key's segment has a set of chosen blocks");
-                blocks.extend(key_blocks(&indexes[&candidate], key));
+                // The block where the key's lower bound falls, and the next
+                // block when the key's rows can continue past the first
+                // block's last row.
+                blocks.extend(
+                    index_blocks_for_key_range(
+                        &indexes[&candidate],
+                        &key.lower_bound,
+                        key.upper_bound.as_deref(),
+                    )
+                    .take(2),
+                );
             }
         }
         Ok(chosen
@@ -328,17 +340,4 @@ impl<S: ObjectStore + ?Sized> VerifiedMetadataSegments<'_, S> {
         }
         Ok((candidates, key_candidates))
     }
-}
-
-/// Returns the blocks of `index` that a lookup of `key` reads first: the
-/// block where the key's lower bound falls, and the next block when the
-/// key's rows can continue past the first block's last row.
-fn key_blocks(index: &[SegmentIndexEntry], key: &LookupKey) -> impl Iterator<Item = usize> {
-    let first = index.partition_point(|entry| entry.last_row_key < key.lower_bound);
-    let spills = index.get(first).is_some_and(|entry| {
-        key.upper_bound
-            .as_deref()
-            .is_none_or(|upper| entry.last_row_key.as_str() < upper)
-    });
-    (first..index.len()).take(1 + usize::from(spills))
 }

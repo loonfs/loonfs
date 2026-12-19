@@ -82,7 +82,7 @@ pub(crate) const INODES_PER_LOAD_STEP: usize = 16;
 /// A row family whose keys start with an inode ID, so the rows of inodes in
 /// ID order are in key order (see [`MetadataView::load_inode_rows`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InodeRowFamily {
+enum InodeRowFamily {
     /// The inode's row, looked up by its exact key.
     Inodes,
     /// The inode's binding rows in its parents, under the inode's prefix of
@@ -97,7 +97,7 @@ pub(crate) enum InodeRowFamily {
 
 impl InodeRowFamily {
     /// The families whose rows a merge reads for one inode's state.
-    pub(crate) const ALL: [Self; 6] = [
+    const ALL: [Self; 6] = [
         Self::Inodes,
         Self::ParentBindings,
         Self::Tombstones,
@@ -667,8 +667,8 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     }
 
     /// Loads the manifest's blocks that the lookups of the rows of
-    /// `inode_ids`, sorted, in `families` read through each view of `views`
-    /// into the block cache, and returns how many of the leading inodes the
+    /// `inode_ids`, sorted, in every family of [`InodeRowFamily::ALL`] read
+    /// through each view of `views` into the block cache, and returns how many of the leading inodes the
     /// load covered: at least one step of them, and all of them when the
     /// load's limit is zero.
     ///
@@ -709,11 +709,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// itself, and returns the error of that read. The load's own errors
     /// don't go through the read's segment keeper, so they can't change what
     /// a lookup's error turns into.
-    pub(crate) async fn load_inode_rows(
-        views: &[Self],
-        inode_ids: &[InodeId],
-        families: &[InodeRowFamily],
-    ) -> usize {
+    pub(crate) async fn load_inode_rows(views: &[Self], inode_ids: &[InodeId]) -> usize {
         let limit = Self::key_load_limit(views);
         if limit == 0 {
             return inode_ids.len();
@@ -725,13 +721,13 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         let mut covered = 0;
         for step in inode_ids.chunks(INODES_PER_LOAD_STEP) {
             covered += step.len();
-            let keys: Vec<Vec<LookupKey>> = families
+            let keys: Vec<Vec<LookupKey>> = InodeRowFamily::ALL
                 .iter()
                 .map(|family| step.iter().map(|&id| family.lookup_key(id)).collect())
                 .collect();
             for (view, load) in views.iter().zip(&mut loads) {
                 if let Err(error) = view
-                    .choose_inode_rows(families, &keys, load, &mut counted, &mut decoded_bytes)
+                    .choose_inode_rows(&keys, load, &mut counted, &mut decoded_bytes)
                     .await
                 {
                     log_dropped_load_error(&error);
@@ -754,11 +750,10 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// Adds the blocks that this view's lookups read for `keys` to `load`,
     /// and the decoded bytes of the blocks that `counted` didn't have to
     /// `decoded_bytes`. `keys` has the lookup keys of one step's inodes,
-    /// sorted, for each family of `families`, and the families' blocks are
-    /// chosen together.
+    /// sorted, for each family of [`InodeRowFamily::ALL`], and the families'
+    /// blocks are chosen together.
     async fn choose_inode_rows(
         &self,
-        families: &[InodeRowFamily],
         keys: &[Vec<LookupKey>],
         load: &mut KeyBlockLoad<'a>,
         counted: &mut HashSet<(String, u64)>,
@@ -774,7 +769,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         } else {
             RunsRead::EveryAdmitted
         };
-        let choices = families.iter().zip(keys).map(|(&family, keys)| {
+        let choices = InodeRowFamily::ALL.iter().zip(keys).map(|(&family, keys)| {
             let runs = match family {
                 InodeRowFamily::Inodes => RunsRead::EveryAdmitted,
                 _ => prefix_runs,

@@ -6,8 +6,8 @@ use crate::error::Result;
 use crate::heap_bytes::HeapBytes;
 use crate::limits::MAX_INODES_PER_LOAD;
 use crate::metadata::{
-    AccessRevisionRecord, AttributesRevisionRecord, InodeRowFamily, MetadataView,
-    MetadataViewSession, RevisionRecord,
+    AccessRevisionRecord, AttributesRevisionRecord, MetadataView, MetadataViewSession,
+    RevisionRecord,
 };
 use crate::path::read::{resolve_visible_inode, AncestorPaths};
 use loonfs_objectstore::ObjectStore;
@@ -221,7 +221,7 @@ impl LoadedSteps {
         if rest.is_empty() {
             return None;
         }
-        let covered = MetadataView::load_inode_rows(views, rest, &InodeRowFamily::ALL).await;
+        let covered = MetadataView::load_inode_rows(views, rest).await;
         let step = self.start..self.start + covered;
         self.start = step.end;
         if MetadataView::key_load_limit(views) > 0 {
@@ -306,8 +306,7 @@ async fn load_ancestors<S: ObjectStore + ?Sized>(
         let level: Vec<_> = level.into_iter().collect();
         let mut start = 0;
         while start < level.len() {
-            let covered =
-                MetadataView::load_inode_rows(views, &level[start..], &InodeRowFamily::ALL).await;
+            let covered = MetadataView::load_inode_rows(views, &level[start..]).await;
             if covered == 0 {
                 break;
             }
@@ -645,12 +644,7 @@ mod tests {
                     assert!(session.hiding_tombstone_cache.is_empty());
                 } else {
                     for inode_ids in [&files, &directories] {
-                        MetadataView::load_inode_rows(
-                            &[reader.view()],
-                            inode_ids,
-                            &InodeRowFamily::ALL,
-                        )
-                        .await;
+                        MetadataView::load_inode_rows(&[reader.view()], inode_ids).await;
                     }
                 }
                 let mut requests = store.take();
@@ -735,7 +729,7 @@ mod tests {
             .await
             .expect("the namespace's view");
         let views = [loaded_view.metadata_view()];
-        MetadataView::load_inode_rows(&views, &files, &InodeRowFamily::ALL).await;
+        MetadataView::load_inode_rows(&views, &files).await;
         // The four directories of the files, then `l3`, whose parent `l2` is
         // the last that the pass finds.
         let mut loaded = HashSet::new();
@@ -783,7 +777,7 @@ mod tests {
         let mut loaded = HashSet::new();
         let mut looked_up = [HashSet::new()];
         for (step, covered) in [(&walked[..1], 1), (&walked[1..], walked.len())] {
-            MetadataView::load_inode_rows(&views, step, &InodeRowFamily::ALL).await;
+            MetadataView::load_inode_rows(&views, step).await;
             INODES_EXAMINED.with(|examined| examined.set(0));
             load_ancestors(
                 &views,
