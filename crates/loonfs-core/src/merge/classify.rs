@@ -16,9 +16,11 @@ use super::state::{InodeState, StateReader};
 use crate::authorize::{require, Absence, Authorizer};
 use crate::commit::wal_size::{conflict_bytes, layout_bytes, merge_operation_bytes};
 use crate::error::{CoreError, Result};
+use crate::in_flight::STORE_READS_IN_FLIGHT;
 use crate::metadata::ancestry_allows_read;
 use crate::path::mutation_path::name_keys;
 use crate::path::read::LoadedMetadataView;
+use futures::{stream, StreamExt, TryStreamExt};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::MergeRecord;
 use loonfs_types::options::ListDiffOptions;
@@ -86,6 +88,10 @@ pub(super) struct Classifier<'v, S: ObjectStore + ?Sized> {
     /// add, from the upper bounds on their extent counts that
     /// [`fork_layout_extents`] returns.
     pub(super) layout_bytes: usize,
+    /// The content references of the plans' operations whose layouts
+    /// `layout_bytes` doesn't count yet, fewer than
+    /// [`STORE_READS_IN_FLIGHT`] between inodes (see [`Self::add_plan`]).
+    pub(super) unsized_layouts: Vec<ContentRef>,
     /// The directories that the fork deleted or moved with no other
     /// conflict, which [`Self::check_subtrees`] checks after the inodes are
     /// classified.
@@ -114,6 +120,8 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
             self.classify_inode(inode_id).await?;
             self.memory.check()?;
         }
+        self.add_layouts().await?;
+        self.memory.check_planned(self.planned_bytes)?;
         self.check_subtrees().await
     }
 
@@ -419,32 +427,52 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// commit's own bound does. The commit's bound also includes the
     /// temporary moves that ordering the operations can add, and the planner
     /// checks the ordered commit against the same bounds.
+    ///
+    /// The layouts are looked up [`STORE_READS_IN_FLIGHT`] at a time, so the
+    /// bound counts an operation's layout once that many references wait
+    /// for one, or when classification ends, before anything orders the
+    /// plans or writes content. Between inodes, the bound leaves out the
+    /// layouts of at most that many operations less one, and the plans
+    /// don't hold those layouts.
     async fn add_plan(&mut self, plan: InodePlan) -> Result<()> {
         let operations = plan.operations();
         if operations.is_empty() {
             return Ok(());
         }
         for operation in &operations {
-            let layout_extents = match operation.content_ref() {
-                Some(content_ref) => Some(self.layout_extents(content_ref).await?),
-                None => None,
-            };
-            self.layout_bytes = self
-                .layout_bytes
-                .saturating_add(layout_extents.map_or(0, layout_bytes));
             self.planned_bytes = self
                 .planned_bytes
-                .saturating_add(merge_operation_bytes(operation, layout_extents));
+                .saturating_add(merge_operation_bytes(operation, None));
+            self.unsized_layouts
+                .extend(operation.content_ref().cloned());
+        }
+        if self.unsized_layouts.len() >= STORE_READS_IN_FLIGHT {
+            self.add_layouts().await?;
         }
         self.memory.check_planned(self.planned_bytes)?;
         self.plans.push(plan);
         Ok(())
     }
 
-    /// Returns the number of extents in the layout that the commit's proof
-    /// of `content_ref` records (see [`fork_layout_extents`]).
-    async fn layout_extents(&self, content_ref: &ContentRef) -> Result<usize> {
-        fork_layout_extents(self.source.view(), &self.main.head().pool_id, content_ref).await
+    /// Adds the layouts of `unsized_layouts` to the running size bound, from
+    /// the number of extents in the layout that the commit's proof of each
+    /// reference records (see [`fork_layout_extents`]), looked up
+    /// [`STORE_READS_IN_FLIGHT`] at a time.
+    async fn add_layouts(&mut self) -> Result<()> {
+        let view = self.source.view();
+        let pool_id = &self.main.head().pool_id;
+        let extents: Vec<usize> = stream::iter(std::mem::take(&mut self.unsized_layouts))
+            .map(
+                |content_ref| async move { fork_layout_extents(view, pool_id, &content_ref).await },
+            )
+            .buffer_unordered(STORE_READS_IN_FLIGHT)
+            .try_collect()
+            .await?;
+        for extents in extents {
+            self.layout_bytes = self.layout_bytes.saturating_add(layout_bytes(extents));
+            self.planned_bytes = self.planned_bytes.saturating_add(layout_bytes(extents));
+        }
+        Ok(())
     }
 
     /// Returns whether the row committed at `seq` is the fork's own. A row is

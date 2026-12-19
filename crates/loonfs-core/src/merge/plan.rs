@@ -176,6 +176,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             plans: Vec::new(),
             planned_bytes,
             layout_bytes: 0,
+            unsized_layouts: Vec::new(),
             subtree_checks: Vec::new(),
             conflicted: HashSet::new(),
             skipped: HashMap::new(),
