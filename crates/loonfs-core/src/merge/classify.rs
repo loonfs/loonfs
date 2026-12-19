@@ -141,8 +141,9 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// with its operation.
     ///
     /// Before it classifies the next inodes, it loads the blocks of their
-    /// rows, and of their ancestors' rows, in all four readers (see
-    /// [`LoadedSteps`]).
+    /// rows, and of their ancestors' rows, in the four readers that read
+    /// their states (see [`LoadedSteps`]). The load leaves out `fork_head`,
+    /// which reads the same snapshot's segments as `source`.
     pub(super) async fn classify(&mut self, touched: BTreeSet<InodeId>) -> Result<()> {
         let mut steps = LoadedSteps::new(touched.into_iter().collect());
         while let Some(step) = steps
