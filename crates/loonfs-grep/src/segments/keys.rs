@@ -264,6 +264,10 @@ mod tests {
     const SEGMENTS: u64 = 4;
     /// Enough `texts` rows that a segment's filter isn't inline.
     const SMALL_SEGMENT_ROWS: u64 = 1_024;
+    /// Enough `texts` rows that a segment's data blocks decode to more than
+    /// the whole-segment load, while the segment is still small enough to
+    /// read whole.
+    const DENSE_SEGMENT_ROWS: u64 = 8_192;
     /// Enough `texts` rows that a segment is too large to read whole.
     const LARGE_SEGMENT_ROWS: u64 = 32_768;
     /// The values of each segment that the lookup asks for.
@@ -287,6 +291,15 @@ mod tests {
     #[tokio::test]
     async fn a_cached_lookup_in_a_large_segment_reads_its_filter_and_index_in_one_get() {
         texts_lookup_reads(LARGE_SEGMENT_ROWS, true, [3, 2]).await;
+    }
+
+    /// Checks that through a block cache, a lookup in a segment small enough
+    /// to read whole, whose data blocks decode to more than the whole-segment
+    /// load, reads the whole segment and then the data block, because the
+    /// whole read inserts only the filter and index blocks.
+    #[tokio::test]
+    async fn a_cached_lookup_in_a_small_dense_segment_reads_its_data_block_apart() {
+        texts_lookup_reads(DENSE_SEGMENT_ROWS, false, [3, 2]).await;
     }
 
     /// Writes `SEGMENTS` segments of `rows_per_segment` rows each, larger
