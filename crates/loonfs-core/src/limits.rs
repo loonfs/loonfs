@@ -107,9 +107,10 @@ pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
 /// that the load covered before it loads the next ones. The load's limit is
 /// the smaller of this and an eighth of what the block cache keeps in
 /// memory, so 32 MiB of the default 256 MiB cache, and zero for a cache that
-/// keeps nothing. The blocks have to stay a small part of the cache, or the
-/// cache evicts the first blocks of a load before the lookups read them, and
-/// the lookups fetch them again.
+/// keeps nothing. The limit is on the blocks that a load chooses, not on
+/// what enters the cache. The chosen blocks have to stay a small part of the
+/// cache, or the cache evicts the first blocks of a load before the lookups
+/// read them, and the lookups fetch them again.
 ///
 /// A merge's loads can put more than this limit into the cache, for four
 /// reasons. After the load of a step of inodes, the merge loads their
@@ -119,9 +120,11 @@ pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
 /// inodes, so it can pass the limit by one step's blocks (see
 /// `INODES_PER_LOAD_STEP` in the metadata view). It counts each block's
 /// decoded bytes as the segment's index gives them, which is less than the
-/// cache charges for the decoded block. And it
-/// doesn't count the other data blocks of a segment small enough to be
-/// fetched whole, which the filter or index load inserts. The merge
+/// cache charges for the decoded block. And it doesn't count the blocks
+/// that fetching filters and indexes puts into the cache: the filter or
+/// index load fetches a segment small enough to be fetched whole in one GET,
+/// and inserts the blocks that a whole-segment read caches, even when the
+/// segment's filter admits none of the keys. The merge
 /// allowance doesn't count the loaded blocks either, because they're in the
 /// block cache, under the cache's own budget.
 pub const MAX_KEY_LOAD_DECODED_BYTES: usize = 32 * 1024 * 1024;

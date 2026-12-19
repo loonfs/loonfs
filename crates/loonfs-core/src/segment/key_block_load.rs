@@ -137,10 +137,11 @@ impl<'a> KeyBlockLoad<'a> {
     /// Fetches every chosen block that the block cache doesn't have, in
     /// ranged GETs that join blocks across small gaps, with up to
     /// [`STORE_READS_IN_FLIGHT`] GETs in flight for the whole load (see
-    /// [`load_data_blocks_into_cache`]). A segment small enough to be fetched
-    /// whole has all its data blocks in the block cache once
-    /// [`VerifiedMetadataSegments::choose_key_blocks`] has loaded its filter
-    /// or index, so the load sends no GET for it.
+    /// [`load_data_blocks_into_cache`]). When
+    /// [`VerifiedMetadataSegments::choose_key_blocks`] loaded the filter or
+    /// index of a segment small enough to be fetched whole, the block cache
+    /// has the blocks that a whole-segment read caches, and the load sends
+    /// no GET for those.
     pub(crate) async fn finish<S: ObjectStore + ?Sized>(
         self,
         segments: &VerifiedMetadataSegments<'_, S>,
