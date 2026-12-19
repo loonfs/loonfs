@@ -3809,9 +3809,14 @@ async fn a_merge_with_loads_reports_only_the_damaged_blocks_that_its_lookups_nee
     let rows_of_big = first
         .rows
         .iter()
-        .filter(|row| matches!(row, MetadataRow::FileRevision(revision) if revision.inode_id == big))
+        .filter(
+            |row| matches!(row, MetadataRow::FileRevision(revision) if revision.inode_id == big),
+        )
         .count();
-    assert!(rows_of_big >= 16, "{rows_of_big} rows of the file in the first block");
+    assert!(
+        rows_of_big >= 16,
+        "{rows_of_big} rows of the file in the first block"
+    );
     assert!(
         index[1].block.offset + u64::from(index[1].block.stored_bytes) - index[0].block.offset
             <= 1024 * 1024,
@@ -3852,14 +3857,19 @@ async fn a_merge_with_loads_reports_only_the_damaged_blocks_that_its_lookups_nee
         .await
         .expect("damage the second block");
 
-    let error = plan(0).await.expect_err("the cold lookup decodes the damaged block");
+    let error = plan(0)
+        .await
+        .expect_err("the cold lookup decodes the damaged block");
     assert_eq!(error.code(), ErrorCode::NamespaceCorrupt, "{error}");
     let candidate = plan(64 * 1024 * 1024)
         .await
         .expect("the lookup reads the cached first block alone")
         .into_candidate()
         .expect("no conflict");
-    assert_eq!(merge_commit_parts(&candidate), merge_commit_parts(&expected));
+    assert_eq!(
+        merge_commit_parts(&candidate),
+        merge_commit_parts(&expected)
+    );
 }
 
 /// Returns a family shaped like the lab's clean merge at a fifth of its

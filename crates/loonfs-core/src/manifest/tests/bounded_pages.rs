@@ -750,7 +750,9 @@ async fn a_damaged_block_after_a_cached_block_fails_only_a_cold_scan() {
     // damaged block, in the cache, so the same scan then succeeds.
     let cache = MetadataSegmentCache::unshared(usize::MAX);
     let view = scan::VerifiedMetadataSegments::from_runs(&store, &cache, runs());
-    let error = scan(&view).await.expect_err("the cold scan decodes block 2");
+    let error = scan(&view)
+        .await
+        .expect_err("the cold scan decodes block 2");
     assert_eq!(error.code(), ErrorCode::NamespaceCorrupt, "{error}");
     let retried = scan(&view).await.expect("the retry reads block 1 alone");
     assert_eq!(
@@ -779,7 +781,11 @@ async fn a_damaged_block_after_a_cached_block_fails_only_a_cold_scan() {
             .take_gets()
             .iter()
             .filter_map(|(_, range)| *range)
-            .all(|(start, _)| start >= descriptor.filter_block.offset.min(descriptor.index_block.offset)),
+            .all(|(start, _)| start
+                >= descriptor
+                    .filter_block
+                    .offset
+                    .min(descriptor.index_block.offset)),
         "no GET of a data block"
     );
 }
