@@ -30,7 +30,7 @@ pub const DEFAULT_MAX_CONCURRENT_PUBLICATIONS: NonZeroUsize = NonZeroUsize::new(
 pub const DEFAULT_MAX_CONCURRENT_COLLECTIONS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 /// Default maximum content object writes that the runtimes sharing one
 /// budget run at once.
-pub const DEFAULT_MAX_CONCURRENT_CONTENT_WRITES: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+pub const DEFAULT_MAX_CONCURRENT_CONTENT_WRITES: NonZeroUsize = NonZeroUsize::new(96).unwrap();
 /// Default maximum uploads that the runtimes sharing one budget write at
 /// once.
 pub const DEFAULT_MAX_CONCURRENT_UPLOAD_WRITES: NonZeroUsize = NonZeroUsize::new(32).unwrap();

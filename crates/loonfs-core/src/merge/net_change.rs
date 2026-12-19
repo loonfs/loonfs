@@ -275,7 +275,7 @@ pub(super) async fn fork_layouts<S: ObjectStore + ?Sized>(
             .await?;
             Ok::<_, CoreError>((content_ref.content_id, layout))
         })
-        .buffer_unordered(STORE_WRITES_IN_FLIGHT)
+        .buffer_unordered(3 * STORE_WRITES_IN_FLIGHT)
         .try_collect()
         .await?;
     Ok(content_refs
