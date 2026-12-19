@@ -44,6 +44,7 @@ mod invalidation;
 mod maintenance;
 mod maintenance_admission;
 mod merge_collection;
+mod merge_read_attribution;
 mod merge_reads;
 mod metrics_instruments;
 mod namespace;
