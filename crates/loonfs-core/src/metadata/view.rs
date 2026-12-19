@@ -72,11 +72,12 @@ enum LoadedRowsUse<'a> {
 /// choose 24 MiB. A view whose lookups read every run can choose that much
 /// again in each run.
 ///
-/// Small steps cost little, because each step after the first finds its
-/// filters and indexes in the read's memo. In a warm plan of a merge of
-/// 4,000 scattered files, the loads in four views took about 8% of the
-/// plan's time, and the plan was about 19% faster than with lookups that
-/// each read ahead.
+/// Small steps cost little. A step loads the filters and indexes of the
+/// segments that its keys fall in through the read's memo, and the inodes
+/// of the next step fall in mostly the same segments, so each step after
+/// the first finds most of its filters and indexes in the memo (or in the
+/// block cache, when the memo has evicted them) and sends no request for
+/// them.
 pub(crate) const INODES_PER_LOAD_STEP: usize = 16;
 
 /// A row family whose keys start with an inode ID, so the rows of inodes in
