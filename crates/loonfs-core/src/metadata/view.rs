@@ -444,8 +444,11 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// manifest (see [`VerifiedMetadataSegments::cache_only`]), at the same
     /// sequence over the same overlays and WAL tail. The view reads the
     /// request's loaded rows without adding to them, and has no durable
-    /// cache, which its lookups would fill, so a lookup through it changes
-    /// nothing outside its own session.
+    /// cache, which its lookups would fill, so a lookup through it keeps no
+    /// answer, and only the block memo of `segments` keeps the blocks that
+    /// it read. It sends no request, but it can still insert a segment's
+    /// filter into the block cache when the manifest holds the filter
+    /// inline, because that needs no request.
     pub(crate) fn cache_only<'b>(
         &self,
         segments: &'b VerifiedMetadataSegments<'b, CacheOnlyStore>,

@@ -151,25 +151,34 @@ pub(super) struct StateReader<'a, 'store, S: ObjectStore + ?Sized> {
 /// ancestors, one level at a time, and returns the inodes that the first
 /// load covered.
 ///
-/// The rule: the whole load, the ancestor pass included, reads only the
-/// block cache, and never touches a read's segment keeper or a read's
-/// session. The pass finds each level's parents in the WAL tail and in the
-/// blocks, filters and indexes that the block cache already has, through
-/// cache-only views of its own (see [`MetadataView::cache_only`]), whose
-/// sessions end with the step. A parent that it can't find without a store
-/// request ends that chain, and the walk's own lookups read the rest.
+/// Neither the loads nor the ancestor pass go through a read's segment
+/// keeper or a read's session, so they can't change what the walk's lookups
+/// return or what their errors turn into. The loads send store requests and
+/// insert the blocks that they fetch into the block cache. The pass sends
+/// none: it finds each level's parents in the WAL tail and in the blocks,
+/// filters and indexes that the block cache already has, through cache-only
+/// views of its own (see [`MetadataView::cache_only`]), whose lookups keep
+/// no answers. (A lookup through such a view can still insert a segment's
+/// filter into the block cache when the manifest holds the filter inline,
+/// because that needs no request.) A parent that the pass can't find
+/// without a store request ends that chain, and the walk's own lookups read
+/// the rest.
 ///
 /// In each view, the pass follows the current parent bindings up from the
 /// listed inodes, one lookup for each inode. A view's chain stops at the
 /// root, at an inode without a current binding, at a parent that the view
-/// already looked up, and at a miss in the cache. A chain that went above
-/// a deletion in the trash, where `state`'s walk stops, would only load a
-/// few more blocks, inside the cap, and a delete unbinds the deleted inode,
-/// so it stops there too. Each view keeps the ancestors whose parents it looked
-/// up, so it looks each one up once in the walk, and the walk keeps one set
-/// of the ancestors that it loaded, so a directory is loaded once, in every
-/// view. A step's pass looks up the parents of at most
-/// [`MAX_INODES_PER_LOAD`] ancestors.
+/// already looked up, at an inode that a load of the walk covered (in this
+/// step or an earlier one, whose pass looked up its parent), and at a miss
+/// in the cache. A chain that went above a deletion in the trash, where
+/// `state`'s walk stops, would only load a few more blocks, inside the cap,
+/// and a delete unbinds the deleted inode, so it stops there too. Each view
+/// keeps the ancestors whose parents it looked up, so it looks each one up
+/// once in the walk, and the walk keeps one set of the ancestors that it
+/// loaded, so the passes load each ancestor once, in every view, and never
+/// load one of the walk's own inodes. (A later step that lists an ancestor
+/// that a pass loaded loads it again, and finds its blocks in the cache.) A
+/// step's pass looks up the parents of at most [`MAX_INODES_PER_LOAD`]
+/// ancestors.
 ///
 /// With a load limit of zero (see [`MetadataView::key_load_limit`]), a walk
 /// makes no pass and sends the requests that it would without one.
@@ -220,6 +229,7 @@ impl LoadedSteps {
             load_ancestors(
                 views,
                 &self.inode_ids[step.clone()],
+                &self.inode_ids[..step.end],
                 &mut self.loaded,
                 &mut self.looked_up,
                 MAX_INODES_PER_LOAD,
@@ -232,19 +242,22 @@ impl LoadedSteps {
 
 /// Loads the rows of the ancestors of `step`, the inodes that a load just
 /// covered, one level at a time, through `views`, and adds them to `loaded`,
-/// the ancestors that the walk loaded.
+/// the ancestors that the walk loaded. `walked` has the inodes that the
+/// walk's loads covered, sorted, the step's included.
 ///
 /// Each view looks up the parents of its own frontier, through a cache-only
-/// session of its own: first the step's inodes, then the parents that it
-/// found and hasn't looked up before, which `looked_up` keeps for each view.
-/// A lookup that would need a store request ends its chain. Each level loads
-/// the parents that any view found and that neither `loaded` nor the step
+/// view of its own: first the step's inodes, then the parents that it found
+/// and hasn't looked up before, which `looked_up` keeps for each view. A
+/// lookup that would need a store request ends its chain, and so does a
+/// parent in `walked`, whose own step looked up its parent. Each level loads
+/// the parents that any view found and that neither `loaded` nor `walked`
 /// has, in as many loads as they take. The pass looks up the parents of at
 /// most `max_ancestors` ancestors, and ends when no view has a frontier
 /// left.
 async fn load_ancestors<S: ObjectStore + ?Sized>(
     views: &[MetadataView<'_, '_, S>],
     step: &[InodeId],
+    walked: &[InodeId],
     loaded: &mut HashSet<InodeId>,
     looked_up: &mut [HashSet<InodeId>],
     max_ancestors: usize,
@@ -253,17 +266,17 @@ async fn load_ancestors<S: ObjectStore + ?Sized>(
         .iter()
         .map(|view| view.manifest_segments().cache_only())
         .collect();
-    let mut sessions: Vec<_> = views
+    let cache_only_views: Vec<_> = views
         .iter()
         .zip(&segments)
-        .map(|(view, segments)| view.cache_only(segments).session())
+        .map(|(view, segments)| view.cache_only(segments))
         .collect();
     let mut frontiers = vec![step.to_vec(); views.len()];
     let mut ancestors_looked_up = 0;
     while frontiers.iter().any(|frontier| !frontier.is_empty()) {
         let mut level = BTreeSet::new();
-        for ((session, frontier), looked_up) in sessions
-            .iter_mut()
+        for ((view, frontier), looked_up) in cache_only_views
+            .iter()
             .zip(&mut frontiers)
             .zip(looked_up.iter_mut())
         {
@@ -272,12 +285,15 @@ async fn load_ancestors<S: ObjectStore + ?Sized>(
                 // A boxed lookup keeps the cache-only reads' futures out of
                 // the type of every future that awaits the pass.
                 let lookup: Pin<Box<dyn Future<Output = _> + Send + '_>> =
-                    Box::pin(session.current_parent_binding_for_child(inode_id));
+                    Box::pin(view.current_parent_binding_for_child(inode_id));
                 let Ok(Some(binding)) = lookup.await else {
                     continue;
                 };
                 let parent = binding.parent_inode_id;
-                if !loaded.contains(&parent) && step.binary_search(&parent).is_err() {
+                if walked.binary_search(&parent).is_ok() {
+                    continue;
+                }
+                if !loaded.contains(&parent) {
                     level.insert(parent);
                 }
                 if ancestors_looked_up < max_ancestors && looked_up.insert(parent) {
@@ -682,6 +698,7 @@ mod tests {
                     load_ancestors(
                         &[reader.view()],
                         &files,
+                        &files,
                         &mut loaded,
                         &mut [HashSet::new()],
                         MAX_INODES_PER_LOAD,
@@ -722,7 +739,15 @@ mod tests {
         // The four directories of the files, then `l3`, whose parent `l2` is
         // the last that the pass finds.
         let mut loaded = HashSet::new();
-        load_ancestors(&views, &files, &mut loaded, &mut [HashSet::new()], 5).await;
+        load_ancestors(
+            &views,
+            &files,
+            &files,
+            &mut loaded,
+            &mut [HashSet::new()],
+            5,
+        )
+        .await;
         let (root, l1, l2) = (directories[0], directories[1], directories[2]);
         let expected: HashSet<_> = directories
             .iter()
@@ -730,6 +755,50 @@ mod tests {
             .filter(|directory| ![root, l1].contains(directory))
             .collect();
         assert!(expected.contains(&l2));
+        assert_eq!(loaded, expected);
+    }
+
+    /// Checks that an inode that an earlier step covered isn't loaded or
+    /// looked up again as an ancestor of a later step's inodes. The first
+    /// step is the directory `d0`, which the pass walks up to the root, and
+    /// the second is the tree's files, whose parents are `d0` to `d3`, so the
+    /// second pass loads `d1` to `d3` alone.
+    #[tokio::test]
+    async fn a_pass_skips_the_inodes_that_earlier_steps_covered() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = LocalFsStore::new(temp.path()).expect("store");
+        let namespace_id = NamespaceId::parse("tree").expect("namespace");
+        let (files, directories) = tree(&store, &namespace_id).await;
+        let namespace =
+            crate::test_support::namespace_store_with_segment_cache(&store, &namespace_id);
+        let loaded_view = namespace
+            .load_current_metadata_view()
+            .await
+            .expect("the namespace's view");
+        let views = [loaded_view.metadata_view()];
+        let d0 = directories[4];
+        let mut walked = vec![d0];
+        walked.extend_from_slice(&files);
+        assert!(walked.is_sorted(), "the directory is older than the files");
+        let mut loaded = HashSet::new();
+        let mut looked_up = [HashSet::new()];
+        for (step, covered) in [(&walked[..1], 1), (&walked[1..], walked.len())] {
+            MetadataView::load_inode_rows(&views, step, &InodeRowFamily::ALL).await;
+            INODES_EXAMINED.with(|examined| examined.set(0));
+            load_ancestors(
+                &views,
+                step,
+                &walked[..covered],
+                &mut loaded,
+                &mut looked_up,
+                MAX_INODES_PER_LOAD,
+            )
+            .await;
+            let expected = if covered == 1 { 4 } else { 3 };
+            assert_eq!(INODES_EXAMINED.with(std::cell::Cell::get), expected);
+        }
+        let mut expected: HashSet<_> = directories.iter().copied().collect();
+        expected.remove(&d0);
         assert_eq!(loaded, expected);
     }
 
