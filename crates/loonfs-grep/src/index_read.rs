@@ -16,12 +16,10 @@ use loonfs_types::format::segment_blocks::{
 use loonfs_types::{Checksum, ExtensionSegmentId};
 use std::sync::Arc;
 
-/// Largest index segment object fetched whole on first touch, in stored bytes,
-/// and largest sum of decoded data block bytes that a whole read inserts into
-/// the cache. Below this, one GET costs less than separate ranged reads of the
-/// filter, index, and data blocks; 128 KiB covers a segment of one or two
-/// 64 KiB data blocks. The cache charges decoded bytes, so a whole read of a
-/// segment whose data blocks decode to more inserts only its filter and index.
+/// Largest index segment object fetched whole on first touch, in stored bytes.
+/// Below this, one GET costs less than separate ranged reads of the filter,
+/// index, and data blocks; 128 KiB covers a segment of one or two 64 KiB data
+/// blocks.
 pub(crate) const MAX_WHOLE_SEGMENT_LOAD_BYTES: u64 = 128 * 1024;
 // Matches the private metadata span limit in segment/data_block_load.rs.
 const MAX_BULK_LOAD_BYTES: u64 = 4 * 1024 * 1024;
@@ -151,8 +149,7 @@ pub(crate) async fn load_index_block<S: ObjectStore + ?Sized>(
 /// object covers the filter together with the index block, and a lookup that
 /// the filter admits reads nothing more before its data blocks. Through a
 /// cache, a segment object of at most [`MAX_WHOLE_SEGMENT_LOAD_BYTES`] is read
-/// whole. The filter and index blocks that the read covers go into the cache,
-/// and so do the data blocks when they decode to at most the same limit.
+/// whole. The blocks that the read covers go into the cache.
 async fn load_section<S: ObjectStore + ?Sized>(
     store: &S,
     cache: Option<&GrepBlockCache>,
@@ -224,14 +221,8 @@ async fn load_section<S: ObjectStore + ?Sized>(
                 .clone()
                 .index()
                 .expect("the first block is the index");
-            let decoded_bytes: u64 = entries
-                .iter()
-                .map(|entry| u64::from(entry.block.decoded_bytes))
-                .sum();
-            if decoded_bytes <= MAX_WHOLE_SEGMENT_LOAD_BYTES {
-                for entry in entries.iter() {
-                    blocks.push(decode(SegmentBlockKind::Data, &entry.block)?);
-                }
+            for entry in entries.iter() {
+                blocks.push(decode(SegmentBlockKind::Data, &entry.block)?);
             }
         }
         let mut found = None;
