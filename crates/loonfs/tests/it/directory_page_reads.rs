@@ -287,8 +287,8 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
     assert!(report.compaction_units > 0);
     assert_eq!(report.outcome, MetadataMaintenanceOutcome::CaughtUp);
     // Each `direntry_bindings` segment's data blocks end where its filter
-    // and index blocks start, and its index block ends the object.
-    let data_ends: std::collections::BTreeMap<String, (u64, u64)> =
+    // and index blocks start.
+    let data_ends: std::collections::BTreeMap<String, u64> =
         loonfs_core::test_support::namespace_store(&store, &namespace_id)
             .load_current_manifest()
             .await
@@ -301,15 +301,12 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
             .map(|segment| {
                 (
                     metadata_segment_object_key(segment),
-                    (
-                        segment.index_block.offset.min(segment.filter_block.offset),
-                        segment.index_block.offset + u64::from(segment.index_block.stored_bytes),
-                    ),
+                    segment.index_block.offset.min(segment.filter_block.offset),
                 )
             })
             .collect();
     assert!(
-        data_ends.values().any(|(end, _)| *end > 256 * 1024),
+        data_ends.values().any(|end| *end > 256 * 1024),
         "a segment is too large to fetch whole: {data_ends:?}"
     );
 
@@ -334,23 +331,15 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
         .expect("recursive page");
     assert_eq!(page.entries.len(), 1_000);
     let gets = recording.take_gets();
-    // A segment of at most 256 KiB is fetched whole for its filter and
-    // index, and that GET isn't counted. Its data blocks come with that GET
-    // when they decode to at most 256 KiB. Otherwise the lookup of `/deps`
-    // fetches its one block and the page's refill fetches the blocks after
-    // it, so such a segment can have two data GETs.
-    for (key, (data_end, object_end)) in &data_ends {
+    for (key, data_end) in &data_ends {
         let data_gets: Vec<_> = gets
             .iter()
             .filter(|(get_key, range)| {
-                get_key == key
-                    && *range != Some((0, *object_end))
-                    && range.is_none_or(|(start, _)| start < *data_end)
+                get_key == key && range.is_none_or(|(start, _)| start < *data_end)
             })
             .collect();
-        let most = if *object_end <= 256 * 1024 { 2 } else { 1 };
         assert!(
-            data_gets.len() <= most,
+            data_gets.len() <= 1,
             "{} GETs of data blocks of {key}: {data_gets:?}",
             data_gets.len()
         );
