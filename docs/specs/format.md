@@ -189,7 +189,7 @@ An inode can store an "access row" with a `boundary` flag and a map from princip
 | Right | Allows |
 | --- | --- |
 | `read` | Reading item metadata and current content. |
-| `history` | Reading older revisions and snapshots (together with `read`). |
+| `history` | Reading older revisions and snapshots, and merging a fork's file revision that a later fork commit replaced or deleted (together with `read`). |
 | `write` | Modifying file contents or item attributes. |
 | `create` | Adding entries to a directory. |
 | `remove` | Removing entries from a directory. |

@@ -19,7 +19,7 @@ use loonfs_types::options::StatOptions;
 use loonfs_types::{
     AbsolutePath, AccessGrants, AccessRight, AccessRights, Commit, CommitId, CommitSeq, ErrorCode,
     InodeId, Merge, MergeConflictKind, NamespaceId, NextMergeRange, NextMergeRangeOutcome,
-    PathEntry, PrincipalId, RetentionTarget, Subject,
+    PathEntry, PrincipalId, RetentionTarget, RevisionNo, Subject,
 };
 use std::assert_matches;
 use tempfile::TempDir;
@@ -364,6 +364,15 @@ fn update_access(path: &str, boundary: bool, grants: AccessGrants) -> Filesystem
         expected_inode_id: None,
         expected_access_revision_no: None,
     }
+}
+
+/// Grants `prn_team` `history` on `path`, in addition to what it inherits.
+fn grant_history(path: &str) -> FilesystemOperation {
+    update_access(
+        path,
+        false,
+        grants(&[("prn_team", &[AccessRight::History])]),
+    )
 }
 
 fn content(entry: &PathEntry) -> Option<&loonfs_types::ContentRef> {
@@ -1299,9 +1308,10 @@ async fn a_merge_through_an_earlier_sequence_reads_the_subjects_rights_at_the_fo
 /// the subject's `read` at the end of the range. An earlier merge brings
 /// `/docs/p`, where `prn_team` can write and create but not read, into
 /// `main`. The fork then writes `/docs/p/a.txt` twice and grants `prn_team`
-/// `read` on `/docs/p`. A merge as `prn_team` through the first write is
-/// refused: the subject couldn't read that revision when the fork wrote it,
-/// and the grant after the end gives it no `history`.
+/// `read` and `history` on `/docs/p`, so only the check at the end of the
+/// range can refuse the merge. A merge as `prn_team` through the first write
+/// is refused: the subject couldn't read that revision when the fork wrote
+/// it.
 #[tokio::test]
 async fn a_merge_through_an_earlier_sequence_needs_the_subjects_rights_at_the_end_too() {
     let family = Family::acl().await;
@@ -1341,12 +1351,17 @@ async fn a_merge_through_an_earlier_sequence_needs_the_subjects_rights_at_the_en
                 true,
                 grants(&[(
                     "prn_team",
-                    &[AccessRight::Read, AccessRight::Write, AccessRight::Create],
+                    &[
+                        AccessRight::Read,
+                        AccessRight::History,
+                        AccessRight::Write,
+                        AccessRight::Create,
+                    ],
                 )]),
             ),
         )
         .await
-        .expect("grant read on /docs/p in the fork");
+        .expect("grant read and history on /docs/p in the fork");
 
     let file = family.inode(&family.fork, "/docs/p/a.txt").await;
     let error = family
@@ -1364,9 +1379,11 @@ async fn a_merge_through_an_earlier_sequence_needs_the_subjects_rights_at_the_en
 /// deleted or moved after the piece's end, while the subject can read the
 /// file at both ends. The fork writes `/docs/sub/a.txt`, then deletes the
 /// file, deletes its directory, or moves it within `/docs`, and `prn_team`
-/// merges through the write. The subject's rights at the fork's head come
-/// from the saved parent of the deletion or from the file's new parent, so
-/// the merge commits and `main` has the file.
+/// merges through the write. A deletion also grants `prn_team` `history` on
+/// `/docs`, which the deleted file's revision needs at the fork's head. The
+/// subject's rights at the fork's head come from the saved parent of the
+/// deletion or from the file's new parent, so the merge commits and `main`
+/// has the file.
 #[tokio::test]
 async fn a_merge_through_a_change_that_the_fork_later_deleted_or_moved_commits() {
     for (case, path) in [
@@ -1387,6 +1404,10 @@ async fn a_merge_through_a_change_that_the_fork_later_deleted_or_moved_commits()
                     .delete_path(path, None)
                     .await
                     .expect("delete in the fork");
+                family
+                    .commit(&family.fork, grant_history("/docs"))
+                    .await
+                    .expect("grant history on /docs in the fork");
             }
             None => {
                 family
@@ -1490,6 +1511,186 @@ async fn a_merge_through_a_change_that_the_fork_later_moved_across_a_boundary_is
         .expect_err("the subject can't read the file at the end of the range");
     assert_eq!(error.code(), ErrorCode::InodeNotFound);
     assert_eq!(out.main_bytes("/docs/closed/a.txt").await, None);
+}
+
+/// Checks that a merge through an earlier sequence of the fork needs the
+/// subject's `history` at the fork's head on a file whose revision it takes,
+/// when a later commit of the fork replaced that revision, as a read of the
+/// revision does. In one case the fork creates `/docs/a.txt` and writes it
+/// again. In the other, an administrator merges the file's first write, and
+/// the fork writes the file and then restores its first revision. A merge as
+/// `prn_team` through the write in the middle is refused while `prn_team`
+/// can read the file but has no `history`, and commits once the fork grants
+/// it `history` on `/docs`.
+#[tokio::test]
+async fn a_merge_of_a_revision_that_the_fork_later_replaced_needs_history() {
+    for case in ["create", "update"] {
+        let family = Family::acl().await;
+        let mut before = None;
+        if case == "update" {
+            let first = family
+                .fork()
+                .write_file_bytes("/docs/a.txt", b"first", None)
+                .await
+                .expect("the first write");
+            family
+                .merge("first", Some(first.committed_seq))
+                .await
+                .expect("an administrator merges the first write");
+            before = Some(b"first".to_vec());
+        }
+        let taken = family
+            .fork()
+            .write_file_bytes("/docs/a.txt", b"taken", None)
+            .await
+            .expect("the write that the merge takes");
+        if case == "create" {
+            family
+                .fork()
+                .write_file_bytes("/docs/a.txt", b"later", None)
+                .await
+                .expect("a later write");
+        } else {
+            family
+                .fork()
+                .restore_file_revision("/docs/a.txt", RevisionNo(1), None)
+                .await
+                .expect("restore the first revision");
+        }
+
+        let file = family.inode(&family.fork, "/docs/a.txt").await;
+        let error = family
+            .merge_as(
+                &family.request("refused", Some(taken.committed_seq)),
+                Some(&subject(&["prn_team"])),
+            )
+            .await
+            .expect_err("the subject has no history on the replaced revision");
+        assert_matches!(error, CoreError::Forbidden { inode_id } if inode_id == file, "{case}");
+        assert_eq!(family.main_bytes("/docs/a.txt").await, before, "{case}");
+
+        family
+            .commit(&family.fork, grant_history("/docs"))
+            .await
+            .expect("grant history on /docs in the fork");
+        family
+            .merge_as(
+                &family.request("granted", Some(taken.committed_seq)),
+                Some(&subject(&["prn_team"])),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the merge with history ({case}): {error:?}"));
+        assert_eq!(
+            family.main_bytes("/docs/a.txt").await.as_deref(),
+            Some(&b"taken"[..]),
+            "{case}"
+        );
+    }
+}
+
+/// Checks that a merge through an earlier sequence of the fork needs the
+/// subject's `history` on a file that a later commit of the fork deleted,
+/// because the fork's head has no current revision of the file. The fork
+/// writes `/docs/sub/a.txt` and then deletes the file or its directory. A
+/// merge as `prn_team`, which can read the file at both ends but has no
+/// `history`, is refused. With `history`, the merge commits (see
+/// `a_merge_through_a_change_that_the_fork_later_deleted_or_moved_commits`).
+#[tokio::test]
+async fn a_merge_of_a_file_that_the_fork_later_deleted_needs_history() {
+    for path in ["/docs/sub/a.txt", "/docs/sub"] {
+        let family = Family::acl().await;
+        let written = family
+            .fork()
+            .write_file_bytes("/docs/sub/a.txt", b"a", None)
+            .await
+            .expect("write in the fork");
+        let file = family.inode(&family.fork, "/docs/sub/a.txt").await;
+        family
+            .fork()
+            .delete_path(path, None)
+            .await
+            .expect("delete in the fork");
+
+        let error = family
+            .merge_as(
+                &family.request("refused", Some(written.committed_seq)),
+                Some(&subject(&["prn_team"])),
+            )
+            .await
+            .expect_err("the subject has no history on the deleted file");
+        assert_matches!(error, CoreError::Forbidden { inode_id } if inode_id == file, "{path}");
+        assert_eq!(family.main_bytes("/docs/sub/a.txt").await, None, "{path}");
+    }
+}
+
+/// Checks the merges that take only the fork's current revisions, which
+/// need `read` and no `history`. `prn_team` can read `/docs` and has no
+/// `history`. The fork writes `/docs/a.txt`, and then writes `/docs/b.txt`
+/// twice. A merge as `prn_team` through the write of `/docs/a.txt`, which no
+/// later commit changed, commits, and so does a merge through the fork's
+/// head, which takes the second write of `/docs/b.txt`.
+#[tokio::test]
+async fn a_merge_of_the_forks_current_revisions_needs_no_history() {
+    let family = Family::acl().await;
+    let written = family
+        .fork()
+        .write_file_bytes("/docs/a.txt", b"a", None)
+        .await
+        .expect("write a.txt in the fork");
+    for bytes in [&b"first"[..], b"second"] {
+        family
+            .fork()
+            .write_file_bytes("/docs/b.txt", bytes, None)
+            .await
+            .expect("write b.txt in the fork");
+    }
+
+    family
+        .merge_as(
+            &family.request("piece", Some(written.committed_seq)),
+            Some(&subject(&["prn_team"])),
+        )
+        .await
+        .expect("a merge of a file that no later commit changed");
+    assert_eq!(
+        family.main_bytes("/docs/a.txt").await.as_deref(),
+        Some(&b"a"[..])
+    );
+    family
+        .merge_as(&family.request("head", None), Some(&subject(&["prn_team"])))
+        .await
+        .expect("a merge through the fork's head");
+    assert_eq!(
+        family.main_bytes("/docs/b.txt").await.as_deref(),
+        Some(&b"second"[..])
+    );
+}
+
+/// Checks that a merge in the service context takes a revision that a later
+/// commit of the fork replaced, because a read in the service context needs
+/// no `history`.
+#[tokio::test]
+async fn a_merge_in_the_service_context_of_a_replaced_revision_commits() {
+    let family = Family::acl().await;
+    let taken = family
+        .fork()
+        .write_file_bytes("/docs/a.txt", b"taken", None)
+        .await
+        .expect("the write that the merge takes");
+    family
+        .fork()
+        .write_file_bytes("/docs/a.txt", b"later", None)
+        .await
+        .expect("a later write");
+
+    family
+        .merge_as(&family.request("service", Some(taken.committed_seq)), None)
+        .await
+        .expect("a merge in the service context");
+    assert_eq!(
+        family.main_bytes("/docs/a.txt").await.as_deref(),
+        Some(&b"taken"[..])
+    );
 }
 
 /// Checks that the plan checks the merge's subject's rights in `main` as the

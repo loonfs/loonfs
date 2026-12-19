@@ -58,11 +58,13 @@ pub(super) struct Classifier<'v, S: ObjectStore + ?Sized> {
     /// The subject's authority on the fork, which has to read each inode
     /// whose change the merge applies.
     pub(super) fork_authorizer: Authorizer<'v>,
-    /// The fork's state at the head that the plan read, where the subject
-    /// also needs `read` when the range ends below that head. When the plan
-    /// reads the fork through the snapshot that it took of the fork's folded
-    /// head, that head is the snapshot's. A range that ends at the head
-    /// reads nothing through it.
+    /// The fork's state at the head that the plan read. When the range ends
+    /// below that head, the subject also needs `read` in this state, and
+    /// `history` on a file that a change creates or whose content it changes
+    /// when the file's revision at the range's end isn't its current revision
+    /// at the head. When the plan reads the fork through the snapshot that it
+    /// took of the fork's folded head, that head is the snapshot's. A range
+    /// that ends at the head reads nothing through it.
     pub(super) fork_head: StateReader<'v, 'v, S>,
     pub(super) record: &'v MergeRecord,
     pub(super) fork_point_seq: CommitSeq,
@@ -124,6 +126,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         else {
             return Ok(());
         };
+        let below_head = self.fork_head.view().visible_seq() > self.source.view().visible_seq();
         if source.is_visible() {
             // The subject needs `read` at the end of the range and at the
             // fork's head, so neither a grant revoked after the end nor one
@@ -136,7 +139,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 Absence::Inode,
             )
             .await?;
-            if self.fork_head.view().visible_seq() > self.source.view().visible_seq() {
+            if below_head {
                 require(
                     &self.fork_authorizer,
                     self.fork_head.session(),
@@ -147,10 +150,52 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 .await?;
             }
         }
-        match self.target.state(inode_id).await? {
+        let target = self.target.state(inode_id).await?;
+        if source.is_visible() && below_head {
+            self.require_history(inode_id, &source, target.as_ref(), &changed)
+                .await?;
+        }
+        match target {
             None => self.plan_create(inode_id, &source).await,
             Some(target) => self.plan_change(inode_id, &source, &target, &changed).await,
         }
+    }
+
+    /// Requires `history` at the fork's head on a file that the change
+    /// creates or whose content it changes, when the file's revision at the
+    /// range's end isn't its current revision at the head. That happens when
+    /// a later commit of the fork replaced the revision, or deleted the file
+    /// or a directory above it, and a direct read of that revision needs
+    /// `history` too. The check runs whether or not the change then
+    /// conflicts, as the `read` checks do, because a conflict report includes
+    /// the fork's revision.
+    async fn require_history(
+        &mut self,
+        inode_id: InodeId,
+        source: &InodeState,
+        target: Option<&InodeState>,
+        changed: &Changed,
+    ) -> Result<()> {
+        let Authorizer::Subject { .. } = self.fork_authorizer else {
+            return Ok(());
+        };
+        let Some(revision) = source.revision.as_ref().filter(|_| {
+            target.is_none_or(|target| changed.content && !source.same_content(target))
+        }) else {
+            return Ok(());
+        };
+        let current = self.fork_head.view().latest_revision_head(inode_id).await?;
+        if current.is_some_and(|current| current.revision_no == revision.revision_no) {
+            return Ok(());
+        }
+        require(
+            &self.fork_authorizer,
+            self.fork_head.session(),
+            inode_id,
+            AccessRight::History.into(),
+            Absence::Inode,
+        )
+        .await
     }
 
     /// Plans the create of an inode that the merged-into namespace doesn't
