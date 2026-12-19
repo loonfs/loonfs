@@ -6,8 +6,10 @@ use loonfs::{
     CommitId, MaintenanceCancellation, MergeForkOptions, MetadataMaintenanceOutcome,
     SharedObjectStore,
 };
+use loonfs_core::test_support::STORE_READS_IN_FLIGHT;
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
+use loonfs_test_support::bytes::incompressible_bytes;
 use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{ConcurrencyWatchStore, KeyPredicate, RecordingStore};
 use loonfs_types::format::manifest::MetadataRowFamily;
@@ -193,7 +195,8 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
 /// layout rows fill one segment of about 1.2 MB, ordered by content ID, which
 /// is random, so the files' layouts are in different blocks in no order. A
 /// merge that looked the layouts up one at a time would keep one GET of the
-/// segment in flight at once.
+/// segment in flight at once, and the lookups keep at most
+/// `STORE_READS_IN_FLIGHT` in flight.
 #[tokio::test]
 async fn a_cold_merge_looks_up_a_forks_layouts_several_at_a_time() {
     const FILES: usize = 600;
@@ -205,20 +208,12 @@ async fn a_cold_merge_looks_up_a_forks_layouts_several_at_a_time() {
     writer.create_namespace(&source).await.expect("source");
     writer.fork_namespace(&source, &fork).await.expect("fork");
     let fork_writer = writer.open_namespace(&fork).await.expect("open the fork");
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut next_byte = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state.to_le_bytes()[3]
-    };
     for batch in 0..FILES / 200 {
         let values: Vec<_> = (0..200)
-            .map(|_| {
-                let bytes: Vec<u8> = (0..2048).map(|_| next_byte()).collect();
+            .map(|index| {
                 InlineContent::new(
                     ContentId::generate(),
-                    bytes.into(),
+                    incompressible_bytes((batch * 200 + index) as u64, 2048).into(),
                     ChecksumAlgorithm::Crc64nvme,
                 )
             })
@@ -278,5 +273,8 @@ async fn a_cold_merge_looks_up_a_forks_layouts_several_at_a_time() {
         .await
         .expect("merge");
     let reads = watched.reads();
-    assert!(reads.peak_in_flight > 1, "{reads:?}");
+    assert!(
+        (2..=STORE_READS_IN_FLIGHT).contains(&reads.peak_in_flight),
+        "{reads:?}"
+    );
 }

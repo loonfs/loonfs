@@ -26,23 +26,6 @@ use std::mem::size_of;
 /// A page includes each commit's deltas, so it stays at tens of commits.
 const MERGE_COMMITS_PAGE: usize = 64;
 
-/// How many content references a merge's classification collects before it
-/// looks up their layouts and adds them to the running size bound. The
-/// lookups run
-/// [`STORE_READS_IN_FLIGHT`](crate::in_flight::STORE_READS_IN_FLIGHT) at a
-/// time.
-///
-/// A round of lookups ends with its slowest lookup, so a round of a few
-/// lookups costs about one store round trip whatever it fetches, and a
-/// larger round keeps the reads in flight. The cost is that the running
-/// bound leaves out the layouts of at most 1,023 operations between its
-/// checks: 809 planned bytes for each layout of one extent (827,607 bytes in
-/// all) and 557 more for each further extent. Every layout is counted when
-/// the last inode is classified, before the plans are ordered or any content
-/// is written, and the plans' memory is still checked after every inode,
-/// because the plans don't hold layouts.
-pub(super) const MERGE_LAYOUT_LOOKUPS: usize = 1024;
-
 /// The most heap bytes of the fork's commits that one read of a merge's
 /// range returns.
 ///

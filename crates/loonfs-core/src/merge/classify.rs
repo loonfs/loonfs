@@ -6,9 +6,7 @@
 use super::memory::PlanningMemory;
 #[cfg(doc)]
 use super::net_change::range_commits;
-use super::net_change::{
-    fork_layout_extents, inode_change, Changed, InodeChange, MERGE_LAYOUT_LOOKUPS,
-};
+use super::net_change::{fork_layout_extents, inode_change, Changed, InodeChange};
 use super::operations::{
     access_update, attributes_update, create_plan, delete_change, move_change, restore_change,
     revision_update, BindingChange, InodePlan, Skip,
@@ -32,6 +30,24 @@ use loonfs_types::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+/// How many content references a merge's classification collects before it
+/// looks up their layouts, at most [`STORE_READS_IN_FLIGHT`] at once, and
+/// adds them to the running size bound.
+///
+/// A round of lookups ends with its slowest lookup. Each lookup that misses
+/// the block cache sends a GET or two, a filter or index block and then a
+/// data block, and a lookup that hits sends none, so a round of a few
+/// lookups waits for about one lookup's GETs while it keeps few GETs in
+/// flight. A larger round keeps reads in flight for longer. The cost is that
+/// the running bound leaves out the layouts of at most 1,023 operations
+/// between its checks: 809 planned bytes for each layout of one extent
+/// (827,607 bytes in all) and 557 more for each further extent. Every layout
+/// is counted when an inode's error ends the classification or when the
+/// classification ends, before the plans are ordered or any content is
+/// written, and the plans' memory is still checked after every inode,
+/// because the plans don't hold layouts.
+const MERGE_LAYOUT_LOOKUPS: usize = 1024;
 
 /// A directory that the fork deleted or moved, whose subtree in the
 /// merged-into namespace a merge checks for changes that aren't the fork's
@@ -117,14 +133,41 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// Classifies each inode in `touched`, the inodes that the fork's commits
     /// in the range touched (see [`range_commits`]), in inode ID order, and
     /// checks the merge allowance against the plan's memory after each inode.
+    ///
+    /// The running size bound counts the layouts of the plans so far before
+    /// an inode's error ends the classification, so the merge returns
+    /// `merge_too_large` in place of that error when the plans before the
+    /// inode passed a bound, as it would if the bound counted each layout
+    /// with its operation.
     pub(super) async fn classify(&mut self, touched: BTreeSet<InodeId>) -> Result<()> {
         for inode_id in touched {
-            self.classify_inode(inode_id).await?;
-            self.memory.check()?;
+            let classified = match self.classify_inode(inode_id).await {
+                Ok(()) => self.memory.check(),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = classified {
+                return Err(self.too_large_before(error).await);
+            }
         }
         self.add_layouts().await?;
         self.memory.check_planned(self.planned_bytes)?;
         self.check_subtrees().await
+    }
+
+    /// Returns `merge_too_large` if the plans so far pass a bound once their
+    /// waiting layouts are counted, and otherwise `error`, which ended the
+    /// classification of an inode.
+    async fn too_large_before(&mut self, error: CoreError) -> CoreError {
+        if matches!(error, CoreError::MergeTooLarge { .. }) || self.unsized_layouts.is_empty() {
+            return error;
+        }
+        match self.add_layouts().await {
+            Ok(()) => match self.memory.check_planned(self.planned_bytes) {
+                Err(too_large @ CoreError::MergeTooLarge { .. }) => too_large,
+                _ => error,
+            },
+            Err(_) => error,
+        }
     }
 
     async fn classify_inode(&mut self, inode_id: InodeId) -> Result<()> {
@@ -431,8 +474,11 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// checks the ordered commit against the same bounds.
     ///
     /// The bound counts an operation's layout once [`MERGE_LAYOUT_LOOKUPS`]
-    /// references wait for one, or when classification ends, which is
-    /// before anything orders the plans or writes content.
+    /// references wait for one, when an inode's error ends the
+    /// classification, or when the classification ends, which is before
+    /// anything orders the plans or writes content. So the merge stops at a
+    /// later inode than the one whose plan passed a bound, and with the same
+    /// error.
     async fn add_plan(&mut self, plan: InodePlan) -> Result<()> {
         let operations = plan.operations();
         if operations.is_empty() {
@@ -460,17 +506,17 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     async fn add_layouts(&mut self) -> Result<()> {
         let view = self.source.view();
         let pool_id = &self.main.head().pool_id;
-        let extents: Vec<usize> = stream::iter(std::mem::take(&mut self.unsized_layouts))
+        let bytes = stream::iter(std::mem::take(&mut self.unsized_layouts))
             .map(
                 |content_ref| async move { fork_layout_extents(view, pool_id, &content_ref).await },
             )
             .buffer_unordered(STORE_READS_IN_FLIGHT)
-            .try_collect()
+            .try_fold(0_usize, |bytes, extents| async move {
+                Ok(bytes.saturating_add(layout_bytes(extents)))
+            })
             .await?;
-        for extents in extents {
-            self.layout_bytes = self.layout_bytes.saturating_add(layout_bytes(extents));
-            self.planned_bytes = self.planned_bytes.saturating_add(layout_bytes(extents));
-        }
+        self.layout_bytes = self.layout_bytes.saturating_add(bytes);
+        self.planned_bytes = self.planned_bytes.saturating_add(bytes);
         Ok(())
     }
 
