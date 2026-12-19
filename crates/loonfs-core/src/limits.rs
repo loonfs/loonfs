@@ -156,10 +156,11 @@ pub const MAX_INODES_PER_LOAD: usize = 16_384;
 /// bits for each key. So the memo keeps those blocks for about 12 segments,
 /// which covers a lookup in each of 7 delta runs of a family and a few base
 /// runs. The memo evicts its oldest blocks past this budget, but keeps its
-/// newest block even when that block alone is larger. A read inserts every
-/// block that it fetches into the block cache too, so a block that the memo
-/// evicted costs a cache lookup, not a GET, while the block cache still has
-/// the block.
+/// newest block even when that block alone is larger. A read inserts the
+/// blocks that it fetches into the block cache too (except the data blocks of
+/// a segment fetched whole whose data blocks decode to more than half the
+/// default segment target), so a block that the memo evicted costs a cache
+/// lookup, not a GET, while the block cache still has the block.
 pub const MAX_BLOCK_MEMO_BYTES: usize = 2 * 1024 * 1024;
 
 /// Most bytes that one garbage collection keeps in its live set.

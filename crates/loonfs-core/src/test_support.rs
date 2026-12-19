@@ -75,6 +75,27 @@ pub(crate) fn revision_summary() -> loonfs_types::format::manifest::RevisionSumm
     }
 }
 
+/// `count` binding rows under one parent, in key order, whose 250-byte names
+/// repeat one letter, so their data blocks compress about 70 times over. A
+/// segment of 4,096 of these rows is under 256 KiB stored and more than 4 MiB
+/// decoded.
+#[cfg(test)]
+pub(crate) fn compressible_binding_rows(
+    count: usize,
+) -> Vec<loonfs_types::format::manifest::MetadataRow> {
+    (0..count)
+        .map(|index| {
+            let name = format!("file-{index:06}-{}", "a".repeat(238));
+            loonfs_types::format::manifest::MetadataRow::DirentryBinding(binding_row(
+                1,
+                &name,
+                index as u64 + 2,
+                1,
+            ))
+        })
+        .collect()
+}
+
 /// The bind event that binds file `child` as `name` under `parent` at
 /// sequence `seq`.
 #[cfg(test)]

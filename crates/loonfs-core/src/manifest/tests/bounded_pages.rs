@@ -583,9 +583,9 @@ async fn a_prefix_scan_through_a_small_block_cache_fetches_and_decodes_each_bloc
 }
 
 /// Checks that a damaged data block fails only the reads that decode it. A
-/// read of a segment small enough to fetch whole decodes every block of the
-/// segment, so each read of it fails, and a ranged read fetches and decodes
-/// only the block that it asks for.
+/// read of a segment small enough to fetch whole checks and decodes every
+/// block of the segment, so each read of it fails, and a ranged read fetches
+/// and decodes only the block that it asks for.
 #[tokio::test]
 async fn a_damaged_block_fails_only_the_reads_that_decode_it() {
     for count in [16, 1024] {

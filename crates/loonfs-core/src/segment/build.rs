@@ -682,4 +682,66 @@ mod tests {
             "the newest data block stays"
         );
     }
+
+    /// Checks that a compaction inserts the data blocks of a segment within
+    /// the stored limit of a whole read only when they decode to at most half
+    /// the default segment target, and that a fold inserts them either way.
+    #[tokio::test]
+    async fn a_compaction_inserts_a_small_segments_data_blocks_only_within_the_decoded_limit() {
+        use super::super::index_block_load::{
+            MAX_WHOLE_SEGMENT_DECODED_BYTES, MAX_WHOLE_SEGMENT_LOAD_BYTES,
+        };
+        let namespace_id = NamespaceId::parse("written-small-blocks").expect("namespace id");
+        let family = MetadataRowFamily::DirentryBindings;
+        for (count, published) in [(1_024, true), (4_096, false)] {
+            let mut builder = SegmentBlocksBuilder::default();
+            for row in crate::test_support::compressible_binding_rows(count) {
+                builder
+                    .push(
+                        &row.row_key_for_family(family),
+                        &row.filter_key_for_family(family),
+                        &row,
+                    )
+                    .expect("binding rows in key order");
+            }
+            let (descriptor, bytes) = prepare_manifest_segment(
+                &namespace_id,
+                family,
+                builder.build().expect("segment"),
+                ChecksumAlgorithm::Crc64nvme,
+            );
+            let index_handle = descriptor.index_block;
+            let index_start = loonfs_types::usize_from_u64(index_handle.offset);
+            let index = decode_index_block(
+                &bytes[index_start..index_start + index_handle.stored_bytes as usize],
+                &index_handle,
+            )
+            .expect("index");
+            let decoded_bytes: u64 = index
+                .iter()
+                .map(|entry| u64::from(entry.block.decoded_bytes))
+                .sum();
+            assert!(segment_object_bytes(&descriptor) <= MAX_WHOLE_SEGMENT_LOAD_BYTES);
+            assert_eq!(
+                decoded_bytes <= MAX_WHOLE_SEGMENT_DECODED_BYTES,
+                published,
+                "{count} rows decode to {decoded_bytes} bytes"
+            );
+            for (writer, data_blocks) in [
+                (SegmentWriter::Fold, index.len()),
+                (
+                    SegmentWriter::Compaction,
+                    if published { index.len() } else { 0 },
+                ),
+            ] {
+                let cache = MetadataSegmentCache::unshared(usize::MAX);
+                put_segment(&cache, writer, &descriptor, &bytes).await;
+                assert_eq!(
+                    cache.stats().inserts,
+                    2 + data_blocks,
+                    "{count} rows, {writer:?}"
+                );
+            }
+        }
+    }
 }
