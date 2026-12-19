@@ -34,7 +34,7 @@ manifest descriptor
     `-- index handle  -> index entries -> data-block handles -> rows
 ```
 
-The descriptor is where a read starts. A reader verifies the CRC of each section it fetches, and the section checksums detect corruption in the ranges that are read.
+The descriptor is where a read starts. A reader verifies the CRC of each section that it uses, so the section checksums detect corruption in the sections that a read uses. (A ranged GET can also fetch sections that the reader drops unchecked, such as the blocks between two blocks that a load of many keys fetches in one GET. The reader never decodes or uses those bytes, so they need no check.)
 
 Why keep the handles in the manifest instead of in a footer? Keeping them in the manifest avoids a separate footer lookup, and a second copy of the segment's structural metadata. The cost is that a segment on its own isn't a complete description for recovery, because a reader needs the segment's manifest descriptor to interpret it.
 

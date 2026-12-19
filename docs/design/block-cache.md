@@ -232,7 +232,7 @@ This section lists what the block cache and its SSD tier cost.
 | --- | --- |
 | Memory | The memory tier keeps decoded blocks, as the memory implementation does. The SSD tier's 64 MiB write queue and its index, at 168 bytes for each block on disk, are a term in `fixed` |
 | Disk | Up to the SSD tier's budget (less on a tier of blocks smaller than 4 KiB), and a write for each inserted block that isn't on disk yet, including the blocks of the segments that folds and compactions write |
-| CPU | A disk hit is checked and decoded again. A read decodes every block it fetches |
+| CPU | A disk hit is checked and decoded again. A read decodes every block it fetches, apart from the blocks between two blocks that a load fetches in one GET, which it drops |
 | Requests | The first read of a block that the server hasn't inserted costs a GET, with or without the tier. A disk hit costs no request |
 | Code | One interface with two implementations, and no cache under the block cache |
 
