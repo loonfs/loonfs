@@ -3561,9 +3561,9 @@ async fn a_merge_plan_is_the_same_when_the_reads_of_its_load_fail() {
     let (expected, _, _) = plan_with_binding_reads(&family, &fork_context, |store, _| store).await;
     let (plan, main_store, fork_store) =
         plan_with_binding_reads(&family, &fork_context, |store, keys| {
-        InterceptStore::with_interceptor(store, FailTogether::new(keys, false))
-    })
-    .await;
+            InterceptStore::with_interceptor(store, FailTogether::new(keys, false))
+        })
+        .await;
     let failures: usize = [&main_store, &fork_store]
         .iter()
         .map(|store| {
@@ -3592,9 +3592,9 @@ async fn a_merge_returns_the_error_of_a_lookups_failed_read() {
     let (family, fork_context) = folded_family_with_a_change().await;
     let (plan, main_store, fork_store) =
         plan_with_binding_reads(&family, &fork_context, |store, keys| {
-        InterceptStore::with_interceptor(store, FailTogether::new(keys, true))
-    })
-    .await;
+            InterceptStore::with_interceptor(store, FailTogether::new(keys, true))
+        })
+        .await;
     let error = plan.expect_err("a lookup's read fails");
     assert_eq!(error.code(), ErrorCode::StoragePermissionDenied, "{error}");
     let load_failures: usize = [&main_store, &fork_store]
