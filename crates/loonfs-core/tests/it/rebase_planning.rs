@@ -3,7 +3,9 @@
 //! with the source's history read through the new fork's snapshot, which skips
 //! the changes that conflict and reports them.
 
-use crate::common::{default_writer, namespace_engine, namespace_fixture, read_context};
+use crate::common::{
+    content_objects, default_writer, namespace_engine, namespace_fixture, put_inline, read_context,
+};
 use loonfs_core::publish::RecordedCommit;
 use loonfs_core::test_support::{administrator_of, namespace_store, NamespaceFixture, WriterAt};
 use loonfs_core::{
@@ -481,6 +483,37 @@ async fn a_content_conflict_is_skipped_and_reported_with_base_source_and_target(
         family.bytes(&family.rebase, "/docs/a.txt").await.as_deref(),
         Some(&b"target"[..]),
         "the new fork keeps main's version of the conflicting file"
+    );
+    assert_eq!(
+        family.bytes(&family.rebase, "/docs/b.txt").await.as_deref(),
+        Some(&b"source"[..])
+    );
+}
+
+/// Checks that a replay commit with a conflict writes the fork's pending
+/// pieces that its other change needs to a content object, which the new
+/// fork reads that change's bytes from.
+#[tokio::test]
+async fn a_replay_with_a_conflict_writes_the_pending_bytes_of_its_other_changes() {
+    let family = Family::new().await;
+    family.write(&family.main, "/docs/a.txt", b"target").await;
+    for path in ["/docs/a.txt", "/docs/b.txt"] {
+        put_inline(&family.store, &family.fork, path, b"source", &family.writer).await;
+    }
+    family.create_rebase().await;
+    let before = content_objects(&family.store).await;
+
+    let replay = family.replay("replay-1", None).await.expect("replay");
+    assert_eq!(replay.conflicts.len(), 1);
+    let written: Vec<_> = content_objects(&family.store)
+        .await
+        .into_iter()
+        .filter(|key| !before.contains(key))
+        .collect();
+    assert_eq!(
+        written.len(),
+        1,
+        "one object for b.txt's pieces: {written:?}"
     );
     assert_eq!(
         family.bytes(&family.rebase, "/docs/b.txt").await.as_deref(),

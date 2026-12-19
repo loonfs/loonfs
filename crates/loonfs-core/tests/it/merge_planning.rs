@@ -3,7 +3,8 @@
 //! commit that applies it in the order that its changes need.
 
 use crate::common::{
-    default_writer, namespace_engine, namespace_fixture, read_context, resolve_path, submit_commit,
+    content_objects, default_writer, namespace_engine, namespace_fixture, put_inline, read_context,
+    resolve_path, submit_commit,
 };
 use loonfs_core::publish::{CommitIntent, FilesystemOperation};
 use loonfs_core::test_support::{
@@ -691,6 +692,28 @@ async fn a_create_that_needs_a_conflicting_inodes_name_conflicts_too() {
     let conflict = details.conflict.expect("the first conflict");
     assert_eq!(conflict.inode_id(), old);
     assert_eq!(conflict.kind(), MergeConflictKind::Content);
+}
+
+/// Checks that a merge refused with `merge_conflict` writes no content
+/// object, even for a file that doesn't conflict and whose bytes are
+/// pieces in the fork's WAL tail.
+#[tokio::test]
+async fn a_merge_refused_for_a_conflict_writes_no_content() {
+    let family = Family::new().await;
+    family
+        .main()
+        .write_file_bytes("/docs/a.txt", b"target", None)
+        .await
+        .expect("main");
+    // The fork's edit of a.txt conflicts, and its edit of b.txt doesn't.
+    for path in ["/docs/a.txt", "/docs/b.txt"] {
+        put_inline(&family.store, &family.fork, path, b"source", &family.writer).await;
+    }
+    let before = content_objects(&family.store).await;
+
+    let error = family.merge("conflict", None).await.expect_err("conflict");
+    assert_eq!(error.code(), ErrorCode::MergeConflict);
+    assert_eq!(content_objects(&family.store).await, before);
 }
 
 /// Undoes the fork's deletion of `inode_id`, whose commit was `deleted`, so
@@ -2002,6 +2025,62 @@ async fn a_merge_over_the_allowance_by_its_temporary_move_has_a_split_hint() {
             ..
         } if split_at_seq == swapped_seq
     );
+}
+
+/// Checks that a merge with a conflict, whose commit goes over the allowance
+/// only with both its temporary move and the layouts of its pending pieces,
+/// returns `merge_too_large` with the create of `z.txt` as its split hint,
+/// and writes no content. The merge writes no pieces, so its check of the
+/// finished commit counts the layouts by the upper bounds on their extent
+/// counts. The fork swaps `a.txt` and `b.txt` and creates `z.txt` as pending
+/// pieces in its WAL tail, and the allowance is one byte less than that
+/// commit's planned bytes with its layouts. Then the fork and `main` each set
+/// an attribute of `x.txt`, which conflicts, and the merge leaves the
+/// conflicting change out of its commit.
+#[tokio::test]
+async fn a_conflicting_merge_over_the_allowance_with_its_layouts_is_too_large() {
+    let mut family = Family::new().await;
+    let fork = family.fork();
+    fork.move_path("/docs/a.txt", "/docs/t.txt", None)
+        .await
+        .expect("move a");
+    fork.move_path("/docs/b.txt", "/docs/a.txt", None)
+        .await
+        .expect("move b");
+    fork.move_path("/docs/t.txt", "/docs/b.txt", None)
+        .await
+        .expect("move t");
+    let created_seq = put_inline(&family.store, &family.fork, "/z.txt", b"z", &family.writer)
+        .await
+        .committed_seq;
+
+    family.allowance.peak_per_planned_byte = 1;
+    let planned_bytes = family
+        .plan(None)
+        .await
+        .and_then(MergePlan::into_candidate)
+        .expect("the merge")
+        .wal_record_bytes_upper_bound();
+    family.allowance.max_bytes =
+        std::num::NonZeroUsize::new(planned_bytes - 1).expect("a nonzero allowance");
+    family
+        .set_attribute(family.fork(), "/old/x.txt", "source")
+        .await;
+    family
+        .set_attribute(family.main(), "/old/x.txt", "target")
+        .await;
+    let before = content_objects(&family.store).await;
+
+    let error = family.plan(None).await.expect_err("too large");
+    assert_matches!(
+        error,
+        CoreError::MergeTooLarge {
+            bound: MergeBound::MergeAllowance,
+            split_at_seq: Some(split_at_seq),
+            ..
+        } if split_at_seq == created_seq
+    );
+    assert_eq!(content_objects(&family.store).await, before);
 }
 
 /// Checks that the split hint measures a range as the planner plans a merge
