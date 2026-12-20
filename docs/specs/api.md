@@ -2666,7 +2666,7 @@ Loonfs-Context: service
 | `commit_id` | Idempotency key for the merge. |
 | `message` | Optional annotation included in the merge's identity. |
 
-The response is a standard `Commit` with its `merge` record (an empty net change emits no `events` while still advancing the merge index). A merge is published in a WAL object that contains only merges, possibly with other merges, and counts toward normal fold triggers in the target namespace.
+The response is a standard `Commit` with its `merge` record (an empty net change emits no `events` while still advancing the merge index). A merge can share its WAL object with other merges but not with other commits, and it counts toward normal fold triggers in the target namespace.
 
 To merge a fork, the server executes nine steps. Steps 1 to 8 read one view of this namespace, reloading once from the current manifest if GC removed a superseded manifest's segments (see [Reference roots](format.md#112-reference-roots)). Steps 3 to 5 read the fork's current head, and steps 7 and 8 read the fork through the snapshot that step 6 takes:
 

@@ -143,8 +143,8 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
     session: &SharedWriterSessionStatus,
 ) -> PublishBatchReport {
     // The publisher puts merges only in batches of merges. A merge's queue
-    // bound is its planned WAL bytes, so a batch of merges never plans past
-    // the bounds that the publisher summed within one WAL object, and no
+    // bound is its planned WAL bytes, so a batch of merges never plans more
+    // than the sum of bounds that the publisher fit in one WAL object, and no
     // merge that fits a WAL object by itself is refused for the room that
     // the commits ahead of it used. An ordinary commit's plan can add
     // layouts that its bound leaves out, so a merge behind ordinary commits

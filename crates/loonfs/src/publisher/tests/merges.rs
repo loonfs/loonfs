@@ -1,5 +1,5 @@
 //! Merges in the publisher's queue: a merge's admission, merges that share
-//! the merge allowance, and merges in batches with other commits.
+//! the merge allowance, and merges that share a batch with other merges.
 
 use super::*;
 use loonfs_test_support::stores::RecordedOperation;

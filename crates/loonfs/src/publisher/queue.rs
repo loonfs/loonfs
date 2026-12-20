@@ -264,9 +264,9 @@ impl NamespacePublisher {
             // Coalesce with the tail batch while its bound stays under the
             // WAL object limit. A full batch opens a batch behind it. A merge
             // joins only a batch of merges, and any other commit only a batch
-            // without one (see the engine's batch assert for why). A request
-            // whose commit ID is in the tail batch opens a batch behind it, so
-            // the earlier request's batch has ended before this one is
+            // without merges (see the engine's batch assert for why). A
+            // request whose commit ID is in the tail batch opens a batch behind
+            // it, so the earlier request's batch has ended before this one is
             // planned.
             Some(batch)
                 if is_merge == batch.is_merge()
