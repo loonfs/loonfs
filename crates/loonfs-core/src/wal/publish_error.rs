@@ -42,7 +42,7 @@ impl WalPublishError {
 /// again, and the next attempt plans on the current manifest. A candidate
 /// whose put had an unknown outcome isn't published again, because the store
 /// already sent the put again for as long as its retry policy allows.
-pub fn is_retryable_wal_publish(result: &Result<RecordedCommit>) -> bool {
+pub fn is_retryable_wal_publish<T>(result: &Result<T>) -> bool {
     matches!(result, Err(CoreError::ManifestReplaced { .. }))
 }
 
