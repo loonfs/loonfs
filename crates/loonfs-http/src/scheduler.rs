@@ -91,9 +91,12 @@ pub(crate) struct StepRetry {
 /// own fold and compaction also use. A step that the session's position
 /// shows to be not due costs no store requests, and a session that dropped
 /// its position loads it for the step. The scheduler then runs the index
-/// step and the close, each when it is due. A metadata step that leaves work
-/// unfinished runs again `metadata_retry_interval_ms` later, or sooner when
-/// the tail's oldest commit reaches the fold age first.
+/// step and the close, each when it is due. A metadata step that published a
+/// compaction unit and left work due runs again at the next interval, so a
+/// backlog that a burst of writes left drains without waiting for the retry
+/// interval. A metadata step that leaves other work unfinished runs again
+/// `metadata_retry_interval_ms` later, or sooner when the tail's oldest
+/// commit reaches the fold age first.
 ///
 /// Each held entry keeps one retry time per step, which the scheduler waits
 /// for. A step that fails waits its failure backoff: one maintenance
@@ -261,7 +264,9 @@ pub struct SchedulerConfig {
     /// Milliseconds between the scheduler's runs of each held session's due
     /// steps, and the backoff after a step's first failure.
     pub maintenance_interval_ms: NonZeroU64,
-    /// Milliseconds before a metadata step that left work runs again.
+    /// Milliseconds before a metadata step that left work without publishing
+    /// a compaction unit runs again. A step that published a unit and left
+    /// work due runs again at the next maintenance interval.
     pub metadata_retry_interval_ms: NonZeroU64,
     /// Milliseconds between rounds, after the round at start.
     pub round_interval_ms: NonZeroU64,

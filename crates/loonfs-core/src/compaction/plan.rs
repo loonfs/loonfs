@@ -99,7 +99,7 @@ impl MetadataCompactionSpec {
 
 /// Plans the compaction unit that a manifest warrants, from its descriptors.
 ///
-/// The plan compacts the window of the family group with the most delta rows,
+/// The plan compacts the window of the family group with the most delta runs,
 /// among the groups that have a window to compact. A window has at most eight
 /// complete runs, and its sizes come from the manifest's block handles, so
 /// planning reads no data.
@@ -375,27 +375,40 @@ pub(crate) fn select_family_group(
     })
 }
 
+/// Returns the groups that have delta rows, the group with the most delta
+/// runs first, and groups with the same number of delta runs in the group
+/// order.
+///
+/// Each fold adds one delta run that has rows of every group the fold
+/// writes, so a group's count of delta runs shows how many folds its
+/// compaction is behind. A group whose folds write few rows can be as far
+/// behind as a group whose folds write many, and a ranking by rows would
+/// serve the group with few rows only when no group with more rows had a
+/// window due.
 pub(super) fn ranked_family_groups(payload: &NamespaceManifestPayload) -> Vec<MetadataFamilyGroup> {
     let mut ranked = MetadataFamilyGroup::ALL
         .into_iter()
-        .map(|group| (group_delta_rows(payload, group), group))
-        .filter(|(rows, _)| *rows > 0)
+        .map(|group| (group_delta_runs(payload, group), group))
+        .filter(|(runs, _)| *runs > 0)
         .collect::<Vec<_>>();
-    ranked.sort_by(|(left_rows, left), (right_rows, right)| {
-        right_rows.cmp(left_rows).then_with(|| left.cmp(right))
+    ranked.sort_by(|(left_runs, left), (right_runs, right)| {
+        right_runs.cmp(left_runs).then_with(|| left.cmp(right))
     });
     ranked.into_iter().map(|(_, group)| group).collect()
 }
 
-fn group_delta_rows(payload: &NamespaceManifestPayload, group: MetadataFamilyGroup) -> u64 {
+/// Counts the delta runs that have rows of `group`.
+fn group_delta_runs(payload: &NamespaceManifestPayload, group: MetadataFamilyGroup) -> usize {
     payload
         .runs
         .iter()
         .filter(|run| run.tier == RunTier::Delta)
-        .flat_map(|run| &run.segments)
-        .filter(|descriptor| group.families().contains(&descriptor.family))
-        .map(|descriptor| descriptor.row_count)
-        .sum()
+        .filter(|run| {
+            run.segments.iter().any(|descriptor| {
+                group.families().contains(&descriptor.family) && descriptor.row_count > 0
+            })
+        })
+        .count()
 }
 
 #[cfg(test)]
@@ -417,10 +430,7 @@ mod planning_tests {
     /// implies. That exercises GiB-scale layouts without allocating their
     /// data.
     fn manifest(sizes_mib: &[u64]) -> NamespaceManifestPayload {
-        let document = include_bytes!("../../../loonfs-types/tests/golden/manifest.v1.json");
-        let stored = zstd::stream::encode_all(&document[..], 0).expect("compress fixture");
-        let fixture = decode_namespace_manifest_json(&stored).expect("manifest fixture");
-        let mut payload = fixture.payload().clone();
+        let mut payload = fixture_payload();
         let mut template = payload.runs[0].clone();
         template
             .segments
@@ -445,6 +455,100 @@ mod planning_tests {
         payload.head_seq = CommitSeq(sizes_mib.len() as u64);
         payload.next_run_no = RunNo(sizes_mib.len() as u64);
         payload
+    }
+
+    /// The golden manifest fixture, whose one delta run has segments of the
+    /// inodes and the content layouts.
+    fn fixture_payload() -> NamespaceManifestPayload {
+        let document = include_bytes!("../../../loonfs-types/tests/golden/manifest.v1.json");
+        let stored = zstd::stream::encode_all(&document[..], 0).expect("compress fixture");
+        let fixture = decode_namespace_manifest_json(&stored).expect("manifest fixture");
+        fixture.payload().clone()
+    }
+
+    /// A manifest whose runs, in compaction order, have the rows that
+    /// `runs` lists for each family, a base first and then delta runs.
+    fn manifest_with_rows(runs: &[&[(MetadataRowFamily, u64)]]) -> NamespaceManifestPayload {
+        let mut payload = fixture_payload();
+        let template = payload.runs[0].clone();
+        payload.runs = runs
+            .iter()
+            .enumerate()
+            .map(|(index, rows)| {
+                let mut run = template.clone();
+                run.run_no = RunNo(index as u64);
+                run.run_seq = CommitSeq(index as u64);
+                run.tier = if index == 0 {
+                    RunTier::Base
+                } else {
+                    RunTier::Delta
+                };
+                run.segments
+                    .retain(|segment| rows.iter().any(|(family, _)| *family == segment.family));
+                for segment in &mut run.segments {
+                    segment.row_count = rows
+                        .iter()
+                        .find(|(family, _)| *family == segment.family)
+                        .map(|(_, row_count)| *row_count)
+                        .expect("the segment's family has rows");
+                }
+                run
+            })
+            .collect();
+        payload.head_seq = CommitSeq(runs.len() as u64);
+        payload.next_run_no = RunNo(runs.len() as u64);
+        payload
+    }
+
+    /// Checks that the planner serves the group with the most delta runs
+    /// first: the content layouts, with two delta runs of one row each, come
+    /// before the inodes, with one delta run of 600 rows. With one delta run
+    /// each, the groups keep the group order, even though the content
+    /// layouts, the later group, have more rows.
+    #[test]
+    fn the_group_with_the_most_delta_runs_is_selected_before_the_group_with_the_most_rows() {
+        const BASE: &[(MetadataRowFamily, u64)] = &[
+            (MetadataRowFamily::Inodes, 6),
+            (MetadataRowFamily::ContentLayouts, 1),
+        ];
+        const BOTH: &[(MetadataRowFamily, u64)] = &[
+            (MetadataRowFamily::Inodes, 600),
+            (MetadataRowFamily::ContentLayouts, 1),
+        ];
+        const LAYOUTS: &[(MetadataRowFamily, u64)] = &[(MetadataRowFamily::ContentLayouts, 1)];
+        const MORE_LAYOUTS: &[(MetadataRowFamily, u64)] = &[
+            (MetadataRowFamily::Inodes, 1),
+            (MetadataRowFamily::ContentLayouts, 600),
+        ];
+        // Every group with a delta run has a window at this limit, so the
+        // selection follows the ranking.
+        let at_the_limit = MetadataRunPolicy {
+            max_delta_runs: NonZeroUsize::MIN,
+            ..MetadataRunPolicy::default()
+        };
+        for (runs, expected) in [
+            (
+                &[BASE, BOTH, LAYOUTS][..],
+                [
+                    MetadataFamilyGroup::ContentLayouts,
+                    MetadataFamilyGroup::Inodes,
+                ],
+            ),
+            (
+                &[BASE, MORE_LAYOUTS][..],
+                [
+                    MetadataFamilyGroup::Inodes,
+                    MetadataFamilyGroup::ContentLayouts,
+                ],
+            ),
+        ] {
+            let payload = manifest_with_rows(runs);
+            assert_eq!(ranked_family_groups(&payload), expected);
+            assert_eq!(
+                select_family_group(&runs_newest_first(&payload), &payload, at_the_limit),
+                Some(expected[0])
+            );
+        }
     }
 
     /// The positions, in compaction order, of the runs the planner compacts.

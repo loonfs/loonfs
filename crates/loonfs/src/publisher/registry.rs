@@ -655,7 +655,9 @@ impl PublisherRegistry {
     }
 
     /// Waits for all current publisher workers, folds, and compactions to
-    /// finish.
+    /// finish. While the sessions admit work, a session's compaction runs
+    /// until nothing is due, unless a call publishes nothing or fails first
+    /// (see `NamespacePublisher::run_compaction`).
     ///
     /// Folds are waited for before compactions, because a fold starts its
     /// session's compaction.

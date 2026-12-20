@@ -4,7 +4,7 @@
 
 use super::{FoldWhen, NamespaceFold, NamespacePublisher, NamespacePublisherState, WhenStopped};
 use crate::trace::phase_event;
-use crate::{Error, FoldWalOutcome, Result};
+use crate::{Error, FoldWalOutcome, MetadataMaintenanceOutcome, Result};
 use futures::FutureExt;
 use loonfs_core::Phase;
 use loonfs_types::panic_message;
@@ -142,20 +142,46 @@ impl NamespacePublisher {
     /// Runs compaction units over this session's namespace while compaction
     /// is due, through the namespace's one compaction path (see
     /// [`Self::compact_namespace`]).
+    ///
+    /// The task calls again at once while a call publishes a unit and stops
+    /// with work still due, so a backlog that a burst of writes left drains
+    /// without waiting for the next fold. A call that published one unit and
+    /// then stopped after three refused units counts as progress, so the
+    /// same window can be built and refused three more times. The task ends
+    /// after a call that finds nothing due, publishes nothing or fails, and
+    /// before a call once the session no longer admits work (the check that
+    /// [`Self::start_compaction`] makes). The next fold starts it again.
+    ///
+    /// Each unit takes the namespace's compaction lock and a compaction
+    /// permit for itself, so this task and a host's metadata call on the
+    /// namespace take turns unit by unit, and another namespace's unit that
+    /// is already waiting for a permit gets one before this session's next
+    /// unit.
     async fn run_compaction(&self) {
-        if self.context.writer.upgrade().is_none() {
-            return;
-        }
-        let result = Box::pin(self.compact_namespace(None, &self.stop)).await;
-        if let Err(error) = result {
-            phase_event!(
-                self.context.runtime_core,
-                Phase::MetadataCompaction,
-                self.namespace_id,
-                tracing::Level::WARN,
-                error = %error.public_message(),
-                "session metadata compaction failed; the next fold starts it again"
-            );
+        loop {
+            if self.context.writer.upgrade().is_none()
+                || self.admitted_session(&self.lock_state()).is_err()
+            {
+                return;
+            }
+            let result = Box::pin(self.compact_namespace(None, &self.stop)).await;
+            match result {
+                Ok(response)
+                    if response.outcome == MetadataMaintenanceOutcome::Due
+                        && response.compaction_units > 0 => {}
+                Ok(_) => return,
+                Err(error) => {
+                    phase_event!(
+                        self.context.runtime_core,
+                        Phase::MetadataCompaction,
+                        self.namespace_id,
+                        tracing::Level::WARN,
+                        error = %error.public_message(),
+                        "session metadata compaction failed; the next fold starts it again"
+                    );
+                    return;
+                }
+            }
         }
     }
 

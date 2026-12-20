@@ -368,6 +368,12 @@ impl LoonFs<Writable> {
     /// that work started, and the metadata compactions those folds started
     /// have finished.
     ///
+    /// While admission is open, a session's compaction keeps running until
+    /// no unit is due, so the wait includes a backlog of compaction units,
+    /// unless a call of the compaction path publishes nothing or fails
+    /// first. Once admission is closed (see [`Self::close_admission`]), the
+    /// compaction stops before its next unit.
+    ///
     /// Admission stays open. Work admitted during the wait may still be
     /// running when this returns. Fails if a publication, deletion, fold, or
     /// compaction on this runtime has ever panicked. The runtime contains
