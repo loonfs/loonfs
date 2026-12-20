@@ -315,9 +315,9 @@ impl CommitCandidate {
     /// Bounds the WAL record bytes that the plans of the commit's copies and
     /// restores can add to [`Self::wal_record_bytes_upper_bound`]: a piece
     /// of `inline_content_threshold_bytes` bytes for each one, with its
-    /// framing. A queue that groups commits adds it, so that a commit that
-    /// fits alone never makes its batch too large. A commit alone is refused
-    /// only by its planned record.
+    /// framing. A queue that groups commits adds it, so that the pieces that
+    /// a batch's copies add don't take the batch's WAL object past its
+    /// limits. A commit alone is refused only by its planned record.
     pub fn copied_wal_record_bytes_upper_bound(
         &self,
         inline_content_threshold_bytes: usize,

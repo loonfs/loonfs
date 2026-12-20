@@ -230,6 +230,15 @@ fn commit_ids_are_unique(candidates: &[CommitCandidate]) -> bool {
 /// earlier plan of the batch, keeps that slot and isn't prepared again.
 /// Returns each candidate's slot, and the WAL records of the accepted
 /// candidates.
+///
+/// A candidate whose plan would take the WAL object past one of its limits
+/// fails with `CommitTooLarge` when no candidate of this plan was accepted
+/// ahead of it, because the candidate doesn't fit in a WAL object by itself.
+/// Behind an accepted candidate, the WAL object is full instead, and the
+/// batch ends there. That candidate fails with `WalObjectFull`, and its plan
+/// is discarded. Every later candidate fails with `WalObjectFull` without
+/// being prepared, except one that keeps a slot from an earlier plan, whose
+/// result doesn't depend on the batch.
 async fn plan_batch<S: ObjectStore + ?Sized>(
     candidates: &[CommitCandidate],
     view: &PublishMetadataView<'_, S>,
@@ -251,6 +260,7 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
     let mut accepted_payloads = Vec::new();
     let mut wal_bytes = WAL_OBJECT_OVERHEAD_BYTES;
     let mut wal_inline_bytes = 0_usize;
+    let mut wal_object_full = false;
 
     let prepare_span = crate::phase_span!(
         Phase::PrepareBatch,
@@ -261,6 +271,10 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
         for (index, candidate) in candidates.iter().enumerate() {
             if let Some(slot) = &settled[index] {
                 slots.push(slot.clone());
+                continue;
+            }
+            if wal_object_full {
+                slots.push(wal_object_full_slot());
                 continue;
             }
             let admission = prepare_candidate_request(view, &session, candidate, admission_now_ms)
@@ -284,10 +298,15 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
             if let Some((estimated_bytes, max_bytes)) =
                 exceeded_wal_object_limit(inline_bytes, estimated_bytes)
             {
-                slots.push(BatchOutcomeSlot::Settled {
-                    outcome: Err(candidate.too_large_error(estimated_bytes, max_bytes)),
-                    depends_on_batch: !accepted_payloads.is_empty(),
-                });
+                if accepted_payloads.is_empty() {
+                    slots.push(BatchOutcomeSlot::Settled {
+                        outcome: Err(candidate.too_large_error(estimated_bytes, max_bytes)),
+                        depends_on_batch: false,
+                    });
+                } else {
+                    wal_object_full = true;
+                    slots.push(wal_object_full_slot());
+                }
                 continue;
             }
             assert_eq!(
@@ -315,6 +334,16 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
         u64::try_from(accepted_payloads.len()).unwrap_or(u64::MAX),
     );
     (slots, accepted_payloads)
+}
+
+/// Returns the slot of a candidate that the batch's full WAL object leaves
+/// out. The result depends on the batch, because another plan of the batch
+/// can accept fewer candidates ahead of it.
+fn wal_object_full_slot() -> BatchOutcomeSlot {
+    BatchOutcomeSlot::Settled {
+        outcome: Err(CoreError::WalObjectFull),
+        depends_on_batch: true,
+    }
 }
 
 /// Returns the bytes and the limit of the first WAL object limit that the
@@ -710,6 +739,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Checks that a candidate whose plan doesn't fit in the WAL object
+    /// behind an accepted candidate ends the batch, though it fits in a WAL
+    /// object by itself. A and B each put 3 MiB of inline content, and a WAL
+    /// object stores at most 4 MiB. A commits, B fails with `WalObjectFull`,
+    /// and so does C behind it, because the batch doesn't prepare C. (C's
+    /// content preparation failed, so admission would have refused C with
+    /// that error.) The WAL object contains A's record alone.
+    #[tokio::test]
+    async fn a_candidate_that_does_not_fit_behind_an_accepted_one_ends_the_batch() {
+        use crate::storage::inline_content::InlineContent;
+        use loonfs_types::format::wal::MAX_WAL_INLINE_CONTENT_BYTES;
+
+        let (_directory, store, namespace_id, context) = crate::test_support::created_namespace(
+            "demo",
+            crate::test_support::writer_at("writer", 1_000),
+        )
+        .await;
+        let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+        let acquired = namespace
+            .acquire_writer_epoch(&context.writer_id)
+            .await
+            .expect("acquire writer");
+        let view = namespace
+            .load_publish_metadata_view(
+                acquired,
+                crate::commit::publish_view::ViewStart::Load,
+                crate::test_support::observed_now(),
+            )
+            .await
+            .expect("publish view");
+        let values_per_commit =
+            MAX_WAL_OBJECT_INLINE_CONTENT_BYTES / MAX_WAL_INLINE_CONTENT_BYTES * 3 / 4;
+        let inline_put = |name: &str| {
+            let values: Vec<_> = (0..values_per_commit)
+                .map(|_| {
+                    InlineContent::new(
+                        loonfs_types::ContentId::generate(),
+                        bytes::Bytes::from(vec![1; MAX_WAL_INLINE_CONTENT_BYTES]),
+                        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+                    )
+                })
+                .collect();
+            let intent = CommitIntent {
+                commit_id: CommitId::parse(name).expect("commit id"),
+                actor_id: loonfs_test_support::test_actor(),
+                subject: None,
+                message: None,
+                preconditions: Vec::new(),
+                operations: values
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| FilesystemOperation::PutFile {
+                        path: AbsolutePath::parse(format!("/{name}-{index}")).expect("path"),
+                        content: loonfs_types::FileContent::Ref(value.content_ref().clone()),
+                        behavior: loonfs_types::DestinationBehavior::NoReplace,
+                        expected_inode_id: None,
+                        expected_revision_no: None,
+                    })
+                    .collect(),
+            };
+            CommitCandidate::with_inline_content(intent, Vec::new(), values)
+        };
+        let unprepared = CommitCandidate::rejected(
+            crate::test_support::create_directory_request("c", "c"),
+            crate::commit::engine::ContentPreparationError::ContentNotPrepared {
+                content_id: loonfs_types::ContentId::generate(),
+            },
+        );
+        let candidates = [inline_put("a"), inline_put("b"), unprepared];
+        let batch = context.clock();
+        let result = publish_namespace_commits_batch_against_publish_view(
+            &candidates,
+            &view,
+            PublicationClock {
+                batch: &batch,
+                attempt: batch.observe(),
+            },
+            &crate::test_support::session_status(),
+        )
+        .await;
+
+        let committed = result.results[0].as_ref().expect("A commits");
+        assert_matches!(result.results[1], Err(CoreError::WalObjectFull));
+        assert_matches!(result.results[2], Err(CoreError::WalObjectFull));
+        let PublishViewEffect::Advanced {
+            body: WalObjectBody::Commits(commits),
+            ..
+        } = &result.effect
+        else {
+            panic!("the batch should publish A");
+        };
+        assert_eq!(
+            commits
+                .iter()
+                .map(|record| (record.committed_seq, record.commit_id.as_str()))
+                .collect::<Vec<_>>(),
+            [(committed.commit().committed_seq, "a")]
+        );
     }
 
     #[tokio::test]

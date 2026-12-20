@@ -13,7 +13,7 @@ use crate::FoldDue;
 use crate::{CoreError, Error, Result};
 use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
 use loonfs_core::publish::{
-    settle_publish_attempt, stands_without_confirmation, RecordedCommit, TailSource, UnitBasis,
+    is_retryable_wal_publish, stands_without_confirmation, RecordedCommit, TailSource, UnitBasis,
     UnitReport, WalPublishError,
 };
 use loonfs_core::time::OperationClock;
@@ -89,24 +89,37 @@ impl NamespacePublisher {
                 .iter()
                 .map(|candidate| candidate.admission_no)
                 .collect::<Vec<_>>();
-            let waiting = match self
+            let returned = match self
                 .contain_panic("publish", self.publish_taken_batch(candidates))
                 .await
             {
-                Some(waiting) => waiting,
+                Some(returned) => returned,
                 None => {
                     self.fail_panicked_commits(requests);
                     Vec::new()
                 }
             };
             drop(publication);
-            if !waiting.is_empty() {
-                let waiting = OpenBatch {
-                    candidates: waiting,
+            if !returned.is_empty() {
+                let returned = OpenBatch {
+                    candidates: returned,
                     wal_record_bytes_upper_bound,
                     inline_content_bytes,
                 };
-                self.wait_at_write_stop(waiting, fold_published).await;
+                // A commit behind one that the engine refused at the write
+                // stop would be refused too, so they all wait. When the wait
+                // passes, only a commit with a write-stop reason is refused,
+                // and the others are published next. When no commit was
+                // refused at the write stop, the commits are the next batch.
+                if returned
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.write_stop_reason.is_some())
+                {
+                    self.wait_at_write_stop(returned, fold_published).await;
+                } else {
+                    self.queue_at_front(returned);
+                }
             }
         }
     }
@@ -146,6 +159,18 @@ impl NamespacePublisher {
         batch
     }
 
+    /// Puts `batch`, the commits that the worker took and that a full WAL
+    /// object left out, back at the front of the queue, so the worker takes
+    /// them as its next batch, ahead of every commit that arrived after them.
+    fn queue_at_front(&self, batch: OpenBatch) {
+        let change = {
+            let mut state = self.lock_state();
+            state.queue.push_front(batch);
+            self.count_queued(&mut state)
+        };
+        self.report_queued(change);
+    }
+
     /// Returns `outcome_unknown` to every caller that still waits for one of
     /// `requests`, the commits of a batch whose publication panicked.
     ///
@@ -166,11 +191,14 @@ impl NamespacePublisher {
         }
     }
 
-    /// Publishes one batch and delivers each result, except to the new
-    /// commits that the engine refused at the write stop.
+    /// Publishes one batch and delivers each result, except to the commits
+    /// that go back to the queue (see `attempt_steps`): the new commits that
+    /// the engine refused at the write stop, and the commits that the
+    /// batch's full WAL object left out, with the retryable commits behind
+    /// them.
     ///
-    /// Returns those commits in arrival order, to wait in the queue for a
-    /// fold.
+    /// Returns those commits in arrival order, to go back to the front of
+    /// the queue.
     pub(super) async fn publish_taken_batch(
         &self,
         candidates: Vec<BatchCandidate>,
@@ -190,9 +218,6 @@ impl NamespacePublisher {
             .iter()
             .map(|candidate| (candidate.enqueued_at, candidate.write_stop_wait_recorded))
             .collect();
-        // Each candidate that the engine refused at the write stop, so the
-        // commit can wait in the queue.
-        let mut stopped = vec![None; candidates.len()];
         let (requests, candidates): (Vec<_>, Vec<_>) = candidates
             .into_iter()
             .map(|candidate| (candidate.admission_no, candidate.candidate))
@@ -206,18 +231,19 @@ impl NamespacePublisher {
             result = tracing::field::Empty,
             retry_count = tracing::field::Empty,
         );
-        let (results, retry_count) = self
-            .publish_attempts(candidates, &mut stopped)
+        let (outcomes, retry_count) = self
+            .publish_attempts(candidates)
             .instrument(publish_span.clone())
             .await;
-        publish_span.record("result", batch_result_label(&results).as_str());
+        let (returned, delivered_requests, delivered) =
+            split_returned_commits(requests, outcomes, &queued);
+        // A commit that goes back to the queue has no result yet, so the
+        // label comes from the delivered results.
+        publish_span.record("result", batch_result_label(&delivered).as_str());
         publish_span.record("retry_count", retry_count);
         drop(publish_span);
-
-        let (waiting, delivered_requests, delivered) =
-            split_write_stop_waiters(requests, results, stopped, &queued);
         self.deliver_batch_results(delivered_requests, delivered, selected_at);
-        waiting
+        returned
     }
 
     /// Publishes through the publisher-owned engine: one namespace, one
@@ -397,6 +423,12 @@ impl NamespacePublisher {
                 requests.len(),
                 "a publisher batch should return one result per candidate"
             );
+            assert!(
+                !results
+                    .iter()
+                    .any(|result| matches!(result, Err(Error::Core(CoreError::WalObjectFull)))),
+                "a commit that a full WAL object left out should go back to the queue"
+            );
             for (request, result) in requests.into_iter().zip(results) {
                 wait_traces.push((result_label(&result), self.elapsed_ms_since(selected_at)));
                 if let Some(waiter) = state.in_flight.remove(&request) {
@@ -452,20 +484,23 @@ impl NamespacePublisher {
 
     /// Publishes `candidates` through the engine, and again for the ones
     /// whose result is retryable, for at most `MAX_CONTENTION_ATTEMPTS`
-    /// attempts. Returns each candidate's result and the number of retries.
+    /// attempts. Returns each candidate's outcome, in the order of
+    /// `candidates`, and the number of retries.
     ///
-    /// Moves into `stopped` each candidate that the engine refused at the
-    /// write stop, so the commit can wait in the queue. The wait can end
-    /// with no new manifest, when the session's fold fails, so the candidate
-    /// keeps its loaded rows.
-    async fn publish_attempts(
-        &self,
-        candidates: Vec<CommitCandidate>,
-        stopped: &mut [Option<CommitCandidate>],
-    ) -> (Vec<Result<RecordedCommit>>, u64) {
+    /// A candidate that the engine refused at the write stop or left out of
+    /// a full WAL object goes back to the queue, and so does a retryable
+    /// candidate behind one that a full WAL object left out (see
+    /// `attempt_steps`). A wait at the write stop can end with no new
+    /// manifest, when the session's fold fails, so the candidate keeps its
+    /// loaded rows.
+    async fn publish_attempts(&self, candidates: Vec<CommitCandidate>) -> (Vec<TakenOutcome>, u64) {
         if self.context.writer.upgrade().is_none() {
             let error = Error::from(CoreError::ShuttingDown);
-            return (candidates.iter().map(|_| Err(error.clone())).collect(), 0);
+            let outcomes = candidates
+                .iter()
+                .map(|_| TakenOutcome::Deliver(Err(error.clone())))
+                .collect();
+            return (outcomes, 0);
         }
         // The batch's retries share one clock. A retry that read the wall
         // clock again would count the earlier waiting twice.
@@ -473,7 +508,7 @@ impl NamespacePublisher {
             self.context.runtime_core.now_ms(),
             Arc::clone(self.context.runtime_core.timer()),
         );
-        let mut results = vec![None; candidates.len()];
+        let mut outcomes: Vec<Option<TakenOutcome>> = candidates.iter().map(|_| None).collect();
         let mut pending: Vec<_> = candidates.into_iter().enumerate().collect();
         let mut retry_count = 0_u64;
         for attempt in 0..MAX_CONTENTION_ATTEMPTS {
@@ -486,76 +521,135 @@ impl NamespacePublisher {
                     .map(|_| Err(CoreError::ShuttingDown))
                     .collect(),
             };
-            let refused: Vec<_> = observed
-                .iter()
-                .map(|result| result.as_ref().err().is_some_and(is_maintenance_required))
-                .collect();
-            let retried: Vec<_> =
-                settle_publish_attempt(&mut results, indices.iter().copied().zip(0..), observed)
-                    .into_iter()
-                    .map(|(_, position)| position)
-                    .collect();
-            // A refusal at the write stop isn't retried, so each candidate
-            // goes to at most one of the two lists, and none is copied.
-            for (position, (index, candidate)) in indices.into_iter().zip(candidates).enumerate() {
-                if refused[position] {
-                    stopped[index] = Some(candidate);
-                } else if retried.contains(&position) {
-                    pending.push((index, candidate));
-                }
+            let last = attempt + 1 == MAX_CONTENTION_ATTEMPTS;
+            let steps = attempt_steps(&observed);
+            for (((index, candidate), result), step) in
+                indices.into_iter().zip(candidates).zip(observed).zip(steps)
+            {
+                let outcome = match step {
+                    AttemptStep::Retry if !last => {
+                        pending.push((index, candidate));
+                        continue;
+                    }
+                    AttemptStep::Retry | AttemptStep::Deliver => {
+                        TakenOutcome::Deliver(result.map_err(Error::from))
+                    }
+                    AttemptStep::QueueAgain => TakenOutcome::QueueAgain {
+                        write_stop_reason: match result {
+                            Err(CoreError::MaintenanceRequired { reason, .. }) => Some(reason),
+                            _ => None,
+                        },
+                        candidate,
+                    },
+                };
+                outcomes[index] = Some(outcome);
             }
-            if pending.is_empty() || attempt + 1 == MAX_CONTENTION_ATTEMPTS {
+            if pending.is_empty() {
                 break;
             }
             retry_count += 1;
             self.claim_publish_slot().await;
         }
-        let results = results
+        let outcomes = outcomes
             .into_iter()
-            .map(|result| {
-                result
-                    .expect("each candidate should receive a publication result")
-                    .map_err(Error::from)
-            })
-            .collect::<Vec<_>>();
-        (results, retry_count)
+            .map(|outcome| outcome.expect("each candidate should receive a publication outcome"))
+            .collect();
+        (outcomes, retry_count)
     }
 }
 
-/// Splits the results of a published batch into the commits that the engine
-/// refused at the write stop, which wait in the queue for a fold, and the
-/// requests and results of the others, which go to their callers.
-fn split_write_stop_waiters(
+/// What happens to one commit that the worker took, once its batch's
+/// attempts end.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per taken commit, moved once into the queue or to delivery, so boxing \
+              would add an allocation per commit and save nothing"
+)]
+enum TakenOutcome {
+    /// The commit's result goes to its caller.
+    Deliver(Result<RecordedCommit>),
+    /// The commit goes back to the queue, because the engine refused it at
+    /// the write stop (with `write_stop_reason`), or a full WAL object left
+    /// it out or left out a commit ahead of it.
+    QueueAgain {
+        candidate: CommitCandidate,
+        write_stop_reason: Option<String>,
+    },
+}
+
+/// What the worker does with one commit after one attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptStep {
+    /// The result goes to the commit's caller.
+    Deliver,
+    /// The commit is published again in the next attempt.
+    Retry,
+    /// The commit goes back to the queue.
+    QueueAgain,
+}
+
+/// Returns the step for each result of one attempt, in the order of
+/// `observed`, which is the commits' arrival order. A commit that the engine
+/// refused at the write stop or left out of a full WAL object goes back to
+/// the queue, a retryable result (see [`is_retryable_wal_publish`]) is
+/// published again, and every other result goes to the caller.
+///
+/// A retryable commit behind the first one that a full WAL object left out
+/// goes back to the queue too, in its place, because a retry would plan it
+/// ahead of the commit in front of it.
+fn attempt_steps<T>(observed: &[std::result::Result<T, CoreError>]) -> Vec<AttemptStep> {
+    let mut behind_full = false;
+    observed
+        .iter()
+        .map(|result| {
+            let error = result.as_ref().err();
+            behind_full |= error.is_some_and(|error| matches!(error, CoreError::WalObjectFull));
+            if error.is_some_and(returns_to_queue) {
+                AttemptStep::QueueAgain
+            } else if is_retryable_wal_publish(result) {
+                if behind_full {
+                    AttemptStep::QueueAgain
+                } else {
+                    AttemptStep::Retry
+                }
+            } else {
+                AttemptStep::Deliver
+            }
+        })
+        .collect()
+}
+
+/// Splits the outcomes of a published batch into the commits that go back to
+/// the queue, in arrival order, and the requests and results of the others,
+/// which go to their callers.
+fn split_returned_commits(
     requests: Vec<u64>,
-    results: Vec<Result<RecordedCommit>>,
-    mut stopped: Vec<Option<CommitCandidate>>,
+    outcomes: Vec<TakenOutcome>,
     queued: &[(u64, bool)],
 ) -> (Vec<BatchCandidate>, Vec<u64>, Vec<Result<RecordedCommit>>) {
-    let mut waiting = Vec::new();
+    let mut returned = Vec::new();
     let (mut delivered_requests, mut delivered) = (Vec::new(), Vec::new());
-    for (index, (request, result)) in requests.into_iter().zip(results).enumerate() {
-        let refused = match &result {
-            Err(Error::Core(CoreError::MaintenanceRequired { reason, .. })) => Some(reason.clone()),
-            _ => None,
-        };
-        match (stopped[index].take(), refused) {
-            (Some(candidate), Some(reason)) => {
-                let (enqueued_at, write_stop_wait_recorded) = queued[index];
-                waiting.push(BatchCandidate {
-                    admission_no: request,
-                    candidate,
-                    enqueued_at,
-                    write_stop_wait_recorded,
-                    write_stop_reason: Some(reason),
-                });
-            }
-            _ => {
+    for ((request, outcome), &(enqueued_at, write_stop_wait_recorded)) in
+        requests.into_iter().zip(outcomes).zip(queued)
+    {
+        match outcome {
+            TakenOutcome::Deliver(result) => {
                 delivered_requests.push(request);
                 delivered.push(result);
             }
+            TakenOutcome::QueueAgain {
+                candidate,
+                write_stop_reason,
+            } => returned.push(BatchCandidate {
+                admission_no: request,
+                candidate,
+                enqueued_at,
+                write_stop_wait_recorded,
+                write_stop_reason,
+            }),
         }
     }
-    (waiting, delivered_requests, delivered)
+    (returned, delivered_requests, delivered)
 }
 
 /// Returns the result that every caller of a unit of work receives when the
@@ -571,6 +665,13 @@ fn panicked_outcome<T>() -> Result<T> {
 /// Returns whether `error` is core's refusal of a commit at the write stop.
 fn is_maintenance_required(error: &CoreError) -> bool {
     matches!(error, CoreError::MaintenanceRequired { .. })
+}
+
+/// Returns whether a commit whose result is `error` goes back to the queue
+/// because of that error, which happens when the engine refused the commit
+/// at the write stop or left it out of its batch's full WAL object.
+fn returns_to_queue(error: &CoreError) -> bool {
+    is_maintenance_required(error) || matches!(error, CoreError::WalObjectFull)
 }
 
 fn result_label<T, E>(result: &std::result::Result<T, E>) -> PublishOutcome {
@@ -600,4 +701,40 @@ pub(super) fn elapsed_ms_from(start: u64, end: u64) -> u64 {
 )]
 pub(crate) async fn sleep_ms(delay_ms: u64) {
     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loonfs_types::{ManifestNo, NamespaceId};
+
+    /// Checks that a retryable commit behind the first commit that a full
+    /// WAL object left out goes back to the queue with it, that a retryable
+    /// commit ahead of it is published again, and that a final result
+    /// behind it goes to its caller.
+    #[test]
+    fn a_retryable_commit_behind_a_full_wal_object_goes_back_to_the_queue() {
+        let replaced = || CoreError::ManifestReplaced {
+            namespace_id: NamespaceId::parse("demo").expect("namespace id"),
+            replaced_manifest_no: ManifestNo(1),
+            current_manifest_no: ManifestNo(2),
+        };
+        let observed = [
+            Err(replaced()),
+            Ok(()),
+            Err(CoreError::WalObjectFull),
+            Err(replaced()),
+            Err(CoreError::PathNotFound("/missing".to_owned())),
+        ];
+        assert_eq!(
+            attempt_steps(&observed),
+            [
+                AttemptStep::Retry,
+                AttemptStep::Deliver,
+                AttemptStep::QueueAgain,
+                AttemptStep::QueueAgain,
+                AttemptStep::Deliver,
+            ]
+        );
+    }
 }

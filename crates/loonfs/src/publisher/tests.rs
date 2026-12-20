@@ -768,7 +768,6 @@ async fn publisher_splits_batches_at_the_wal_bound_in_admission_order() {
 
 #[tokio::test]
 async fn publisher_splits_batches_at_the_inline_limit_without_failing_commits() {
-    use loonfs_core::publish::InlineContent;
     use loonfs_types::format::wal::{
         MAX_WAL_INLINE_CONTENT_BYTES, MAX_WAL_OBJECT_INLINE_CONTENT_BYTES,
     };
@@ -780,58 +779,13 @@ async fn publisher_splits_batches_at_the_inline_limit_without_failing_commits() 
             LocalFsStore::new(directory.path()).expect("store"),
             KeyPredicate::prefix(wal_prefix(&namespace_id)),
         ));
-        let mut core = TestCore::unpaced();
-        core.config
-            .inline_content
-            .inline_content_wal_object_budget_bytes = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
-        let (_session, publisher) = session_publisher(store.clone(), &namespace_id, core).await;
-        recv_commit(
-            admit_commit(
-                &publisher,
-                &namespace_id,
-                create_directory_request("warmup", "warmup"),
-            ),
-            "warmup",
-        )
-        .await;
-        store.reset();
+        let (_session, publisher) = inline_limit_publisher(&store, &namespace_id).await;
         let half = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES / MAX_WAL_INLINE_CONTENT_BYTES / 2;
         let mut responses = Vec::new();
         for (name, count) in [("first", half), ("second", half + extra_values)] {
-            let values: Vec<_> = (0..count)
-                .map(|_| {
-                    InlineContent::new(
-                        loonfs_types::ContentId::generate(),
-                        Bytes::from(vec![1; MAX_WAL_INLINE_CONTENT_BYTES]),
-                        loonfs_types::ChecksumAlgorithm::Crc64nvme,
-                    )
-                })
-                .collect();
-            let request = CommitIntent {
-                commit_id: CommitId::parse(name).expect("commit"),
-                actor_id: loonfs_test_support::test_actor(),
-                subject: None,
-                message: None,
-                preconditions: Vec::new(),
-                operations: values
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| FilesystemOperation::PutFile {
-                        path: AbsolutePath::parse(format!("/{name}-{index}")).expect("path"),
-                        content: loonfs_types::FileContent::Ref(value.content_ref().clone()),
-                        behavior: DestinationBehavior::NoReplace,
-                        expected_inode_id: None,
-                        expected_revision_no: None,
-                    })
-                    .collect(),
-            };
             responses.push(
-                try_admit_candidate(
-                    &publisher,
-                    &namespace_id,
-                    CommitCandidate::with_inline_content(request, Vec::new(), values),
-                )
-                .expect("admit"),
+                try_admit_candidate(&publisher, &namespace_id, inline_put_candidate(name, count))
+                    .expect("admit"),
             );
         }
         let expected_batches = if extra_values == 0 { 1 } else { 2 };
@@ -927,6 +881,249 @@ async fn queued_copies_of_a_small_file_split_into_batches_at_the_inline_limit() 
         recv_commit(response, "copy").await;
     }
     assert_eq!(store.count(OperationSelector::PutCreateIfAbsent), 2);
+    publisher.wait_for_worker().await;
+}
+
+/// Returns a candidate that puts `count` files of 256 KiB each with inline
+/// content, under paths that start with `name`.
+fn inline_put_candidate(name: &str, count: usize) -> CommitCandidate {
+    use loonfs_core::publish::InlineContent;
+    use loonfs_types::format::wal::MAX_WAL_INLINE_CONTENT_BYTES;
+
+    let values: Vec<_> = (0..count)
+        .map(|_| {
+            InlineContent::new(
+                loonfs_types::ContentId::generate(),
+                Bytes::from(vec![1; MAX_WAL_INLINE_CONTENT_BYTES]),
+                loonfs_types::ChecksumAlgorithm::Crc64nvme,
+            )
+        })
+        .collect();
+    let request = CommitIntent {
+        commit_id: CommitId::parse(name).expect("commit"),
+        actor_id: loonfs_test_support::test_actor(),
+        subject: None,
+        message: None,
+        preconditions: Vec::new(),
+        operations: values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| FilesystemOperation::PutFile {
+                path: AbsolutePath::parse(format!("/{name}-{index}")).expect("path"),
+                content: loonfs_types::FileContent::Ref(value.content_ref().clone()),
+                behavior: DestinationBehavior::NoReplace,
+                expected_inode_id: None,
+                expected_revision_no: None,
+            })
+            .collect(),
+    };
+    CommitCandidate::with_inline_content(request, Vec::new(), values)
+}
+
+/// Joins every queued batch into one, as the queue would if its bounds
+/// estimated fewer bytes than the plans write.
+fn join_queued_batches(publisher: &NamespacePublisher) {
+    let mut state = publisher_state(publisher);
+    let mut joined = state.queue.pop_front().expect("a queued batch");
+    while let Some(batch) = state.queue.pop_front() {
+        joined.wal_record_bytes_upper_bound += batch.wal_record_bytes_upper_bound;
+        joined.inline_content_bytes += batch.inline_content_bytes;
+        joined.candidates.extend(batch.candidates);
+    }
+    state.queue.push_back(joined);
+}
+
+/// Returns a publisher whose WAL objects take the whole inline limit, after
+/// a first commit, with `store` reset, so that it records only later puts.
+async fn inline_limit_publisher(
+    store: &Arc<RecordingStore<LocalFsStore>>,
+    namespace_id: &NamespaceId,
+) -> (TestSession, NamespacePublisher) {
+    use loonfs_types::format::wal::MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
+
+    let mut core = TestCore::unpaced();
+    core.config
+        .inline_content
+        .inline_content_wal_object_budget_bytes = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
+    let (session, publisher) = session_publisher(store.clone(), namespace_id, core).await;
+    recv_commit(
+        admit_commit(
+            &publisher,
+            namespace_id,
+            create_directory_request("warmup", "warmup"),
+        ),
+        "warmup",
+    )
+    .await;
+    store.reset();
+    (session, publisher)
+}
+
+/// Checks that a commit that the queue puts in one batch with another, by
+/// their bounds before planning, commits in the next WAL object when the
+/// layouts that its plan adds leave no room for it in the first. A's access
+/// updates take the bound of the two commits to just under one WAL object,
+/// and each of B's file creates adds a layout of one extent to B's plan, so
+/// A fills the first WAL object and B commits in the second.
+#[tokio::test]
+async fn a_commit_whose_planned_layouts_fill_the_wal_object_commits_in_the_next() {
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("full-batch").expect("namespace");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+    ));
+    let (session, publisher) =
+        session_publisher(store.clone(), &namespace_id, TestCore::unpaced()).await;
+    let upload = session._namespace.create_upload().await.expect("upload");
+    let staged = session
+        ._namespace
+        .put_upload_content(&upload.upload_id, b"content")
+        .await
+        .expect("stage content");
+    let shared = store.clone() as SharedStore;
+    let live_context = loonfs_core::test_support::namespace_store(&shared, &namespace_id)
+        .load_manifest_context()
+        .await
+        .expect("load the namespace's read context");
+    let prepared = loonfs_core::content::prepare_existing_content_ref(
+        &shared,
+        &live_context,
+        staged.content_ref().expect("staged content").clone(),
+    )
+    .await
+    .expect("prepare content");
+    store.reset();
+
+    let request = |name: &str, operations: Vec<FilesystemOperation>| CommitIntent {
+        commit_id: CommitId::parse(name).expect("commit"),
+        actor_id: loonfs_test_support::test_actor(),
+        subject: None,
+        message: None,
+        preconditions: Vec::new(),
+        operations,
+    };
+    let access_updates = |count: usize| {
+        let operations = (0..count)
+            .map(|_| FilesystemOperation::UpdateAccess {
+                path: AbsolutePath::parse("/").expect("path"),
+                boundary: false,
+                grants: Default::default(),
+                expected_inode_id: None,
+                expected_access_revision_no: None,
+            })
+            .collect();
+        CommitCandidate::new(request("a", operations))
+    };
+    let file_creates = |directories: usize| {
+        let operations = (0..20)
+            .map(|index| {
+                FilesystemOperation::create_file_by_inode(
+                    loonfs_types::ROOT_INODE_ID,
+                    loonfs_types::DisplayName::parse(format!("b-{index}")).expect("name"),
+                    loonfs_types::FileContent::Ref(prepared.content_ref().clone()),
+                )
+            })
+            .chain(
+                (0..directories).map(|index| FilesystemOperation::CreateDirectory {
+                    path: AbsolutePath::parse(format!("/d-{index}")).expect("path"),
+                    parents: false,
+                }),
+            )
+            .collect();
+        CommitCandidate::prepared(request("b", operations), vec![prepared.clone()])
+    };
+    // Size the two commits by their bounds before planning. A takes the
+    // room that B leaves, in whole access updates, and B takes what remains
+    // in directory creates, so the two bounds fall short of the WAL object
+    // by less than one directory create, which is fewer bytes than the 20
+    // layouts that B's plan adds.
+    let bound = |candidate: &CommitCandidate| candidate.wal_record_bytes_upper_bound();
+    let access_update_bytes = bound(&access_updates(2)) - bound(&access_updates(1));
+    let a_fields_bytes = bound(&access_updates(1)) - access_update_bytes;
+    let directory_bytes = bound(&file_creates(1)) - bound(&file_creates(0));
+    let room =
+        MAX_WAL_OBJECT_BYTES - WAL_OBJECT_OVERHEAD_BYTES - a_fields_bytes - bound(&file_creates(0));
+    let updates = room / access_update_bytes;
+    let directories = room % access_update_bytes / directory_bytes;
+    let (a, b) = (access_updates(updates), file_creates(directories));
+    assert!(
+        bound(&a) + bound(&b) + WAL_OBJECT_OVERHEAD_BYTES <= MAX_WAL_OBJECT_BYTES,
+        "the queue should put A and B in one batch"
+    );
+
+    let responses = [a, b]
+        .map(|candidate| try_admit_candidate(&publisher, &namespace_id, candidate).expect("admit"));
+    assert_eq!(queued_batch_sizes(&publisher), [2]);
+    let mut commits = Vec::new();
+    for response in responses {
+        let commit = recv_commit(response, "commit").await;
+        commits.push((commit.commit_id.as_str().to_owned(), commit.committed_seq));
+    }
+    assert_eq!(
+        commits,
+        [
+            ("a".to_owned(), CommitSeq(1)),
+            ("b".to_owned(), CommitSeq(2))
+        ]
+    );
+    assert_eq!(store.count(OperationSelector::PutCreateIfAbsent), 2);
+    publisher.wait_for_worker().await;
+}
+
+/// Checks that a commit that a full WAL object left out is planned before a
+/// commit that arrived after it. A and B, which each put 3 MiB of inline
+/// content, are one batch, and C arrives after them in a batch of its own.
+/// B goes back to the front of the queue, ahead of C, so A, B and C commit
+/// in arrival order, in three WAL objects.
+#[tokio::test]
+async fn a_commit_left_out_of_a_full_wal_object_is_planned_before_a_later_one() {
+    use loonfs_types::format::wal::{
+        MAX_WAL_INLINE_CONTENT_BYTES, MAX_WAL_OBJECT_INLINE_CONTENT_BYTES,
+    };
+
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("full-batch-order").expect("namespace");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+    ));
+    let (_session, publisher) = inline_limit_publisher(&store, &namespace_id).await;
+    // Three quarters of the WAL object's inline limit each, so that A and B
+    // fit one at a time and not together.
+    let values = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES / MAX_WAL_INLINE_CONTENT_BYTES * 3 / 4;
+    let mut responses = Vec::new();
+    for name in ["a", "b"] {
+        responses.push(
+            try_admit_candidate(
+                &publisher,
+                &namespace_id,
+                inline_put_candidate(name, values),
+            )
+            .expect("admit"),
+        );
+    }
+    join_queued_batches(&publisher);
+    responses.push(admit_commit(
+        &publisher,
+        &namespace_id,
+        create_directory_request("c", "c"),
+    ));
+    assert_eq!(queued_batch_sizes(&publisher), [2, 1]);
+    let mut commits = Vec::new();
+    for response in responses {
+        let commit = recv_commit(response, "commit").await;
+        commits.push((commit.commit_id.as_str().to_owned(), commit.committed_seq));
+    }
+    assert_eq!(
+        commits,
+        [
+            ("a".to_owned(), CommitSeq(2)),
+            ("b".to_owned(), CommitSeq(3)),
+            ("c".to_owned(), CommitSeq(4)),
+        ]
+    );
+    assert_eq!(store.count(OperationSelector::PutCreateIfAbsent), 3);
     publisher.wait_for_worker().await;
 }
 
