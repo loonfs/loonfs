@@ -63,7 +63,10 @@ pub const DEFAULT_MAX_MERGE_BYTES: NonZeroUsize = NonZeroUsize::new(512 * 1024 *
 /// times their planned WAL bytes or the memory that planning uses, whichever
 /// is larger. A merge whose reservation doesn't fit beside the others fails
 /// at once with `server_busy`, and a merge whose estimate exceeds the whole
-/// allowance fails with `merge_too_large`. Permit
+/// allowance fails with `merge_too_large`. The estimate is required, and a
+/// reservation's growth by the rows that the merge's plan keeps for the
+/// writer is optional. Without room for that growth, the merge drops the
+/// rows. Permit
 /// waits are first come, first served, whichever runtime they belong to. No
 /// runtime has a reserved share, so an idle runtime reserves nothing. A
 /// host that wants to isolate runtimes from each other gives them separate
@@ -322,7 +325,10 @@ impl ExecutionBudgetBuilder {
     /// merges while their reservations fit the allowance, and a merge whose
     /// reservation doesn't fit beside the others fails at once with
     /// `server_busy`. A merge whose estimate exceeds the whole allowance
-    /// fails with `merge_too_large`. Defaults to
+    /// fails with `merge_too_large`. A reservation also grows by the rows
+    /// that the merge's plan keeps for the writer when the allowance has room,
+    /// and otherwise the merge drops the rows, so that growth refuses
+    /// nothing. Defaults to
     /// [`DEFAULT_MAX_MERGE_BYTES`].
     pub fn max_merge_bytes(mut self, bytes: NonZeroUsize) -> Self {
         self.max_merge_bytes = bytes;

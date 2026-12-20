@@ -14,6 +14,7 @@ use loonfs_core::MergeRequest;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_test_support::stores::{request_lines, KeyPredicate, RecordingStore};
+use loonfs_types::format::manifest::MetadataRowFamily;
 use loonfs_types::{
     AbsolutePath, CommitSeq, ContentId, ContentLayout, DeleteDirectoryBehavior, ExtentObject,
     ManifestNo, MergeConflictKind,
@@ -1595,4 +1596,175 @@ async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap_at_the
         "the cycles reach the cap: {most_extents}"
     );
     assert_eq!(family.fresh_read(main, "/log").await, expected);
+}
+
+/// The families of the rows that a merge's plan keeps for the writer.
+const KEPT_FAMILIES: [MetadataRowFamily; 5] = [
+    MetadataRowFamily::Inodes,
+    MetadataRowFamily::DirentryBindings,
+    MetadataRowFamily::DirentryBindingsByChild,
+    MetadataRowFamily::Tombstones,
+    MetadataRowFamily::FileRevisions,
+];
+
+/// Returns a family on a runtime with no block cache, over a store that
+/// records its segment reads, whose fork creates `/b.txt`, replaces
+/// `/a.txt`, deletes `/d/x.txt`, and moves `/d/y.txt` to `/y.txt`, with
+/// `main`'s rows folded into its manifest's segments. Before the fork,
+/// `main` deletes `/d` and restores it, so each path through `/d` has a
+/// tombstone row to read, and the fork deletes the `/y.txt` of `main` before
+/// the move takes its name, so the move's name has a binding to read.
+async fn rows_family() -> (Family, Arc<RecordingStore<LocalFsStore>>) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let recording = Arc::new(RecordingStore::metadata_segments(
+        LocalFsStore::new(directory.path()).expect("store"),
+    ));
+    let store: crate::SharedObjectStore = recording.clone();
+    let runtime = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+        .writer_id(writer_id("merge-writer"))
+        .metadata_cache(crate::MetadataCache::builder().max_segment_bytes(0).build())
+        .build()
+        .await
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
+    let main_id = namespace_id("main");
+    runtime.create_namespace(&main_id).await.expect("main");
+    let main = runtime.open_namespace(&main_id).await.expect("open main");
+    for path in ["/a.txt", "/d/x.txt", "/d/y.txt", "/y.txt"] {
+        main.put_file(path, b"a").await.expect("seed");
+    }
+    let directory_id = main.stat("/d").await.expect("stat /d").inode_id;
+    let deleted = main
+        .delete_path_with_options(
+            "/d",
+            &DeleteOptions {
+                behavior: DeleteDirectoryBehavior::Recursive,
+                ..DeleteOptions::default()
+            },
+        )
+        .await
+        .expect("delete /d");
+    main.restore_deleted(directory_id, deleted.committed_seq)
+        .await
+        .expect("restore /d");
+    let fork_id = namespace_id("main-fork");
+    runtime
+        .fork_namespace(&main_id, &fork_id)
+        .await
+        .expect("fork");
+    let fork = runtime.open_namespace(&fork_id).await.expect("open fork");
+    fork.put_file("/b.txt", b"b").await.expect("create");
+    fork.put_file_with_options(
+        "/a.txt",
+        b"replaced",
+        &crate::PutFileOptions {
+            behavior: loonfs_types::DestinationBehavior::Replace,
+            ..crate::PutFileOptions::default()
+        },
+    )
+    .await
+    .expect("replace");
+    fork.delete_path("/d/x.txt").await.expect("delete");
+    fork.delete_path("/y.txt").await.expect("free the name");
+    fork.move_path("/d/y.txt", "/y.txt").await.expect("move");
+    main.fold_wal().await.expect("fold main");
+    let family = Family {
+        _directory: directory,
+        store,
+        runtime,
+        main,
+        fork,
+    };
+    (family, recording)
+}
+
+/// Runs `merge`, and returns the number of segment GETs of each kept
+/// family of `main`'s current manifest that it sent, then checks that
+/// [`rows_family`]'s merge changed `main`.
+async fn kept_family_reads<T>(
+    family: &Family,
+    recording: &RecordingStore<LocalFsStore>,
+    merge: impl std::future::Future<Output = Result<T>>,
+) -> std::collections::BTreeMap<MetadataRowFamily, usize> {
+    let families: std::collections::HashMap<String, MetadataRowFamily> =
+        loonfs_core::test_support::namespace_store(recording, family.main.id())
+            .load_current_manifest()
+            .await
+            .expect("manifest")
+            .payload()
+            .runs
+            .iter()
+            .flat_map(|run| &run.segments)
+            .filter(|segment| KEPT_FAMILIES.contains(&segment.family))
+            .map(|segment| {
+                (
+                    loonfs_objectstore::keys::metadata_segment_object_key(segment),
+                    segment.family,
+                )
+            })
+            .collect();
+    recording.reset();
+    merge.await.expect("merge");
+    let mut reads = std::collections::BTreeMap::new();
+    for key in recording.take_get_keys() {
+        if let Some(family) = families.get(&key) {
+            *reads.entry(*family).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(
+        family.main.read_file("/a.txt").await.expect("read").bytes,
+        b"replaced"
+    );
+    assert!(family.main.read_file("/y.txt").await.is_ok());
+    let deleted = family
+        .main
+        .read_file("/d/x.txt")
+        .await
+        .expect_err("deleted");
+    assert_eq!(deleted.code(), ErrorCode::PathNotFound);
+    reads
+}
+
+/// Checks that the runtime's writer plans a merge from the rows that the
+/// merge's plan kept. The runtime has no block cache, and `main`'s rows are
+/// in its manifest's segments, so the writer would read each row that the
+/// rows don't answer from the store. The merge creates, replaces, deletes,
+/// and moves files, and its publication sends no segment read of the inode,
+/// both binding, the tombstone, or the revision family.
+#[tokio::test]
+async fn the_writer_plans_a_merge_from_the_rows_that_its_plan_kept() {
+    let (family, recording) = rows_family().await;
+    let planned = family.plan(&family.request("merge")).await;
+    assert!(planned.candidate.loaded_rows().bytes() > 0);
+    let reads = kept_family_reads(
+        &family,
+        &recording,
+        family
+            .main
+            .submit_merge(planned.candidate, &planned.reservation),
+    )
+    .await;
+    assert!(reads.is_empty(), "{reads:?}");
+}
+
+/// Checks that a merge candidate committed through `commit_candidate`,
+/// which takes a fresh reservation that doesn't cover the candidate's rows,
+/// commits without them: the writer reads each kept family from the
+/// segments, and the merge changes `main` as it does with its rows.
+#[tokio::test]
+async fn a_merge_candidate_committed_through_commit_candidate_has_no_rows() {
+    let (family, recording) = rows_family().await;
+    let planned = family.plan(&family.request("merge")).await;
+    assert!(planned.candidate.loaded_rows().bytes() > 0);
+    drop(planned.reservation);
+    let reads = kept_family_reads(
+        &family,
+        &recording,
+        family.main.commit_candidate(planned.candidate),
+    )
+    .await;
+    assert!(
+        KEPT_FAMILIES.iter().all(|kept| reads.contains_key(kept)),
+        "{reads:?}"
+    );
 }

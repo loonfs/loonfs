@@ -8,7 +8,7 @@ use super::classify::Classifier;
 use super::operations::{BindingChange, InodePlan};
 use crate::commit::engine::TemporaryMove;
 use crate::error::{CoreError, Result};
-use crate::metadata::MetadataView;
+use crate::metadata::{MetadataView, MetadataViewSession};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::{
     AbsolutePath, CommitPrecondition, DestinationPrecondition, DisplayName, FilesystemOperation,
@@ -45,7 +45,9 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         holders: &HashMap<InodeId, InodeId>,
         depends_on: &HashMap<InodeId, Vec<InodeId>>,
     ) -> Result<MergeOperations> {
-        let edges = self.edges().await?;
+        // The classification's walks read these bindings through the
+        // target's session, which keeps them, so the edges come from there.
+        let edges = edges(&self.plans, self.target.session()).await?;
         let mut order = Order::new(&self.plans, holders, depends_on, edges, self.target.view());
         order.run().await?;
         let mut operations = order.operations;
@@ -61,46 +63,48 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
             preconditions: order.preconditions,
         })
     }
+}
 
-    /// Reads the merged-into namespace's edge of each inode that the merge
-    /// moves or deletes, of each existing parent that it creates or moves an
-    /// inode into, and of their ancestors.
-    async fn edges(&mut self) -> Result<HashMap<InodeId, Edge>> {
-        let mut starts = Vec::new();
-        for plan in &self.plans {
-            match &plan.binding {
-                Some(BindingChange::Move {
+/// Reads, through `session`, the merged-into namespace's edge of each inode
+/// that `plans` move or delete, of each existing parent that they create or
+/// move an inode into, and of their ancestors.
+async fn edges<S: ObjectStore + ?Sized>(
+    plans: &[InodePlan],
+    session: &mut MetadataViewSession<'_, '_, S>,
+) -> Result<HashMap<InodeId, Edge>> {
+    let mut starts = Vec::new();
+    for plan in plans {
+        match &plan.binding {
+            Some(BindingChange::Move {
+                parent_inode_id, ..
+            }) => starts.extend([plan.inode_id, *parent_inode_id]),
+            Some(
+                BindingChange::Create {
                     parent_inode_id, ..
-                }) => starts.extend([plan.inode_id, *parent_inode_id]),
-                Some(
-                    BindingChange::Create {
-                        parent_inode_id, ..
-                    }
-                    | BindingChange::RestoreDeleted {
-                        parent_inode_id, ..
-                    },
-                ) => starts.push(*parent_inode_id),
-                Some(BindingChange::Delete { .. }) => starts.push(plan.inode_id),
-                None => {}
-            }
+                }
+                | BindingChange::RestoreDeleted {
+                    parent_inode_id, ..
+                },
+            ) => starts.push(*parent_inode_id),
+            Some(BindingChange::Delete { .. }) => starts.push(plan.inode_id),
+            None => {}
         }
-        let view = self.target.view();
-        let mut edges = HashMap::new();
-        for start in starts {
-            let mut inode_id = start;
-            while !edges.contains_key(&inode_id) {
-                let Some(binding) = view.current_parent_binding_for_child(inode_id).await? else {
-                    break;
-                };
-                let Some(display_name) = binding.display_name() else {
-                    break;
-                };
-                edges.insert(inode_id, (binding.parent_inode_id, display_name.clone()));
-                inode_id = binding.parent_inode_id;
-            }
-        }
-        Ok(edges)
     }
+    let mut edges = HashMap::new();
+    for start in starts {
+        let mut inode_id = start;
+        while !edges.contains_key(&inode_id) {
+            let Some(binding) = session.current_parent_binding_for_child(inode_id).await? else {
+                break;
+            };
+            let Some(display_name) = binding.display_name() else {
+                break;
+            };
+            edges.insert(inode_id, (binding.parent_inode_id, display_name.clone()));
+            inode_id = binding.parent_inode_id;
+        }
+    }
+    Ok(edges)
 }
 
 /// Whether a binding change can run now.
@@ -591,5 +595,87 @@ impl<'p, 'v, S: ObjectStore + ?Sized> Order<'p, 'v, S> {
             .into_iter()
             .rev()
             .fold(AbsolutePath::root(), |path, name| path.join(name)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::memory::PlanningMemory;
+    use super::super::operations::{BindingChange, InodePlan};
+    use super::super::state::StateReader;
+    use super::super::MergeAllowance;
+    use crate::test_support::{namespace_store_with_segment_cache, writer_at, NamespaceFixture};
+    use loonfs_objectstore::local_fs_store::LocalFsStore;
+    use loonfs_test_support::stores::RecordingStore;
+    use loonfs_types::{FilesystemEvent, InodeKind, NamespaceId};
+    use std::num::NonZeroUsize;
+
+    /// The edges of a plan are the target's parent bindings that the
+    /// classification's walk of each inode read through the target's
+    /// session, so the edge walk looks each one up through the session,
+    /// which keeps it, and sends no segment read and no scan of a child's
+    /// bindings.
+    #[tokio::test]
+    async fn the_edges_come_from_the_bindings_that_the_classification_walked() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store =
+            RecordingStore::metadata_segments(LocalFsStore::new(directory.path()).expect("store"));
+        let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+        let fixture = NamespaceFixture::new(&store, &namespace_id, &writer_at("writer", 1));
+        fixture.create().await.expect("bootstrap");
+        let commit = fixture
+            .write_file_bytes("/p/q/f.txt", b"f", None)
+            .await
+            .expect("write file");
+        let file = commit
+            .events
+            .iter()
+            .find_map(|event| match event {
+                FilesystemEvent::FileCreated { inode_id, .. } => Some(*inode_id),
+                _ => None,
+            })
+            .expect("the file's inode");
+        fixture.folded_manifest().await.expect("fold the tail");
+        let namespace = namespace_store_with_segment_cache(&store, &namespace_id);
+        let view = namespace
+            .load_current_metadata_view()
+            .await
+            .expect("load metadata view");
+        let memory = PlanningMemory::new(MergeAllowance::unshared(NonZeroUsize::MAX, 5));
+        let mut target = StateReader::new(view.metadata_view(), &memory);
+        let state = target.state(file).await.expect("state").expect("a file");
+        let plans = [InodePlan {
+            inode_id: file,
+            kind: InodeKind::File,
+            binding: Some(BindingChange::Delete {
+                expected_binding_version: crate::binding_version::encode(
+                    state.edge().expect("a binding").binding,
+                    &namespace_id,
+                ),
+                expected_revision_no: None,
+            }),
+            updates: Vec::new(),
+            hidden: false,
+        }];
+
+        let session = target.session();
+        let before = session.counters;
+        store.reset();
+        let edges = super::edges(&plans, session).await.expect("edges");
+        let reads = store.take_get_keys();
+        assert!(reads.is_empty(), "{reads:?}");
+        // The file, `/p/q`, and `/p`.
+        assert_eq!(edges.len(), 3, "{edges:?}");
+        assert!(edges.contains_key(&file));
+        // The three, and the root, which has no parent binding.
+        let after = session.counters;
+        assert_eq!(
+            after.current_parent_binding_calls - before.current_parent_binding_calls,
+            4
+        );
+        assert_eq!(
+            after.direntry_child_scan_calls,
+            before.direntry_child_scan_calls
+        );
     }
 }

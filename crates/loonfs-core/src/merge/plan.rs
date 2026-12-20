@@ -68,7 +68,9 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// merge's reservation of the allowance to cover the planned bytes and
     /// the memory that the plan uses (see [`PlanningMemory`]), and returns
     /// `server_busy` when other merges' reservations leave no room for the
-    /// growth.
+    /// growth. The commit includes, as its loaded rows, the answers that the
+    /// plan read from `main`'s manifest, which the plan also charges to the
+    /// reservation when the allowance has room for them.
     #[allow(
         clippy::too_many_arguments,
         reason = "a merge and a replay commit share every input, and a replay commit adds the snapshot"
@@ -155,9 +157,16 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         )
         .await?;
         record.covered_ranges = covered_ranges;
+        // The reads of the target at its head keep the manifest's answers in
+        // the plan's rows, which the commit of the merge or the replay takes
+        // for the writer's plan. The other readers read other views, so they
+        // keep nothing.
         let mut classifier = Classifier {
             main,
-            target: StateReader::new(main.metadata_view(), &memory),
+            target: StateReader::new(
+                main.metadata_view().with_rows_to_load(memory.rows()),
+                &memory,
+            ),
             base: StateReader::new(
                 snapshot.unwrap_or(main).metadata_view_at(fork_point_seq),
                 &memory,
@@ -186,6 +195,9 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 report: Vec::new(),
             }),
         };
+        // The steps after each inode's classification read the target
+        // without a report, so each step ends by charging the rows that it
+        // read.
         with_split_hint(
             classifier.classify(touched).await,
             fork_view,
@@ -194,6 +206,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             allowance,
         )
         .await?;
+        memory.charge_rows();
         let targets = with_split_hint(
             classifier.check_targets().await,
             fork_view,
@@ -202,6 +215,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             allowance,
         )
         .await?;
+        memory.charge_rows();
         if classifier.replay.is_some() {
             with_split_hint(
                 classifier.skip_conflicts(&targets).await,
@@ -211,6 +225,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 allowance,
             )
             .await?;
+            memory.charge_rows();
         }
         let MergeOperations {
             operations,
@@ -220,6 +235,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         } = classifier
             .order(&targets.holders, &targets.depends_on)
             .await?;
+        memory.charge_rows();
         let moves_or_deletes_a_directory = classifier.plans.iter().any(|plan| {
             plan.kind == InodeKind::Directory
                 && matches!(
@@ -298,6 +314,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             allowance,
         )
         .await?;
+        let candidate = candidate.with_loaded_rows(memory.rows().take());
         Ok(PlannedMergeCommit {
             candidate,
             record,

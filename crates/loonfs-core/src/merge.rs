@@ -172,9 +172,7 @@ impl MergeAllowance {
                 split_at_seq: None,
             });
         }
-        let estimated_bytes = planned_bytes
-            .saturating_mul(self.peak_per_planned_byte)
-            .max(working_bytes);
+        let estimated_bytes = self.estimated_bytes(planned_bytes, working_bytes);
         if estimated_bytes > self.max_bytes.get() {
             return Err(CoreError::MergeTooLarge {
                 bound: MergeBound::MergeAllowance,
@@ -187,6 +185,32 @@ impl MergeAllowance {
             return Err(CoreError::ServerBusy);
         }
         Ok(())
+    }
+
+    /// Grows the merge's reservation to the merge's estimate, as
+    /// [`Self::check`] computes it, plus `rows_bytes`, the weight of the rows
+    /// that the merge's plan keeps for the writer's plan, and returns
+    /// whether the allowance had room. A growth without room leaves the
+    /// reservation as it was and refuses nothing, because the merge then
+    /// drops its rows.
+    pub(crate) fn grow_with_rows(
+        &self,
+        planned_bytes: usize,
+        working_bytes: usize,
+        rows_bytes: usize,
+    ) -> bool {
+        let bytes = self
+            .estimated_bytes(planned_bytes, working_bytes)
+            .saturating_add(rows_bytes);
+        bytes <= self.max_bytes.get() && self.reservation.grow(bytes)
+    }
+
+    /// Returns the merge's estimate: the larger of `peak_per_planned_byte`
+    /// times the planned bytes and the working bytes.
+    fn estimated_bytes(&self, planned_bytes: usize, working_bytes: usize) -> usize {
+        planned_bytes
+            .saturating_mul(self.peak_per_planned_byte)
+            .max(working_bytes)
     }
 
     /// Returns this allowance with an unshared reservation, for a measure
@@ -310,8 +334,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// merge's content expire `OPERATION_SNAPSHOT_TTL_MS` after
     /// `prepared_at_ms`.
     ///
-    /// `fork_context` is a read of the fork through a snapshot of its
-    /// manifest, so it has no WAL tail, and the range ends at the head of
+    /// `context` reads this namespace at its head, and for a context that
+    /// reads below the head, the plan returns `invalid_request` before it
+    /// reads anything. `fork_context` is a read of the fork through a snapshot of
+    /// its manifest, so it has no WAL tail, and the range ends at the head of
     /// that manifest unless the request sets an earlier `through_seq`. Any
     /// other `fork_context` panics, because it would give the commit layouts
     /// that no snapshot roots. Before
@@ -346,6 +372,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         allowance: MergeAllowance,
     ) -> Result<MergePlan> {
         assert_fork_read_at_a_snapshot(fork_context);
+        ensure_read_at_head(context)?;
         let main = self.namespace.load_metadata_view(context).await?;
         let fork_view = fork.namespace.load_metadata_view(fork_context).await?;
         let range = range_start(&main, &fork_view, request, &main.head().namespace_id).await?;
@@ -620,6 +647,25 @@ pub(crate) async fn ensure_ranges_continue<S: ObjectStore + ?Sized>(
         }
     }
     Ok(())
+}
+
+/// Returns `invalid_request` when `context`, a read of the namespace that a
+/// merge or a rebase's replay commit goes into, reads below the namespace's
+/// head. The plan's preconditions and its loaded rows are of the head, and
+/// no caller plans against an earlier state.
+pub(crate) fn ensure_read_at_head(context: &RuntimeReadContext) -> Result<()> {
+    let head_seq = context.read_basis().head.seq;
+    if context.visible_seq() == head_seq {
+        return Ok(());
+    }
+    Err(CoreError::InvalidMerge {
+        param: "context",
+        message: format!(
+            "the plan reads the namespace that the commit goes into at its head, {head_seq}, \
+             not at {}",
+            context.visible_seq()
+        ),
+    })
 }
 
 /// Panics unless `fork_context` is a read through a snapshot. Every layout

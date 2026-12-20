@@ -521,6 +521,9 @@ impl Namespace<Writable> {
     ) -> Result<Commit> {
         let candidate = candidate.with_actor(self.core.mutation_actor()?.clone());
         if candidate.is_merge() {
+            // A fresh reservation covers the merge's estimate and not the rows
+            // that its plan kept, so the merge is submitted without them.
+            candidate.loaded_rows().clear();
             let reservation = self.session().reserve_merge()?;
             return Ok(self
                 .submit_merge(candidate, &reservation)

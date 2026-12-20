@@ -190,8 +190,8 @@ impl NamespacePublisher {
             .iter()
             .map(|candidate| (candidate.enqueued_at, candidate.write_stop_wait_recorded))
             .collect();
-        // A copy of each candidate that the engine refused at the write stop,
-        // so the commit can wait in the queue.
+        // Each candidate that the engine refused at the write stop, so the
+        // commit can wait in the queue.
         let mut stopped = vec![None; candidates.len()];
         let (requests, candidates): (Vec<_>, Vec<_>) = candidates
             .into_iter()
@@ -454,8 +454,10 @@ impl NamespacePublisher {
     /// whose result is retryable, for at most `MAX_CONTENTION_ATTEMPTS`
     /// attempts. Returns each candidate's result and the number of retries.
     ///
-    /// Records in `stopped` a copy of each candidate that the engine refused
-    /// at the write stop, so the commit can wait in the queue.
+    /// Moves into `stopped` each candidate that the engine refused at the
+    /// write stop, so the commit can wait in the queue. The wait can end
+    /// with no new manifest, when the session's fold fails, so the candidate
+    /// keeps its loaded rows.
     async fn publish_attempts(
         &self,
         candidates: Vec<CommitCandidate>,
@@ -484,13 +486,24 @@ impl NamespacePublisher {
                     .map(|_| Err(CoreError::ShuttingDown))
                     .collect(),
             };
-            for ((index, candidate), result) in indices.iter().zip(&candidates).zip(&observed) {
-                if result.as_ref().err().is_some_and(is_maintenance_required) {
-                    stopped[*index] = Some(candidate.clone());
+            let refused: Vec<_> = observed
+                .iter()
+                .map(|result| result.as_ref().err().is_some_and(is_maintenance_required))
+                .collect();
+            let retried: Vec<_> =
+                settle_publish_attempt(&mut results, indices.iter().copied().zip(0..), observed)
+                    .into_iter()
+                    .map(|(_, position)| position)
+                    .collect();
+            // A refusal at the write stop isn't retried, so each candidate
+            // goes to at most one of the two lists, and none is copied.
+            for (position, (index, candidate)) in indices.into_iter().zip(candidates).enumerate() {
+                if refused[position] {
+                    stopped[index] = Some(candidate);
+                } else if retried.contains(&position) {
+                    pending.push((index, candidate));
                 }
             }
-            pending =
-                settle_publish_attempt(&mut results, indices.into_iter().zip(candidates), observed);
             if pending.is_empty() || attempt + 1 == MAX_CONTENTION_ATTEMPTS {
                 break;
             }

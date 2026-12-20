@@ -174,7 +174,8 @@ pub const MAX_BLOCK_MEMO_BYTES: usize = 2 * 1024 * 1024;
 /// a pool at 20 bits for each object name.
 pub const MAX_COLLECTION_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum weight of the rows that one commit request keeps from its load.
+/// Maximum weight of the rows that one ordinary commit request keeps from
+/// its load.
 ///
 /// The request's caller loads the rows before the request is queued (see
 /// [`crate::metadata::LoadedRows`]). An answer past the limit isn't kept,
