@@ -78,19 +78,6 @@ pub(crate) fn hash_map_table_bytes<K, V>(map: &HashMap<K, V>) -> usize {
     hash_table_bytes::<(K, V)>(map.capacity())
 }
 
-/// The table that `std`'s hash map has once it has room for one more
-/// entry: the table for its capacity, or for a full map, the table that
-/// its growth allocates, with twice the buckets.
-pub(crate) fn hash_map_table_bytes_with_room<K, V>(map: &HashMap<K, V>) -> usize {
-    let capacity = match map.capacity() {
-        capacity if map.len() < capacity => capacity,
-        0 => 3,
-        capacity if capacity < 7 => 7,
-        capacity => capacity / 7 * 8 * 2 / 8 * 7,
-    };
-    hash_table_bytes::<(K, V)>(capacity)
-}
-
 /// The table `std`'s hash set allocates for its capacity, laid out as the
 /// map's.
 pub(crate) fn hash_set_table_bytes<K>(set: &HashSet<K>) -> usize {
