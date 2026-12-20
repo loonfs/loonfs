@@ -1294,20 +1294,16 @@ async fn the_merges_subject_has_to_read_the_forks_change() {
         .expect("an administrator can read it");
 }
 
-/// Records each estimate that a merge's reservation of the allowance grows
-/// to, and apart from them each growth to an estimate plus the rows that
-/// the plan keeps, and admits every growth.
+/// Records each size that a merge's reservation of the allowance grows to,
+/// and admits every growth. Once the plan keeps rows, each report grows the
+/// reservation to the merge's estimate and then to the estimate plus the
+/// rows, so consecutive estimates are one or two growths apart.
 #[derive(Default)]
-struct RecordedReservation(std::sync::Mutex<Vec<usize>>, std::sync::Mutex<Vec<usize>>);
+struct RecordedReservation(std::sync::Mutex<Vec<usize>>);
 
 impl MergeReservation for RecordedReservation {
     fn grow(&self, estimated_bytes: usize) -> bool {
-        self.0.lock().expect("estimates lock").push(estimated_bytes);
-        true
-    }
-
-    fn grow_with_rows(&self, bytes: usize) -> bool {
-        self.1.lock().expect("growths lock").push(bytes);
+        self.0.lock().expect("growths lock").push(estimated_bytes);
         true
     }
 }
@@ -1323,13 +1319,13 @@ impl RecordedReservation {
         }
     }
 
-    /// Returns the increase of each estimate over the one before it.
+    /// Returns, in order, the increase of each growth over the two growths
+    /// before it, so a step from one estimate to the next is among them.
     fn steps(&self) -> Vec<(usize, usize)> {
-        self.0
-            .lock()
-            .expect("estimates lock")
-            .windows(2)
-            .map(|pair| (pair[0], pair[1].saturating_sub(pair[0])))
+        let growths = self.0.lock().expect("growths lock").clone();
+        (1..growths.len())
+            .flat_map(|at| (at.saturating_sub(2)..at).map(move |from| (from, at)))
+            .map(|(from, at)| (growths[from], growths[at].saturating_sub(growths[from])))
             .collect()
     }
 }
@@ -3407,23 +3403,18 @@ const ROWS_PEAK_PER_PLANNED_BYTE: usize = 1_000;
 
 /// Checks that a merge whose allowance has room for its estimate and not
 /// for its rows commits without rows, and commits the same change as with
-/// them. The allowance is the largest estimate that the merge's plan grows
-/// its reservation to, which a plan admits today.
+/// them. The allowance is one byte below the largest growth of the merge's
+/// reservation, which is a growth to an estimate plus the rows, so every
+/// estimate fits and those rows don't.
 #[tokio::test]
 async fn a_merge_without_room_for_its_rows_commits_without_them() {
     let mut family = changed_family().await;
     let recorded = Arc::new(RecordedReservation::default());
     family.allowance = recorded.allowance(ROWS_PEAK_PER_PLANNED_BYTE);
     family.plan(None).await.expect("plan");
-    let estimate = *recorded
-        .0
-        .lock()
-        .expect("estimates lock")
-        .iter()
-        .max()
-        .expect("an estimate");
+    let largest = *recorded.0.lock().expect("growths lock").iter().max().expect("a growth");
     family.allowance = MergeAllowance::unshared(
-        std::num::NonZeroUsize::new(estimate).expect("nonzero"),
+        std::num::NonZeroUsize::new(largest - 1).expect("nonzero"),
         ROWS_PEAK_PER_PLANNED_BYTE,
     );
     let candidate = family
@@ -3452,7 +3443,7 @@ async fn a_merge_without_room_for_its_rows_commits_without_them() {
 /// Checks that when the allowance has room, a merge's reservation covers
 /// its estimate and its rows: the plan's last report grows the reservation
 /// to its estimate, and then to that estimate plus the weight of the rows
-/// that the merge's commit carries.
+/// that the merge's commit includes.
 #[tokio::test]
 async fn a_merges_reservation_covers_its_estimate_and_its_rows() {
     let mut family = changed_family().await;
@@ -3466,18 +3457,10 @@ async fn a_merges_reservation_covers_its_estimate_and_its_rows() {
         .expect("no conflict");
     let rows = candidate.loaded_rows().bytes();
     assert!(rows > 0);
-    let estimate = *recorded
-        .0
-        .lock()
-        .expect("estimates lock")
-        .last()
-        .expect("an estimate");
-    let with_rows = *recorded
-        .1
-        .lock()
-        .expect("growths lock")
-        .last()
-        .expect("a growth with the rows");
+    let growths = recorded.0.lock().expect("growths lock").clone();
+    let [.., estimate, with_rows] = growths[..] else {
+        panic!("two growths: {growths:?}");
+    };
     assert_eq!(with_rows, estimate + rows);
 }
 

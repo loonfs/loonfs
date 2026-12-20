@@ -990,19 +990,16 @@ async fn a_merge_writes_an_inline_extent_to_one_object() {
     }
 }
 
-/// Records each estimate that a merge's reservation grows to, and admits
-/// every growth, including each growth to an estimate plus the plan's rows,
-/// which it doesn't record.
+/// Records each size that a merge's reservation grows to, and admits every
+/// growth. Once the plan keeps rows, each report grows the reservation to
+/// the estimate and then to the estimate plus the rows, so consecutive
+/// estimates are one or two growths apart.
 #[derive(Default)]
 struct RecordedReservation(std::sync::Mutex<Vec<usize>>);
 
 impl crate::MergeReservation for RecordedReservation {
     fn grow(&self, estimated_bytes: usize) -> bool {
-        self.0.lock().expect("estimates lock").push(estimated_bytes);
-        true
-    }
-
-    fn grow_with_rows(&self, _bytes: usize) -> bool {
+        self.0.lock().expect("growths lock").push(estimated_bytes);
         true
     }
 }
@@ -1043,11 +1040,12 @@ async fn a_merge_whose_layouts_pass_the_allowance_is_refused_before_it_writes() 
     .await
     .expect("plan the merge");
     let layouts = PEAK_PER_PLANNED_BYTE * 2 * crate::commit::wal_size::layout_bytes(1);
-    let estimates = recorded.0.lock().expect("estimates lock").clone();
-    let (operations, with_layouts) = estimates
-        .windows(2)
-        .find_map(|pair| (pair[1] == pair[0] + layouts).then_some((pair[0], pair[1])))
-        .unwrap_or_else(|| panic!("no step adds the two layouts: {estimates:?}"));
+    let growths = recorded.0.lock().expect("growths lock").clone();
+    let (operations, with_layouts) = (1..growths.len())
+        .flat_map(|at| (at.saturating_sub(2)..at).map(move |from| (from, at)))
+        .map(|(from, at)| (growths[from], growths[at]))
+        .find(|(from, at)| *at == from + layouts)
+        .unwrap_or_else(|| panic!("no step adds the two layouts: {growths:?}"));
 
     main.store.reset();
     let error = main

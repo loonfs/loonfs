@@ -305,13 +305,10 @@ impl AdmissionPermit {
         }
         grown
     }
+}
 
-    /// Grows the reservation of the merge that this permit admits to at
-    /// least `bytes`, and returns whether the merge allowance had room. Only
-    /// a growth is reported: a refused growth is `MergeAllowanceInUse`, which
-    /// the refusal counter doesn't record, whether the merge then returns
-    /// `server_busy` or only drops its rows.
-    fn grow_merge(&self, bytes: usize) -> bool {
+impl MergeReservation for AdmissionPermit {
+    fn grow(&self, estimated_bytes: usize) -> bool {
         let change = {
             let mut charge = self
                 .charge
@@ -322,35 +319,22 @@ impl AdmissionPermit {
                 "only a merge's permit should reserve the merge allowance"
             );
             let reserved_bytes = charge.reserved_merge_bytes();
-            if bytes <= reserved_bytes {
+            if estimated_bytes <= reserved_bytes {
                 return true;
             }
             let change = self
                 .admission
                 .budget
-                .grow_merge_reservation(reserved_bytes, bytes);
+                .grow_merge_reservation(reserved_bytes, estimated_bytes);
             if matches!(change, AdmissionChange::Admitted(_)) {
                 *charge = AdmissionCharge::Merge {
-                    reserved_bytes: bytes,
+                    reserved_bytes: estimated_bytes,
                 };
             }
             change
         };
-        let grown = matches!(change, AdmissionChange::Admitted(_));
-        if grown {
-            self.admission.budget.report_admission(change);
-        }
-        grown
-    }
-}
-
-impl MergeReservation for AdmissionPermit {
-    fn grow(&self, estimated_bytes: usize) -> bool {
-        self.grow_merge(estimated_bytes)
-    }
-
-    fn grow_with_rows(&self, bytes: usize) -> bool {
-        self.grow_merge(bytes)
+        self.admission.budget.report_admission(change);
+        matches!(change, AdmissionChange::Admitted(_))
     }
 }
 
