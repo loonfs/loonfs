@@ -198,6 +198,92 @@ fn every_one_of_is_a_discriminated_non_null_union() {
 }
 
 #[test]
+fn schemas_reject_the_unknown_fields_that_the_server_rejects() {
+    let spec: Value = serde_json::from_str(
+        &std::fs::read_to_string(OPENAPI_JSON_PATH).expect("read static openapi json"),
+    )
+    .expect("parse openapi json");
+    let schemas = spec
+        .get("components")
+        .and_then(|components| components.get("schemas"))
+        .and_then(Value::as_object)
+        .expect("openapi schemas object");
+    fn decodes<T: serde::de::DeserializeOwned>(payload: Value) -> bool {
+        serde_json::from_value::<T>(payload).is_ok()
+    }
+    let conflict: fn(Value) -> bool = decodes::<loonfs_types::MergeConflict>;
+    let job: fn(Value) -> bool = decodes::<loonfs_types::RunMaintenanceJobRequest>;
+    let version: fn(Value) -> bool = decodes::<loonfs_types::MergeConflictVersion>;
+    let inode_id = loonfs_types::inode_id::EXAMPLE;
+    let path = json!({"path": "/docs"});
+
+    for (schema_name, decode, accepted, rejected) in [
+        (
+            "MergeConflict",
+            conflict,
+            json!({"kind": "dependency", "inode_id": inode_id, "dependency": path}),
+            json!({"kind": "dependency", "inode_id": inode_id, "dependency": path, "target": path}),
+        ),
+        (
+            "MergeConflict",
+            conflict,
+            json!({"kind": "content", "inode_id": inode_id, "target": path}),
+            json!({"kind": "content", "inode_id": inode_id, "dependency": path}),
+        ),
+        (
+            "RunMaintenanceJobRequest",
+            job,
+            json!({"kind": "gc"}),
+            json!({"kind": "gc", "older_than_ms": 1}),
+        ),
+        (
+            "MergeConflictVersion",
+            version,
+            path.clone(),
+            json!({"path": "/docs", "size_bytes": 1}),
+        ),
+    ] {
+        assert!(decode(accepted.clone()), "the server rejects {accepted}");
+        assert!(
+            schema_admits_fields(schemas, schema_name, &accepted),
+            "`{schema_name}` rejects {accepted}"
+        );
+        assert!(!decode(rejected.clone()), "the server accepts {rejected}");
+        assert!(
+            !schema_admits_fields(schemas, schema_name, &rejected),
+            "`{schema_name}` admits {rejected}"
+        );
+    }
+}
+
+/// Returns whether the payload's field names pass the `additionalProperties` keyword of the
+/// schema, or of the union variant that the payload's tag selects.
+fn schema_admits_fields(
+    schemas: &serde_json::Map<String, Value>,
+    schema_name: &str,
+    payload: &Value,
+) -> bool {
+    let mut schema = &schemas[schema_name];
+    if let Some(discriminator) = schema.get("discriminator") {
+        let tag = payload[discriminator["propertyName"]
+            .as_str()
+            .expect("discriminator property name")]
+        .as_str()
+        .expect("payload tag");
+        let reference = discriminator["mapping"][tag]
+            .as_str()
+            .expect("discriminator mapping for the payload's tag");
+        schema = component_schema_for_ref(schemas, reference).expect("variant component");
+    }
+    schema.get("additionalProperties") != Some(&json!(false))
+        || payload
+            .as_object()
+            .expect("payload object")
+            .keys()
+            .all(|field| schema["properties"].get(field).is_some())
+}
+
+#[test]
 fn no_schema_a_response_reaches_admits_null() {
     let spec: Value = serde_json::from_str(
         &std::fs::read_to_string(OPENAPI_JSON_PATH).expect("read static openapi json"),

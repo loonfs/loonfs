@@ -270,6 +270,11 @@ impl NamedSchemas {
                 member.get("allOf").is_none() && member.get("oneOf").is_none(),
                 "flattened member must be an object"
             );
+            // Utoipa doesn't write `additionalProperties: false` on an `allOf`, so a member
+            // that rejects unknown fields keeps the merged object closed, as serde does.
+            if member["additionalProperties"] == json!(false) {
+                schema["additionalProperties"] = json!(false);
+            }
             merge_fields(&mut schema, member);
         }
         schema

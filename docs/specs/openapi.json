@@ -3905,6 +3905,7 @@
         ]
       },
       "MergeConflictAccess": {
+        "additionalProperties": false,
         "description": "The inode's current access row was committed after the fork point by a commit that isn't a\nmerge of this fork.",
         "properties": {
           "base": {
@@ -3937,6 +3938,7 @@
         "type": "object"
       },
       "MergeConflictAttributes": {
+        "additionalProperties": false,
         "description": "The inode's current attribute row was committed after the fork point by a commit that\nisn't a merge of this fork.",
         "properties": {
           "base": {
@@ -3969,6 +3971,7 @@
         "type": "object"
       },
       "MergeConflictBinding": {
+        "additionalProperties": false,
         "description": "The inode's current binding was committed after the fork point by a commit that isn't a\nmerge of this fork.",
         "properties": {
           "base": {
@@ -4001,6 +4004,7 @@
         "type": "object"
       },
       "MergeConflictContent": {
+        "additionalProperties": false,
         "description": "The file's current revision was committed after the fork point by a commit that isn't a\nmerge of this fork.",
         "properties": {
           "base": {
@@ -4033,6 +4037,7 @@
         "type": "object"
       },
       "MergeConflictDependency": {
+        "additionalProperties": false,
         "description": "The change depends on a change that a rebase's replay commit skipped: a create, a\nrestore, or a move into a directory whose create or restore was skipped, or the delete of\na directory that still contains an inode whose move out of it was skipped.",
         "properties": {
           "base": {
@@ -4066,6 +4071,7 @@
         "type": "object"
       },
       "MergeConflictName": {
+        "additionalProperties": false,
         "description": "Another inode has the name that the fork's create or move needs. `target` is the version\nof that inode.",
         "properties": {
           "base": {
@@ -4098,6 +4104,7 @@
         "type": "object"
       },
       "MergeConflictSubtree": {
+        "additionalProperties": false,
         "description": "Something below a directory that the fork deleted or moved changed after the fork point.",
         "properties": {
           "base": {
@@ -4130,6 +4137,7 @@
         "type": "object"
       },
       "MergeConflictVersion": {
+        "additionalProperties": false,
         "description": "One version of an inode in a merge conflict.",
         "properties": {
           "content_ref": {
@@ -4151,6 +4159,7 @@
         "type": "object"
       },
       "MergeConflictVisibility": {
+        "additionalProperties": false,
         "description": "A deletion hides the inode or one of its ancestors, or the parent that an inode that the\nfork created or moved needs.",
         "properties": {
           "base": {
@@ -5415,6 +5424,7 @@
         ]
       },
       "RunMaintenanceJobRequestGc": {
+        "additionalProperties": false,
         "description": "A garbage collection job for aged, unreferenced objects, which also collects the grep\nindex's objects when the deployment maintains a grep index.",
         "properties": {
           "kind": {
@@ -5430,6 +5440,7 @@
         "type": "object"
       },
       "RunMaintenanceJobRequestInstall": {
+        "additionalProperties": false,
         "description": "A job that installs a build result that another process built and wrote to the\nnamespace's store.",
         "properties": {
           "build_id": {
@@ -5450,6 +5461,7 @@
         "type": "object"
       },
       "RunMaintenanceJobRequestMetadata": {
+        "additionalProperties": false,
         "description": "A job that folds the WAL tail and compacts metadata until nothing is due, or until the job\nreaches its work limit.",
         "properties": {
           "kind": {
@@ -5471,6 +5483,7 @@
         "type": "object"
       },
       "RunMaintenanceJobRequestRetention": {
+        "additionalProperties": false,
         "description": "A job that advances the retention floor toward the folded manifest head, or toward the\ntarget that the request sets.\n\nThe floor doesn't pass a commit that's less than 24 hours old.",
         "properties": {
           "kind": {
@@ -5490,6 +5503,7 @@
         "type": "object"
       },
       "RunMaintenanceJobRequestRetentionWindow": {
+        "additionalProperties": false,
         "description": "A job that sets or clears the namespace's retention window.",
         "properties": {
           "kind": {
@@ -5730,6 +5744,7 @@
         ]
       },
       "RunPoolMaintenanceJobRequestGc": {
+        "additionalProperties": false,
         "description": "A garbage collection job for the pool's aged, unreferenced content objects and upload\nrecords.",
         "properties": {
           "kind": {
