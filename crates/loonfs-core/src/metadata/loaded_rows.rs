@@ -5,7 +5,7 @@
 use super::durable_cache::ParentNameCacheKey;
 use super::view_revisions::LayoutHead;
 use super::{DirentryBindingRecord, InodeRecord, RevisionRecord, SubtreeTombstoneRecord};
-use crate::heap_bytes::HeapBytes;
+use crate::heap_bytes::{hash_map_table_bytes, hash_map_table_bytes_with_room, HeapBytes};
 use crate::limits::MAX_LOADED_ROWS_BYTES;
 use loonfs_types::format::control::ManifestRef;
 use loonfs_types::format::manifest::NamespaceManifestEnvelope;
@@ -61,6 +61,9 @@ struct Rows {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ManifestAnswers {
     manifest: ManifestRef,
+    /// The weight of the answers: this value's own size, each map's table
+    /// for its capacity, as the other charged maps count it, and the heap
+    /// that each key and answer own.
     bytes: usize,
     pub(super) inodes: HashMap<InodeId, Option<InodeRecord>>,
     pub(super) binds_for_parent_name: HashMap<ParentNameCacheKey, Vec<DirentryBindingRecord>>,
@@ -116,7 +119,8 @@ impl LoadedRows {
     }
 
     /// Keeps `answer`, found for `key` in the segments of `manifest`, unless
-    /// it would take the rows past their bound.
+    /// it would take the rows past their bound, counting the larger table
+    /// that a full map grows to.
     pub(super) fn keep<K: Eq + Hash + HeapBytes, V: HeapBytes>(
         &self,
         manifest: &NamespaceManifestEnvelope,
@@ -138,12 +142,19 @@ impl LoadedRows {
             is_manifest(&answers.manifest, manifest),
             "a request's rows are loaded through one view of one manifest"
         );
-        let total = answers
-            .bytes
-            .saturating_add(size_of::<(K, V)>() + key.heap_bytes() + answer.heap_bytes());
-        if total <= max_bytes && answers_of(answers).insert(key, answer).is_none() {
-            answers.bytes = total;
+        let entry_bytes = key.heap_bytes() + answer.heap_bytes();
+        let bytes = answers.bytes;
+        let map = answers_of(answers);
+        let table_bytes = hash_map_table_bytes(map);
+        let total = (bytes - table_bytes)
+            .saturating_add(hash_map_table_bytes_with_room(map))
+            .saturating_add(entry_bytes);
+        if map.contains_key(&key) || total > max_bytes {
+            return;
         }
+        map.insert(key, answer);
+        let grown_bytes = hash_map_table_bytes(map);
+        answers.bytes = bytes - table_bytes + grown_bytes + entry_bytes;
     }
 
     /// Drops every answer, after a load panics or when the request's

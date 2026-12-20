@@ -690,9 +690,10 @@ mod tests {
         assert!(with_rows.is_ok(), "{with_rows:?}");
     }
 
-    /// The answer that an append's load keeps for a chain's head adds less
-    /// than 256 bytes to the request's loaded rows, not the size of the
-    /// chain's layout row, whose inline extent here is at least 60 KiB.
+    /// The answer that an append's load keeps for a chain's head, with the
+    /// table of the map that keeps it, adds less than 512 bytes to the
+    /// request's loaded rows, not the size of the chain's layout row, whose
+    /// inline extent here is at least 60 KiB.
     #[tokio::test]
     async fn a_loaded_chain_head_is_charged_its_own_size() {
         const INLINE_EXTENT_BYTES: usize = 60 * 1024;
@@ -730,7 +731,7 @@ mod tests {
         let resolution = replace.loaded_rows().bytes();
         let with_head = appended.loaded_rows().bytes();
         assert!(
-            resolution < with_head && with_head - resolution < 256,
+            resolution < with_head && with_head - resolution < 512,
             "{resolution} and {with_head}"
         );
         assert!(with_head < MAX_LOADED_ROWS_BYTES / 16, "{with_head}");
