@@ -14,7 +14,7 @@ use tempfile::TempDir;
 
 /// A merge under `commit_id` of the fork's commits above 3, through 7, which
 /// creates `/{name}` under an inode ID from the fork.
-fn merge(commit_id: &str, name: &str) -> CommitCandidate {
+pub(super) fn merge(commit_id: &str, name: &str) -> CommitCandidate {
     merge_through(commit_id, name, 3, 7)
 }
 
@@ -121,7 +121,7 @@ fn merge_of(fork: &str, commit_id: &str, name: &str) -> CommitCandidate {
 
 /// Admits each of `candidates` in order, a merge as a merge route does and
 /// any other commit as a write does, and returns their result receivers.
-fn admit_all<const N: usize>(
+pub(super) fn admit_all<const N: usize>(
     publisher: &NamespacePublisher,
     candidates: [CommitCandidate; N],
 ) -> [oneshot::Receiver<crate::Result<RecordedCommit>>; N] {
@@ -137,7 +137,9 @@ fn admit_all<const N: usize>(
 }
 
 /// Receives the error of a request that failed.
-async fn recv_error(receiver: oneshot::Receiver<crate::Result<RecordedCommit>>) -> Error {
+pub(super) async fn recv_error(
+    receiver: oneshot::Receiver<crate::Result<RecordedCommit>>,
+) -> Error {
     receiver
         .await
         .expect("result")

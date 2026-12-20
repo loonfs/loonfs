@@ -924,13 +924,27 @@ fn inline_put_candidate(name: &str, count: usize) -> CommitCandidate {
 /// estimated fewer bytes than the plans write.
 fn join_queued_batches(publisher: &NamespacePublisher) {
     let mut state = publisher_state(publisher);
-    let mut joined = state.queue.pop_front().expect("a queued batch");
+    let mut candidates = Vec::new();
+    let (mut wal_record_bytes, mut inline_bytes) = (0, 0);
     while let Some(batch) = state.queue.pop_front() {
-        joined.wal_record_bytes_upper_bound += batch.wal_record_bytes_upper_bound;
-        joined.inline_content_bytes += batch.inline_content_bytes;
-        joined.candidates.extend(batch.candidates);
+        let queue::BatchAdmission::Open {
+            wal_record_bytes_upper_bound,
+            inline_content_bytes,
+        } = batch.admission
+        else {
+            panic!("only open batches are joined");
+        };
+        wal_record_bytes += wal_record_bytes_upper_bound;
+        inline_bytes += inline_content_bytes;
+        candidates.extend(batch.candidates);
     }
-    state.queue.push_back(joined);
+    state.queue.push_back(queue::QueuedBatch {
+        candidates,
+        admission: queue::BatchAdmission::Open {
+            wal_record_bytes_upper_bound: wal_record_bytes,
+            inline_content_bytes: inline_bytes,
+        },
+    });
 }
 
 /// Returns a publisher whose WAL objects take the whole inline limit, after

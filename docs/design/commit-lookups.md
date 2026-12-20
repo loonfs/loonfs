@@ -78,7 +78,7 @@ The rows of a merge or a rebase's replay commit have a bound and a charge of the
 
 ### The plan uses each request's own rows
 
-During the plan of a request, a lookup that would read the manifest's segments for a key uses the request's answer for that key, if the loaded rows' `ManifestRef` equals the manifest of the planning view and the view is at or above that manifest's head. The plan compares the identity each time it plans the request, because a batch can plan more than once (when a request's content evidence expires before the put, for example). The lookup then composes the WAL tail's rows and the rows of the batch's earlier commits on top, exactly as it does today (in `MetadataView::shared_rows` and the lookups beside it).
+During the plan of a request, a lookup that would read the manifest's segments for a key uses the request's answer for that key, if the loaded rows' `ManifestRef` equals the manifest of the planning view and the view is at or above that manifest's head. The plan compares the identity each time it plans the request, because a request can be planned more than once (when its batch is published again after a newer manifest replaced the batch's view, or when the request goes back to the queue, for example). The lookup then composes the WAL tail's rows and the rows of the batch's earlier commits on top, exactly as it does today (in `MetadataView::shared_rows` and the lookups beside it).
 
 Each request's plan uses that request's own loaded rows. The batch's memo of durable rows (`DurableVisibilityCache`) already shares what one request's plan read with the next request's plan, and it keeps working above the loaded rows. Loaded rows are never placed in that memo, because the memo's entries include tail rows.
 

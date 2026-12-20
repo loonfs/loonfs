@@ -446,11 +446,16 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     ///
     /// A candidate whose plan doesn't fit in the WAL object behind the
     /// candidates accepted ahead of it fails with
-    /// [`CoreError::WalObjectFull`], and so does each later candidate, except
-    /// one that keeps a result from an earlier plan of the batch. The caller
-    /// publishes those candidates again, in their order, in a later batch
-    /// that the first of them leads, so the first is planned with nothing
-    /// accepted ahead of it.
+    /// [`CoreError::LeftForNextBatch`], and so does each later candidate. So
+    /// does every candidate whose result depends on the batch when an
+    /// accepted candidate's content evidence expires before the put, and the
+    /// batch then sends no put. A candidate left out of a batch whose put
+    /// fails, that stops at the publication budget, or that sends no put and
+    /// finds its view replaced gets that batch's error instead (see the order
+    /// of precedence in `docs/specs/format.md`, "Publication and group
+    /// commit"). The caller sends the candidates that
+    /// fail with `LeftForNextBatch` again, in their order, in a later batch
+    /// that the first of them leads.
     ///
     /// # Panics
     ///

@@ -17,18 +17,75 @@ use loonfs_types::{u64_from_usize, CommitId};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-pub(super) struct OpenBatch {
+/// A batch in a namespace's queue: its candidates in arrival order, and
+/// whether admission may still add to it.
+pub(super) struct QueuedBatch {
     pub(super) candidates: Vec<BatchCandidate>,
-    pub(super) wal_record_bytes_upper_bound: usize,
-    pub(super) inline_content_bytes: usize,
+    pub(super) admission: BatchAdmission,
 }
 
-impl OpenBatch {
-    /// Returns whether a request in the batch has `commit_id`.
-    fn has_commit_id(&self, commit_id: &CommitId) -> bool {
-        self.candidates
-            .iter()
-            .any(|candidate| candidate.candidate.commit_id() == commit_id)
+/// Whether admission may add a request to a queued batch.
+pub(super) enum BatchAdmission {
+    /// Admission adds a request while the upper bound of the batch's WAL
+    /// record bytes stays within a WAL object's limit and its inline content
+    /// bytes stay within the inline content budget of a WAL object.
+    Open {
+        wal_record_bytes_upper_bound: usize,
+        inline_content_bytes: usize,
+    },
+    /// The worker took the batch and put it back at the front of the queue
+    /// (see [`queue_returned`]), so it takes no request that arrives after
+    /// it.
+    Returned,
+}
+
+impl QueuedBatch {
+    /// Returns whether admission may add a request under `commit_id`, whose
+    /// bounds are `wal_record_bytes` and `inline_bytes`: the batch is open,
+    /// stays under the WAL object limit and `inline_budget_bytes`, and has
+    /// no request under `commit_id`. Otherwise the request opens a batch
+    /// behind this one.
+    ///
+    /// A request whose commit ID is in the batch goes into a later batch, so
+    /// the earlier request's batch has ended before this one is planned.
+    fn admits(
+        &self,
+        commit_id: &CommitId,
+        wal_record_bytes: usize,
+        inline_bytes: usize,
+        inline_budget_bytes: usize,
+    ) -> bool {
+        let BatchAdmission::Open {
+            wal_record_bytes_upper_bound,
+            inline_content_bytes,
+        } = self.admission
+        else {
+            return false;
+        };
+        wal_record_bytes_upper_bound
+            .saturating_add(wal_record_bytes)
+            .saturating_add(WAL_OBJECT_OVERHEAD_BYTES)
+            <= MAX_WAL_OBJECT_BYTES
+            && inline_content_bytes.saturating_add(inline_bytes) <= inline_budget_bytes
+            && !self
+                .candidates
+                .iter()
+                .any(|queued| queued.candidate.commit_id() == commit_id)
+    }
+
+    /// Adds `candidate`, whose bounds are `wal_record_bytes` and
+    /// `inline_bytes`, to the batch, after [`Self::admits`] returned true for
+    /// it.
+    fn add(&mut self, candidate: BatchCandidate, wal_record_bytes: usize, inline_bytes: usize) {
+        if let BatchAdmission::Open {
+            wal_record_bytes_upper_bound,
+            inline_content_bytes,
+        } = &mut self.admission
+        {
+            *wal_record_bytes_upper_bound += wal_record_bytes;
+            *inline_content_bytes += inline_bytes;
+        }
+        self.candidates.push(candidate);
     }
 }
 
@@ -251,32 +308,28 @@ impl NamespacePublisher {
             write_stop_wait_recorded: false,
             write_stop_reason: None,
         };
+        let inline_budget_bytes = inline_content.inline_content_wal_object_budget_bytes;
         match state.queue.back_mut() {
-            // Coalesce with the tail batch while its bound stays under the
-            // WAL object limit. A full batch opens a batch behind it. A
-            // request whose commit ID is in the tail batch opens a batch behind
-            // it, so the earlier request's batch has ended before this one is
-            // planned.
             Some(batch)
-                if !batch.has_commit_id(candidate.candidate.commit_id())
-                    && batch
-                        .wal_record_bytes_upper_bound
-                        .saturating_add(wal_record_bytes_upper_bound)
-                        .saturating_add(WAL_OBJECT_OVERHEAD_BYTES)
-                        <= MAX_WAL_OBJECT_BYTES
-                    && batch
-                        .inline_content_bytes
-                        .saturating_add(inline_content_bytes)
-                        <= inline_content.inline_content_wal_object_budget_bytes =>
+                if batch.admits(
+                    candidate.candidate.commit_id(),
+                    wal_record_bytes_upper_bound,
+                    inline_content_bytes,
+                    inline_budget_bytes,
+                ) =>
             {
-                batch.wal_record_bytes_upper_bound += wal_record_bytes_upper_bound;
-                batch.inline_content_bytes += inline_content_bytes;
-                batch.candidates.push(candidate);
+                batch.add(
+                    candidate,
+                    wal_record_bytes_upper_bound,
+                    inline_content_bytes,
+                );
             }
-            _ => state.queue.push_back(OpenBatch {
+            _ => state.queue.push_back(QueuedBatch {
                 candidates: vec![candidate],
-                wal_record_bytes_upper_bound,
-                inline_content_bytes,
+                admission: BatchAdmission::Open {
+                    wal_record_bytes_upper_bound,
+                    inline_content_bytes,
+                },
             }),
         }
         state.in_flight.insert(admission_no, waiter);
@@ -299,6 +352,25 @@ impl NamespacePublisher {
             queue_depth = u64_from_usize(queue_depth)
         );
     }
+}
+
+/// Puts `candidates`, commits that the worker took and that go back to the
+/// queue, at the front of `state`'s queue as a returned batch, which the
+/// worker takes next and which takes no request that arrives after it. Every
+/// batch that goes back to the queue goes back through here.
+///
+/// Commits go back when their batch left them out, because its WAL object
+/// was full or an accepted commit's evidence expired, or when the engine
+/// refused them at the write stop. A batch that ends for either of the first
+/// two causes settles at least one of its commits, and a returned batch
+/// takes no later arrivals, so those causes send a batch of N commits back
+/// at most N - 1 times. A wait at the write stop is bounded by the write-stop wait
+/// instead (see [`NamespacePublisher::wait_at_write_stop`]).
+pub(super) fn queue_returned(state: &mut NamespacePublisherState, candidates: Vec<BatchCandidate>) {
+    state.queue.push_front(QueuedBatch {
+        candidates,
+        admission: BatchAdmission::Returned,
+    });
 }
 
 /// Candidates queued but not yet taken by the worker: the depth admission

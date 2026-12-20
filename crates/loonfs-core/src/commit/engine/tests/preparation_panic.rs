@@ -153,16 +153,17 @@ fn assert_preparation_panicked(result: &Result<RecordedCommit>) {
     );
 }
 
-/// Checks that a batch that plans again, because a neighbor's content
+/// Checks that a batch that sends no put, because a neighbor's content
 /// evidence expired before the put, keeps the result of a commit whose
-/// preparation panicked and doesn't prepare that commit again, so the
-/// batch's results have the panic once.
+/// preparation panicked, and leaves out a commit accepted beside them, so
+/// the batch's results have the panic once. The next batch publishes the
+/// commit that was left out and doesn't prepare the panicking commit.
 ///
 /// The store's panic moves the clock past the neighbor's evidence, so the
 /// neighbor passes admission, which reads the time before the panic, and
 /// fails the check before the put.
 #[tokio::test]
-async fn a_batch_that_plans_again_keeps_a_preparation_panic() {
+async fn a_batch_whose_evidence_expires_keeps_a_preparation_panic() {
     use crate::storage::content_admission::PreparedContent;
     use loonfs_test_support::clock::ManualClock;
 
@@ -204,10 +205,12 @@ async fn a_batch_that_plans_again_keeps_a_preparation_panic() {
         )],
     );
 
+    let left_out = CommitCandidate::new(request("left-out", vec![create_directory("/left-out")]));
+
     store.arm();
     let clock = OperationClock::start(context.now_ms, timer.clone());
     let results = engine
-        .publish_batch_alone([panicking(), expiring], &clock)
+        .publish_batch_alone([panicking(), expiring, left_out.clone()], &clock)
         .await
         .results;
     assert_eq!(store.attempts(), 1, "the panicking commit is prepared once");
@@ -215,6 +218,16 @@ async fn a_batch_that_plans_again_keeps_a_preparation_panic() {
     assert_eq!(
         results[1].as_ref().expect_err("expired evidence").code(),
         ErrorCode::ContentNotPrepared
+    );
+    assert_matches!(results[2], Err(CoreError::LeftForNextBatch));
+
+    let clock = OperationClock::start(context.now_ms + 10, timer.clone());
+    let results = engine.publish_batch_alone([left_out], &clock).await.results;
+    results[0].as_ref().expect("the next batch publishes it");
+    assert_eq!(
+        store.attempts(),
+        1,
+        "the panicking commit isn't prepared again"
     );
 }
 

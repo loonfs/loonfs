@@ -62,7 +62,7 @@ use loonfs_core::time::Observation;
 use loonfs_core::MaintenanceCancellation;
 use loonfs_types::{CommitSeq, NamespaceId, WriterId};
 pub(crate) use maintenance::AdmittedMaintenance;
-use queue::{OpenBatch, RequestWaiter};
+use queue::{QueuedBatch, RequestWaiter};
 use registry::RegistryShared;
 pub use registry::{CloseNamespaceReport, ClosedSession, NamespaceSessionStatus, SessionEnd};
 pub(crate) use registry::{MergeReservation, NamespaceSession, PublisherRegistry};
@@ -263,7 +263,7 @@ enum PublisherAdmissionStatus {
 struct NamespacePublisherState {
     /// Admitted commits in admission order, which coalesce into the tail
     /// batch.
-    queue: VecDeque<OpenBatch>,
+    queue: VecDeque<QueuedBatch>,
     /// The caller of each request that is queued or being published, by the
     /// request's number in admission order.
     in_flight: HashMap<u64, RequestWaiter>,

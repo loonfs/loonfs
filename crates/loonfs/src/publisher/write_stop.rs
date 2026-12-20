@@ -1,6 +1,6 @@
 //! The wait of a namespace's queue at the write stop, for the session's fold.
 
-use super::queue::OpenBatch;
+use super::queue::{queue_returned, BatchCandidate};
 use super::session_tasks::wait_for_exit;
 use super::worker::{elapsed_ms_from, sleep_ms};
 use super::NamespacePublisher;
@@ -10,9 +10,9 @@ use tokio::sync::watch;
 
 impl NamespacePublisher {
     /// Keeps the commits that the engine refused at the write stop at the
-    /// front of the queue, and waits until a fold of this session publishes,
-    /// the fold task exits, or the oldest of the commits reaches the
-    /// write-stop wait.
+    /// front of the queue, as a returned batch (see [`queue_returned`]), and
+    /// waits until a fold of this session publishes, the fold task exits, or
+    /// the oldest of the commits reaches the write-stop wait.
     ///
     /// A fold that fails, or finds its tail already folded, publishes
     /// nothing, so the fold task's exit also ends the wait. The worker then
@@ -20,13 +20,13 @@ impl NamespacePublisher {
     /// next fold.
     pub(super) async fn wait_at_write_stop(
         &self,
-        waiting: OpenBatch,
+        waiting: Vec<BatchCandidate>,
         mut fold_published: watch::Receiver<()>,
     ) {
-        let oldest_enqueued_at = waiting.candidates[0].enqueued_at;
+        let oldest_enqueued_at = waiting[0].enqueued_at;
         let (fold_task, change) = {
             let mut state = self.lock_state();
-            state.queue.push_front(waiting);
+            queue_returned(&mut state, waiting);
             let change = self.count_queued(&mut state);
             (
                 state.fold.as_ref().map(|fold| fold.liveness.clone()),

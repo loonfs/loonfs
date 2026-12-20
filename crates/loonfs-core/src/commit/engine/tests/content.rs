@@ -67,13 +67,22 @@ async fn completed_upload<S: ObjectStore + ?Sized>(
 }
 
 fn put_candidate(completed: &CompletedUpload) -> CommitCandidate {
+    named_put_candidate(completed, "publish-content", "content")
+}
+
+/// Returns a put of `completed`'s content at `/{name}` under `commit_id`.
+fn named_put_candidate(
+    completed: &CompletedUpload,
+    commit_id: &str,
+    name: &str,
+) -> CommitCandidate {
     CommitCandidate::prepared(
         CommitIntent::single(
-            CommitId::parse("publish-content").expect("commit id"),
+            CommitId::parse(commit_id).expect("commit id"),
             loonfs_test_support::test_actor(),
             None,
             FilesystemOperation::PutFile {
-                path: AbsolutePath::parse("/content").expect("path"),
+                path: AbsolutePath::parse(format!("/{name}")).expect("path"),
                 content: loonfs_types::FileContent::Ref(completed.prepared.content_ref().clone()),
                 behavior: DestinationBehavior::NoReplace,
                 expected_inode_id: None,
@@ -233,20 +242,24 @@ async fn content_reclaimed_during_view_load_cannot_be_published() {
 }
 
 #[tokio::test]
-async fn publication_retry_does_not_refresh_expired_content_evidence() {
-    assert_expired_content_stays_rejected_on_retry(2).await;
+async fn content_evidence_that_expires_during_the_view_load_ends_the_batch() {
+    assert_expired_content_ends_the_batch(2).await;
 }
 
-/// Checks that the batch's second plan still refuses the expired content
-/// when the view load ends exactly the publication budget after the batch's
-/// commit time, the latest time at which the batch still publishes.
+/// Checks that the check before the put refuses content whose evidence
+/// expires exactly when the view load ends, the publication budget after the
+/// batch's commit time, the latest time at which the batch still publishes.
 #[tokio::test]
-async fn publication_retry_at_the_budget_does_not_refresh_expired_content_evidence() {
-    assert_expired_content_stays_rejected_on_retry(crate::limits::METADATA_PUBLICATION_BUDGET_MS)
-        .await;
+async fn content_evidence_that_expires_at_the_budget_ends_the_batch() {
+    assert_expired_content_ends_the_batch(crate::limits::METADATA_PUBLICATION_BUDGET_MS).await;
 }
 
-async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
+/// Checks that a batch in which two candidates' evidence expires when its
+/// view load ends, `elapsed_ms` after its commit time, sends no put, refuses
+/// both of those candidates with their own errors, keeps the replay of a
+/// receipt, and leaves the other candidate out, and that the next batch
+/// publishes that candidate with its own commit time.
+async fn assert_expired_content_ends_the_batch(elapsed_ms: u64) {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("retry-expiry").expect("namespace id");
     let store = BlockingStore::new(
@@ -260,6 +273,7 @@ async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
         .await
         .expect("bootstrap");
     let completed = completed_upload(&store, &namespace_id, &setup).await;
+    let also_completed = completed_upload(&store, &namespace_id, &setup).await;
     let timer = Arc::new(PublicationTimer::default());
     let mut engine = NamespaceCommitEngine::new(
         crate::NamespaceStore {
@@ -283,47 +297,62 @@ async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
         .await
         .expect("head");
     engine.invalidate_projection();
-    let publication = context(setup.now_ms + COMPLETED_UPLOAD_ADMISSION_WINDOW_MS - 1);
+    // Both proofs are valid until `elapsed_ms` after the batch's commit time.
+    let publication = context(setup.now_ms + COMPLETED_UPLOAD_ADMISSION_WINDOW_MS - elapsed_ms);
     let expired = put_candidate(&completed);
+    let also_expired = named_put_candidate(&also_completed, "also-expired", "also-expired");
     let later = CommitCandidate::new(create_directory_request("later", "later"));
     store.block_next();
-    let candidates = vec![expired, later, replay];
+    let candidates = vec![expired, later, also_expired, replay];
     let batch = OperationClock::start(publication.now_ms, timer.clone());
-    // The batch's first plan finds the proof expired after loading its view,
-    // sends nothing, and plans again against the same view.
+    // Admission checks the proofs at the batch's start, and the check before
+    // the put finds them expired after the view load.
     let publish = engine.publish_batch_alone(&candidates, &batch);
     let advance = async {
         store.wait_until_blocked().await;
-        // Cross the inclusive proof deadline during the view load only. The
-        // second plan must not make this evidence valid again.
+        // Reach the proofs' deadline during the view load only.
         timer.0.store(elapsed_ms, Ordering::SeqCst);
         store.release();
     };
     let (result, ()) = futures::join!(publish, advance);
+    // Each expired candidate's error names its own content.
+    let content_id =
+        |completed: &CompletedUpload| completed.prepared.content_ref().content_id.clone();
+    assert_ne!(content_id(&completed), content_id(&also_completed));
+    for (result, completed) in [
+        (&result.results[0], &completed),
+        (&result.results[2], &also_completed),
+    ] {
+        assert_matches!(
+            result,
+            Err(CoreError::ContentPreparation(
+                crate::publish::ContentPreparationError::ContentNotPrepared { content_id: refused }
+            )) if *refused == content_id(completed)
+        );
+    }
+    assert_matches!(result.results[1], Err(CoreError::LeftForNextBatch));
+    assert_eq!(result.results[3].as_ref().expect("replay"), &original);
+    let head_unchanged = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_read_state()
+        .await
+        .expect("head");
     assert_eq!(
-        result.results[0]
-            .as_ref()
-            .expect_err("expired evidence")
-            .code(),
-        loonfs_types::ErrorCode::ContentNotPrepared
+        (head_unchanged.seq, head_unchanged.wal_no),
+        (head_before.seq, head_before.wal_no),
+        "the batch sent no put"
     );
-    assert_eq!(
-        result.results[1]
-            .as_ref()
-            .expect("valid peer")
-            .commit()
-            .committed_seq,
-        CommitSeq(2)
-    );
-    assert_eq!(
-        result.results[1]
-            .as_ref()
-            .expect("valid peer")
-            .commit()
-            .committed_at_ms,
-        publication.now_ms
-    );
-    assert_eq!(result.results[2].as_ref().expect("replay"), &original);
+    let next_at_ms = publication.now_ms + elapsed_ms;
+    let result = engine
+        .publish_batch_alone(
+            &candidates[1..2],
+            &OperationClock::start(next_at_ms, timer.clone()),
+        )
+        .await;
+    let later = result.results[0]
+        .as_ref()
+        .expect("the next batch publishes it");
+    assert_eq!(later.commit().committed_seq, CommitSeq(2));
+    assert_eq!(later.commit().committed_at_ms, next_at_ms);
     let head_after = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_state()
         .await

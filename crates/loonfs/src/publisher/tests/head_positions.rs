@@ -1409,107 +1409,241 @@ async fn a_fence_found_with_an_empty_slot_drops_the_cached_head() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// The store under [`ReplacedView`]: every object reports an ancient age, so
+/// a collection deletes the segments that only a replaced manifest lists, a
+/// segment read can be held, and requests can be made to fail.
+type ReplacedViewStore =
+    FailStore<BlockingStore<loonfs_test_support::stores::MetadataMapStore<LocalFsStore>>>;
+
+/// A writer whose namespace's bindings span several segments, which a
+/// compaction then replaces, so that a batch held on a binding segment
+/// finds the segment missing once a collection deletes it.
+///
+/// Once `armed`, every manifest request after a WAL put fails.
+struct ReplacedView {
+    _temp_dir: tempfile::TempDir,
+    namespace_id: NamespaceId,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    /// The key of the last segment that a request started to read.
+    last_segment_read: Arc<std::sync::Mutex<Option<String>>>,
+    store: Arc<ReplacedViewStore>,
+    timer: Arc<ManualClock>,
+    recorder: Arc<DefaultMetricsRecorder>,
+    writer: crate::LoonFs<crate::Writable>,
+    namespace: crate::Namespace<crate::Writable>,
+    publisher: NamespacePublisher,
+}
+
+impl ReplacedView {
+    async fn new() -> Self {
+        use crate::MetadataCache;
+        use loonfs_test_support::stores::MetadataMapStore;
+        use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
+
+        let temp_dir = tempdir().expect("tempdir");
+        let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_segment_read = Arc::new(std::sync::Mutex::new(None));
+        let put = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (wal, manifests) = (
+            wal_prefix(&namespace_id),
+            metadata_manifest_prefix(&namespace_id),
+        );
+        let store = Arc::new(FailStore::matching(
+            BlockingStore::new(
+                MetadataMapStore::aged(
+                    LocalFsStore::new(temp_dir.path()).expect("store"),
+                    KeyPredicate::any(),
+                ),
+                KeyPredicate::metadata_segment(),
+                OperationSelector::Read,
+            ),
+            {
+                let (armed, put) = (Arc::clone(&armed), Arc::clone(&put));
+                let last_segment_read = Arc::clone(&last_segment_read);
+                let segments = KeyPredicate::metadata_segment();
+                move |operation| {
+                    if segments.matches(operation.key())
+                        && OperationSelector::Read.matches(operation.kind())
+                    {
+                        *last_segment_read.lock().expect("segment read") =
+                            Some(operation.key().to_owned());
+                    }
+                    if !armed.load(AtomicOrdering::SeqCst) {
+                        return false;
+                    }
+                    if operation.key().starts_with(&wal)
+                        && matches!(
+                            operation.kind(),
+                            OperationKind::Put {
+                                mode: PutMode::CreateIfAbsent,
+                                ..
+                            }
+                        )
+                    {
+                        put.store(true, AtomicOrdering::SeqCst);
+                        return false;
+                    }
+                    put.load(AtomicOrdering::SeqCst) && operation.key().starts_with(&manifests)
+                }
+            },
+            InjectedError::Transport("manifests unavailable".to_owned()),
+        ));
+        store.fail_all();
+        let timer = Arc::new(ManualClock::new(1_000_000));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        // The writer keeps no segment block, so each plan reads its bindings
+        // from the store.
+        let writer = crate::LoonFs::builder_with_store(
+            store.clone() as SharedStore,
+            crate::Context::Service,
+        )
+        .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+        .config(crate::RuntimeConfig {
+            min_publish_interval_ms: 0,
+            max_staleness_ms: 60_000,
+            ..crate::RuntimeConfig::default()
+        })
+        .metrics_recorder(recorder.clone())
+        .monotonic_timer(timer.clone())
+        .metadata_cache(MetadataCache::builder().max_segment_bytes(0).build())
+        .build()
+        .await
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
+        writer
+            .create_namespace(&namespace_id)
+            .await
+            .expect("create namespace");
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace");
+        for index in 0..2 * DEFAULT_MAX_DELTA_RUNS.get() {
+            namespace
+                .create_directory(&format!("/note-{index}"))
+                .await
+                .expect("commit");
+            namespace.fold_wal().await.expect("fold");
+        }
+        let publisher = namespace.session().publisher.clone();
+        Self {
+            _temp_dir: temp_dir,
+            namespace_id,
+            armed,
+            last_segment_read,
+            store,
+            timer,
+            recorder,
+            writer,
+            namespace,
+            publisher,
+        }
+    }
+
+    /// Drops the session's view, so the next batch loads its view from the
+    /// store, and returns the position that the session kept before.
+    async fn drop_view(&self) -> loonfs_core::publish::WriterPosition {
+        let position = self
+            .publisher
+            .lock_engine()
+            .await
+            .writer_position()
+            .expect("the session's position");
+        self.writer
+            .mode
+            .publisher
+            .drop_session_view(&self.namespace_id)
+            .await;
+        position
+    }
+
+    /// Releases the publication permits in `slots`, waits until the batch
+    /// that the worker takes holds a binding segment's read, and returns the
+    /// segment's key.
+    async fn hold_segment_read(&self, slots: Vec<BudgetPermit<'_>>) -> String {
+        self.store.inner().block_next();
+        drop(slots);
+        bounded(
+            Duration::from_secs(10),
+            self.store.inner().wait_until_blocked(),
+        )
+        .await
+        .expect("the batch reads a binding segment");
+        self.last_segment_read
+            .lock()
+            .expect("segment read")
+            .clone()
+            .expect("the held read is a segment's")
+    }
+
+    /// Publishes a compaction from `position` through the session's lane,
+    /// with the store's own ages, and runs a collection that deletes the
+    /// replaced segments, `held` among them.
+    async fn replace_view(&self, position: &loonfs_core::publish::WriterPosition, held: &str) {
+        use loonfs_test_support::stores::MetadataMapStore;
+
+        let now_ms = loonfs_core::limits::GC_GRACE_WINDOW_MS + 1;
+        let compacted = loonfs_core::NamespaceWriterEngine::writer(
+            loonfs_core::test_support::namespace_store(
+                self.store.inner().inner().inner(),
+                &self.namespace_id,
+            ),
+            loonfs_test_support::ids::writer_id("writer-a"),
+        )
+        .compact_in_lane(position, &self.publisher.lane)
+        .await
+        .expect("compact");
+        assert_matches!(
+            compacted,
+            loonfs_core::CompactionUnitOutcome::Published { .. }
+        );
+        let recent = MetadataMapStore::new(
+            self.store.inner().inner(),
+            KeyPredicate::manifest(&self.namespace_id),
+            move |mut metadata| {
+                metadata.last_modified_at_ms = Some(now_ms - 1_000);
+                metadata
+            },
+        );
+        loonfs_core::test_support::namespace_store(&recent, &self.namespace_id)
+            .gc(&WriterAt {
+                writer_id: loonfs_test_support::ids::writer_id("collector"),
+                now_ms,
+            }
+            .clock())
+            .await
+            .expect("collection");
+        assert!(
+            self.store
+                .inner()
+                .inner()
+                .inner()
+                .head(held)
+                .await
+                .expect("head the held segment")
+                .is_none(),
+            "the collection deleted the segment that the batch reads"
+        );
+    }
+}
+
 /// Checks that a read after a commit's acknowledgement sees the commit when
 /// the commit's WAL put succeeded beside a request that found a segment of
 /// the batch's view missing, so the session kept no position. A read before
 /// the batch caches a head below the commit, and the engine's release drops
 /// it, as every release does (see `NamespacePublisher::release_engine`).
-/// The other request's second
-/// attempt fails its load, so nothing restores a position before the commit
-/// is acknowledged.
+/// The other request's second attempt fails its load, so nothing restores a
+/// position before the commit is acknowledged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
-    use crate::MetadataCache;
-    use loonfs_test_support::stores::MetadataMapStore;
-    use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
-
-    let now_ms = loonfs_core::limits::GC_GRACE_WINDOW_MS + 1;
-    let temp_dir = tempdir().expect("tempdir");
-    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-    // Every object reports an ancient age, so a collection deletes the
-    // segments that only a replaced manifest lists. A segment read can be
-    // held, and once armed, every manifest request after a WAL put fails.
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let put = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (wal, manifests) = (
-        wal_prefix(&namespace_id),
-        metadata_manifest_prefix(&namespace_id),
-    );
-    let store = Arc::new(FailStore::matching(
-        BlockingStore::new(
-            MetadataMapStore::aged(
-                LocalFsStore::new(temp_dir.path()).expect("store"),
-                KeyPredicate::any(),
-            ),
-            KeyPredicate::metadata_segment(),
-            OperationSelector::Read,
-        ),
-        {
-            let (armed, put) = (Arc::clone(&armed), Arc::clone(&put));
-            move |operation| {
-                if !armed.load(AtomicOrdering::SeqCst) {
-                    return false;
-                }
-                if operation.key().starts_with(&wal)
-                    && matches!(
-                        operation.kind(),
-                        OperationKind::Put {
-                            mode: PutMode::CreateIfAbsent,
-                            ..
-                        }
-                    )
-                {
-                    put.store(true, AtomicOrdering::SeqCst);
-                    return false;
-                }
-                put.load(AtomicOrdering::SeqCst) && operation.key().starts_with(&manifests)
-            }
-        },
-        InjectedError::Transport("manifests unavailable".to_owned()),
-    ));
-    store.fail_all();
-    // The writer keeps no segment block, so each plan reads its bindings
-    // from the store.
-    let writer =
-        crate::LoonFs::builder_with_store(store.clone() as SharedStore, crate::Context::Service)
-            .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
-            .config(crate::RuntimeConfig {
-                min_publish_interval_ms: 0,
-                max_staleness_ms: 60_000,
-                ..crate::RuntimeConfig::default()
-            })
-            .monotonic_timer(Arc::new(ManualClock::new(1_000_000)))
-            .metadata_cache(MetadataCache::builder().max_segment_bytes(0).build())
-            .build()
-            .await
-            .expect("build writer")
-            .with_actor(loonfs_test_support::test_actor());
-    writer
-        .create_namespace(&namespace_id)
-        .await
-        .expect("create namespace");
-    let namespace = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
-    for index in 0..2 * DEFAULT_MAX_DELTA_RUNS.get() {
-        namespace
-            .create_directory(&format!("/note-{index}"))
-            .await
-            .expect("commit");
-        namespace.fold_wal().await.expect("fold");
-    }
-    let publisher = namespace.session().publisher.clone();
-    let position = publisher
-        .lock_engine()
-        .await
-        .writer_position()
-        .expect("the session's position");
-    writer.mode.publisher.drop_session_view(&namespace_id).await;
+    let fixture = ReplacedView::new().await;
+    let position = fixture.drop_view().await;
+    let (writer, namespace) = (&fixture.writer, &fixture.namespace);
 
     // `/a-fresh` sorts before every binding, so its plan reads no segment,
     // and `/note-0`'s plan reads the bindings that the compaction drops.
-    let slots = hold_every_publication_permit(&writer).await;
+    let slots = hold_every_publication_permit(writer).await;
     let commit = |commit_id: &'static str, path: &'static str| {
         let namespace = namespace.clone();
         tokio::spawn(async move {
@@ -1524,7 +1658,7 @@ async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
     let lookup = commit("lookup", "note-0");
     bounded(
         Duration::from_secs(10),
-        wait_for_queued_candidates(&publisher, 2),
+        wait_for_queued_candidates(&fixture.publisher, 2),
     )
     .await
     .expect("both requests queued");
@@ -1532,48 +1666,15 @@ async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
     let primed = writer
         .core
         .head_and_wal_tail_cache()
-        .get_head(&namespace_id)
+        .get_head(&fixture.namespace_id)
         .expect("the read caches the head")
         .read_basis()
         .head()
         .seq;
-    store.inner().block_next();
-    drop(slots);
-    bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
-        .await
-        .expect("the batch reads a binding segment");
-
-    // The same writer publishes a compaction through its lane, with the
-    // store's own ages, and a collection deletes the replaced segments.
-    let compacted = loonfs_core::NamespaceWriterEngine::writer(
-        loonfs_core::test_support::namespace_store(store.inner().inner().inner(), &namespace_id),
-        loonfs_test_support::ids::writer_id("writer-a"),
-    )
-    .compact_in_lane(&position, &publisher.lane)
-    .await
-    .expect("compact");
-    assert_matches!(
-        compacted,
-        loonfs_core::CompactionUnitOutcome::Published { .. }
-    );
-    let recent = MetadataMapStore::new(
-        store.inner().inner(),
-        KeyPredicate::manifest(&namespace_id),
-        move |mut metadata| {
-            metadata.last_modified_at_ms = Some(now_ms - 1_000);
-            metadata
-        },
-    );
-    loonfs_core::test_support::namespace_store(&recent, &namespace_id)
-        .gc(&WriterAt {
-            writer_id: loonfs_test_support::ids::writer_id("collector"),
-            now_ms,
-        }
-        .clock())
-        .await
-        .expect("collection");
-    armed.store(true, AtomicOrdering::SeqCst);
-    store.inner().release();
+    let held = fixture.hold_segment_read(slots).await;
+    fixture.replace_view(&position, &held).await;
+    fixture.armed.store(true, AtomicOrdering::SeqCst);
+    fixture.store.inner().release();
     let committed = bounded(Duration::from_secs(10), fresh)
         .await
         .expect("the commit settles")
@@ -1589,7 +1690,7 @@ async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
         .expect("join the other request")
         .expect_err("the other request's second load fails");
     assert_matches!(failed, Error::Core(CoreError::Store { .. }));
-    armed.store(false, AtomicOrdering::SeqCst);
+    fixture.armed.store(false, AtomicOrdering::SeqCst);
     assert_eq!(
         namespace.last_published_seq(),
         Some(committed.committed_seq)
@@ -1598,5 +1699,71 @@ async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
         .stat("/a-fresh")
         .await
         .expect("the read after the acknowledgement sees the commit");
-    writer.shutdown().await.expect("shutdown");
+    fixture.writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks what happens when an accepted commit's content proof expires in
+/// the batch where a request behind it finds a segment of the batch's view
+/// missing. The request's `manifest_replaced` was planned behind an accepted
+/// commit, so it depends on the batch, and the batch, which sends no put,
+/// leaves the request out in place of that error. The request goes back to
+/// the queue, and the worker takes it as a batch of its own, which plans it
+/// from the manifest that replaced the view's and commits it. The expired
+/// commit gets its own error, and no request gets a result planned from the
+/// replaced manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_view_found_behind_an_expired_proof_goes_back_to_the_queue() {
+    use super::merges::{admit_all, recv_error};
+    use super::publication_clock::expiring_put;
+
+    let fixture = ReplacedView::new().await;
+    let (writer, namespace) = (&fixture.writer, &fixture.namespace);
+    // The proof expires a minute from now, and the clock moves two minutes
+    // while the batch reads a segment, after the batch's admission.
+    let expiring = expiring_put(
+        fixture.store.as_ref(),
+        writer,
+        &fixture.publisher,
+        "a-expiring",
+        writer.core.now_ms() + 60_000,
+    )
+    .await;
+    let position = fixture.drop_view().await;
+    let batches_before = counter(&fixture.recorder, "loonfs.publisher.batches");
+
+    // `/a-expiring` sorts before every binding, so its plan reads no
+    // segment, and the plan of `/note-0/child` reads the bindings that the
+    // compaction drops.
+    let slots = hold_every_publication_permit(writer).await;
+    let [expired, lookup] = admit_all(
+        &fixture.publisher,
+        [
+            expiring,
+            CommitCandidate::new(create_directory_request("lookup", "note-0/child")),
+        ],
+    );
+    let held = fixture.hold_segment_read(slots).await;
+    fixture.timer.advance_ms(120_000);
+    fixture.replace_view(&position, &held).await;
+    fixture.store.inner().release();
+
+    assert_eq!(
+        recv_error(expired).await.code(),
+        ErrorCode::ContentNotPrepared
+    );
+    let committed = recv_commit(lookup, "the lookup").await;
+    assert_eq!(
+        counter(&fixture.recorder, "loonfs.publisher.batches") - batches_before,
+        2,
+        "the lookup went back to the queue and the worker took it again"
+    );
+    namespace
+        .stat("/note-0/child")
+        .await
+        .expect("the read sees the lookup's directory");
+    assert_eq!(
+        namespace.last_published_seq(),
+        Some(committed.committed_seq)
+    );
+    fixture.writer.shutdown().await.expect("shutdown");
 }

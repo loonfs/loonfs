@@ -43,7 +43,7 @@ fn panicking_store<S>(inner: S) -> PanicStore<S> {
 /// bytes again instead of sharing the chain. An append
 /// to `/a` then starts a new chain from `/a`'s revision, and its
 /// preparation writes `/a`'s bytes from the tail to a content object.
-fn setup_candidates() -> Vec<CommitCandidate> {
+pub(super) fn setup_candidates() -> Vec<CommitCandidate> {
     let value = InlineContent::new(
         loonfs_types::ContentId::generate(),
         Bytes::from(vec![
@@ -73,14 +73,14 @@ fn setup_candidates() -> Vec<CommitCandidate> {
 }
 
 /// The commit whose preparation panics while the store is armed.
-fn panicking() -> CommitCandidate {
+pub(super) fn panicking() -> CommitCandidate {
     CommitCandidate::new(request("panics", vec![append("/a", b"?")]))
 }
 
 /// Checks that `error` is the error of a commit whose preparation panicked,
 /// and that the text that the caller sees includes none of the panic's
 /// message.
-fn assert_preparation_panicked(error: &Error) {
+pub(super) fn assert_preparation_panicked(error: &Error) {
     assert_eq!(error.code(), ErrorCode::ServerError);
     assert_matches!(
         error,
