@@ -34,9 +34,9 @@ pub struct CommitCandidate {
     pub(crate) inline_content: Vec<InlineContent>,
     inline_content_identities: BTreeMap<ContentId, InlineContentIdentity>,
     /// The answers that the caller's load found in the manifest's segments
-    /// before the request was queued, or that a merge's plan kept, which the
-    /// request's plan uses in place of reading the segments again. A request
-    /// with no load has none.
+    /// before the request was queued, or that the plan of a merge or a
+    /// rebase's replay commit kept, which the request's plan uses in place
+    /// of reading the segments again. A request with no load has none.
     loaded_rows: LoadedRows,
 }
 
@@ -192,8 +192,9 @@ impl CommitCandidate {
         self
     }
 
-    /// Gives the candidate `loaded_rows`, the answers that a merge's plan
-    /// kept from the manifest that it read, for the writer's plan.
+    /// Gives the candidate `loaded_rows`, the answers that the plan of a
+    /// merge or a rebase's replay commit kept from the manifest that it
+    /// read, for the writer's plan.
     pub(crate) fn with_loaded_rows(mut self, loaded_rows: LoadedRows) -> Self {
         self.loaded_rows = loaded_rows;
         self
