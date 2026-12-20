@@ -24,6 +24,14 @@ pub(super) struct OpenBatch {
 }
 
 impl OpenBatch {
+    /// Returns whether the batch's commits are merges. A batch contains
+    /// merges only or no merge.
+    fn is_merge(&self) -> bool {
+        self.candidates
+            .iter()
+            .any(|candidate| candidate.candidate.is_merge())
+    }
+
     /// Returns whether a request in the batch has `commit_id`.
     fn has_commit_id(&self, commit_id: &CommitId) -> bool {
         self.candidates
@@ -228,6 +236,7 @@ impl NamespacePublisher {
         let admission_no = state.admissions;
         state.admissions += 1;
         let queued = queued_candidates(&state);
+        let is_merge = candidate.candidate.is_merge();
         let inline_content = &self.context.runtime_core.config().inline_content;
         let threshold = inline_content.inline_content_threshold_bytes;
         // A copy or a restore of a small source includes the source's bytes,
@@ -253,12 +262,15 @@ impl NamespacePublisher {
         };
         match state.queue.back_mut() {
             // Coalesce with the tail batch while its bound stays under the
-            // WAL object limit. A full batch opens a batch behind it. A
-            // request whose commit ID is in the tail batch opens a batch
-            // behind it, so the earlier request's batch has ended before this
-            // one is planned.
+            // WAL object limit. A full batch opens a batch behind it. A merge
+            // joins only a batch of merges, and any other commit only a batch
+            // without one (see the engine's batch assert for why). A request
+            // whose commit ID is in the tail batch opens a batch behind it, so
+            // the earlier request's batch has ended before this one is
+            // planned.
             Some(batch)
-                if !batch.has_commit_id(candidate.candidate.commit_id())
+                if is_merge == batch.is_merge()
+                    && !batch.has_commit_id(candidate.candidate.commit_id())
                     && batch
                         .wal_record_bytes_upper_bound
                         .saturating_add(wal_record_bytes_upper_bound)
