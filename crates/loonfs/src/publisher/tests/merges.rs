@@ -283,10 +283,10 @@ async fn a_merge_whose_bound_doesnt_fit_the_tail_batch_opens_the_next_batch() {
 }
 
 /// Checks that a merge that expects the namespace's head fails with
-/// `stale_head`, an error after which a merge route plans the merge again,
-/// when a commit ahead of it in its batch is accepted, a merge or an
-/// ordinary commit, and that the merge submitted again with the new head
-/// commits.
+/// `stale_head` when a commit ahead of it in its batch is accepted, whether
+/// that commit is a merge or an ordinary commit, and that the merge
+/// submitted again with the new head commits. (A merge route plans a merge
+/// again after `stale_head`.)
 #[tokio::test]
 async fn a_merge_behind_an_accepted_commit_fails_its_head_check_and_commits_when_resubmitted() {
     let expecting_head = |head_seq: u64| {
@@ -322,14 +322,15 @@ async fn a_merge_behind_an_accepted_commit_fails_its_head_check_and_commits_when
 
 /// Checks that a merge that a full WAL object leaves out of its batch isn't
 /// refused, and commits in the next WAL object. A and B each put 3 MiB of
-/// inline content, and the merge M follows them, all in one batch. A fills
-/// the first WAL object, and B and M go back to the front of the queue and
-/// commit in the second, in arrival order.
+/// inline content, and the merge M follows them, all in one batch. B's plan
+/// doesn't fit behind A's, so A commits alone in the first WAL object, and
+/// B and M go back to the front of the queue and commit in the second, in
+/// arrival order.
 ///
-/// A merge includes no inline content, so its own plan can pass only the
-/// WAL object's byte limit behind an accepted commit, which needs hundreds
-/// of MiB of planned commits. Here B's plan passes the inline limit, and
-/// the batch's plan treats M behind it as it treats any commit there.
+/// A merge includes no inline content, so its own plan can pass only a WAL
+/// object's byte limit, and only behind hundreds of MiB of accepted
+/// commits. Here B's plan passes the inline limit, so the batch leaves M
+/// out without planning it, as it would leave out any commit behind B.
 #[tokio::test]
 async fn a_merge_left_out_of_a_full_wal_object_commits_in_the_next_one() {
     let directory = tempdir().expect("directory");
