@@ -310,8 +310,9 @@ impl<S: ObjectStore> PoolStore<S> {
     /// after the abort is deleted by the aborted session's second cleanup, or
     /// by pool collection's content sweep if it's written after that cleanup.
     /// By the end of the wait, every host whose clock is within the clock
-    /// allowance has stopped staging, signing parts for, and completing the
-    /// session, and every part URL signed before the expiry has expired. The
+    /// allowance refuses new staging, part signing, and completion requests
+    /// for the session, and every part URL signed before the expiry admits no
+    /// new request. The
     /// cost of the wait is that an abandoned session's object, parts, and
     /// records are kept a day longer. When the session ended in an abort, the
     /// collection deletes its content, because no commit can reference it. If
