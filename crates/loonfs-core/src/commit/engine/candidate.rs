@@ -36,7 +36,8 @@ pub struct CommitCandidate {
     /// The answers that the caller's load found in the manifest's segments
     /// before the request was queued, or that the plan of a merge or a
     /// rebase's replay commit kept, which the request's plan uses in place
-    /// of reading the segments again. A request with no load has none.
+    /// of reading the segments again. An ordinary request with no load has
+    /// none.
     loaded_rows: LoadedRows,
 }
 

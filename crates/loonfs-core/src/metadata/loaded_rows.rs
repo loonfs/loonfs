@@ -37,12 +37,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// finds no answers in the rows.
 ///
 /// The answers weigh at most the rows' bound, and an answer past that isn't
-/// kept. A request's rows are bounded by [`MAX_LOADED_ROWS_BYTES`], and
-/// their weight is charged to the request's admission, for as long as the
-/// admission lasts. The plan of a merge or a rebase's replay commit keeps
-/// the answers that it reads from the manifest of the namespace that the
-/// commit goes into, bounded by the merge allowance, and charges them to
-/// the commit's reservation of the allowance. When the reservation has no room for them, the plan closes
+/// kept. An ordinary request's rows are bounded by
+/// [`MAX_LOADED_ROWS_BYTES`], and their weight is charged to the request's
+/// admission, for as long as the admission lasts. The plan of a merge or a
+/// rebase's replay commit keeps the answers that it reads from the manifest
+/// of the namespace that the commit goes into, bounded by the merge
+/// allowance, and charges them to the commit's reservation of the
+/// allowance. When the reservation has no room for them, the plan closes
 /// the rows: it drops every answer, and the rows keep nothing more.
 pub struct LoadedRows {
     inner: Mutex<Rows>,
@@ -84,7 +85,7 @@ impl Default for LoadedRows {
 
 impl LoadedRows {
     /// Returns rows with no answers whose answers weigh at most
-    /// `max_bytes`. A request's rows have the default bound,
+    /// `max_bytes`. An ordinary request's rows have the default bound,
     /// [`MAX_LOADED_ROWS_BYTES`], and the rows of a merge or a rebase's
     /// replay commit the merge allowance.
     pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
