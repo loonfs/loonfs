@@ -147,8 +147,9 @@ impl LoadedRows {
         }
     }
 
-    /// Drops every answer, after a load panics or when the request's
-    /// namespace or budget has no room for the rows.
+    /// Drops every answer: after a load panics, when the request's
+    /// namespace or budget has no room for the rows, or when a planned merge
+    /// is committed under a fresh reservation that doesn't cover them.
     pub fn clear(&self) {
         self.lock().answers = None;
     }
@@ -174,8 +175,9 @@ impl LoadedRows {
         }
     }
 
-    /// Returns the weight of the answers that these rows keep. The request's
-    /// admission is charged this weight.
+    /// Returns the weight of the answers that these rows keep. An ordinary
+    /// request's admission is charged this weight, and so is the reservation
+    /// of a merge or a rebase's replay commit.
     pub fn bytes(&self) -> usize {
         self.lock()
             .answers

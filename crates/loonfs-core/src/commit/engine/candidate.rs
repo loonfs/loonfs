@@ -201,7 +201,8 @@ impl CommitCandidate {
         self
     }
 
-    /// Returns the rows that the caller's load kept for the request's plan.
+    /// Returns the rows that the caller's load, or the plan of a merge or a
+    /// rebase's replay commit, kept for the writer's plan.
     pub fn loaded_rows(&self) -> &LoadedRows {
         &self.loaded_rows
     }

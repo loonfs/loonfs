@@ -661,7 +661,7 @@ pub(crate) fn ensure_read_at_head(context: &RuntimeReadContext) -> Result<()> {
     Err(CoreError::InvalidMerge {
         param: "context",
         message: format!(
-            "a merge plans against the head of the namespace that it goes into, at {head_seq}, \
+            "the plan reads the namespace that the commit goes into at its head, {head_seq}, \
              not at {}",
             context.visible_seq()
         ),
