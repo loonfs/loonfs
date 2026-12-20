@@ -1600,3 +1600,161 @@ async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
         .expect("the read after the acknowledgement sees the commit");
     writer.shutdown().await.expect("shutdown");
 }
+
+/// Checks what happens when an accepted commit's content proof expires in
+/// the batch where a request behind it finds a segment of the batch's view
+/// missing. The request's `manifest_replaced` was planned behind an accepted
+/// commit, so it depends on the batch, and the batch, which sends no put,
+/// leaves the request out in place of that error. The request goes back to
+/// the queue, and the next batch plans it alone, from the manifest that
+/// replaced the view's, and commits it. The expired commit gets its own
+/// error, and no request gets a result planned from the replaced manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_view_found_behind_an_expired_proof_goes_back_to_the_queue() {
+    use super::publication_clock::expiring_put;
+    use crate::MetadataCache;
+    use loonfs_test_support::stores::MetadataMapStore;
+    use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
+
+    let now_ms = loonfs_core::limits::GC_GRACE_WINDOW_MS + 1;
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    // Every object reports an ancient age, so a collection deletes the
+    // segments that only a replaced manifest lists, and a segment read can
+    // be held.
+    let store = Arc::new(BlockingStore::new(
+        MetadataMapStore::aged(
+            LocalFsStore::new(temp_dir.path()).expect("store"),
+            KeyPredicate::any(),
+        ),
+        KeyPredicate::metadata_segment(),
+        OperationSelector::Read,
+    ));
+    let timer = Arc::new(ManualClock::new(1_000_000));
+    // The writer keeps no segment block, so each plan reads its bindings
+    // from the store.
+    let writer =
+        crate::LoonFs::builder_with_store(store.clone() as SharedStore, crate::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+            .config(crate::RuntimeConfig {
+                min_publish_interval_ms: 0,
+                max_staleness_ms: 60_000,
+                ..crate::RuntimeConfig::default()
+            })
+            .monotonic_timer(timer.clone())
+            .metadata_cache(MetadataCache::builder().max_segment_bytes(0).build())
+            .build()
+            .await
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("create namespace");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
+    for index in 0..2 * DEFAULT_MAX_DELTA_RUNS.get() {
+        namespace
+            .create_directory(&format!("/note-{index}"))
+            .await
+            .expect("commit");
+        namespace.fold_wal().await.expect("fold");
+    }
+    let publisher = namespace.session().publisher.clone();
+    // The proof expires a minute from now, and the clock moves two minutes
+    // while the batch reads a segment, after the batch's admission.
+    let expiring = expiring_put(
+        store.inner(),
+        &writer,
+        &publisher,
+        "a-expiring",
+        writer.core.now_ms() + 60_000,
+    )
+    .await;
+    let position = publisher
+        .lock_engine()
+        .await
+        .writer_position()
+        .expect("the session's position");
+    writer.mode.publisher.drop_session_view(&namespace_id).await;
+
+    // `/a-expiring` sorts before every binding, so its plan reads no
+    // segment, and the plan of `/note-0/child` reads the bindings that the
+    // compaction drops.
+    let slots = hold_every_publication_permit(&writer).await;
+    let commit = |candidate: CommitCandidate| {
+        let namespace = namespace.clone();
+        tokio::spawn(async move { namespace.commit_candidate(candidate).await })
+    };
+    let expired = commit(expiring);
+    let lookup = commit(CommitCandidate::new(create_directory_request(
+        "lookup",
+        "note-0/child",
+    )));
+    bounded(
+        Duration::from_secs(10),
+        wait_for_queued_candidates(&publisher, 2),
+    )
+    .await
+    .expect("both requests queued");
+    store.block_next();
+    drop(slots);
+    bounded(Duration::from_secs(10), store.wait_until_blocked())
+        .await
+        .expect("the batch reads a binding segment");
+
+    timer.advance_ms(120_000);
+    // The same writer publishes a compaction through its lane, with the
+    // store's own ages, and a collection deletes the replaced segments.
+    let compacted = loonfs_core::NamespaceWriterEngine::writer(
+        loonfs_core::test_support::namespace_store(store.inner().inner(), &namespace_id),
+        loonfs_test_support::ids::writer_id("writer-a"),
+    )
+    .compact_in_lane(&position, &publisher.lane)
+    .await
+    .expect("compact");
+    assert_matches!(
+        compacted,
+        loonfs_core::CompactionUnitOutcome::Published { .. }
+    );
+    let recent = MetadataMapStore::new(
+        store.inner(),
+        KeyPredicate::manifest(&namespace_id),
+        move |mut metadata| {
+            metadata.last_modified_at_ms = Some(now_ms - 1_000);
+            metadata
+        },
+    );
+    loonfs_core::test_support::namespace_store(&recent, &namespace_id)
+        .gc(&WriterAt {
+            writer_id: loonfs_test_support::ids::writer_id("collector"),
+            now_ms,
+        }
+        .clock())
+        .await
+        .expect("collection");
+    store.release();
+
+    let expired = bounded(Duration::from_secs(10), expired)
+        .await
+        .expect("the expired commit settles")
+        .expect("join the expired commit")
+        .expect_err("the proof expired");
+    assert_eq!(expired.code(), ErrorCode::ContentNotPrepared);
+    let committed = bounded(Duration::from_secs(10), lookup)
+        .await
+        .expect("the lookup settles")
+        .expect("join the lookup")
+        .expect("the lookup commits from the current manifest");
+    namespace
+        .stat("/note-0/child")
+        .await
+        .expect("the read sees the lookup's directory");
+    assert_eq!(
+        namespace.last_published_seq(),
+        Some(committed.committed_seq)
+    );
+    writer.shutdown().await.expect("shutdown");
+}

@@ -4,6 +4,7 @@
 //! in which a proof expires while it plans sends its other commits to the
 //! next batch, which has its own commit time.
 
+use super::merges::{admit_all, merge, recv_error};
 use super::preparation_panic::{assert_preparation_panicked, panicking, setup_candidates};
 use super::*;
 use loonfs_test_support::stores::PanicStore;
@@ -182,6 +183,69 @@ async fn a_first_publish_after_a_slow_claim_commits() {
 /// How far the store moves the clock at each assembly of a content object.
 const ASSEMBLY_MS: u64 = 10;
 
+/// Returns a put of `/{name}` through `publisher`'s namespace, whose
+/// content proof is a token that expires at `expires_at_ms` on `writer`'s
+/// wall clock. The upload goes through `store`.
+pub(super) async fn expiring_put<S: ObjectStore + ?Sized>(
+    store: &S,
+    writer: &crate::LoonFs<crate::Writable>,
+    publisher: &NamespacePublisher,
+    name: &str,
+    expires_at_ms: u64,
+) -> CommitCandidate {
+    let namespace_id = &publisher.namespace_id;
+    let live_context = loonfs_core::test_support::manifest_context(store, namespace_id).await;
+    let engine = writer
+        .core
+        .writer_engine(&publisher.context.writer_id, namespace_id);
+    let actor = loonfs_test_support::test_actor();
+    let upload = engine
+        .begin_upload(&live_context, &actor)
+        .await
+        .expect("begin upload");
+    engine
+        .upload_content(&live_context, &upload.upload_id, name.as_bytes(), &actor)
+        .await
+        .expect("upload bytes");
+    let completed = engine
+        .complete_upload(
+            &live_context,
+            &upload.upload_id,
+            loonfs_types::CompleteUploadBody::ServiceProxied {},
+            &actor,
+        )
+        .await
+        .expect("complete upload");
+    let token = loonfs_core::content::mint_content_token(
+        "secret",
+        completed.evidence.as_ref().expect("evidence"),
+        expires_at_ms - loonfs_core::limits::CONTENT_RECEIPT_TTL_MS,
+    )
+    .expect("token");
+    let prepared = loonfs_core::content::verify_content_token(
+        "secret",
+        namespace_id,
+        &token,
+        writer.core.now_ms(),
+    )
+    .expect("the proof is valid now");
+    CommitCandidate::prepared(
+        CommitIntent::single(
+            CommitId::parse(name).expect("commit id"),
+            loonfs_test_support::test_actor(),
+            None,
+            FilesystemOperation::PutFile {
+                path: AbsolutePath::parse(format!("/{name}")).expect("path"),
+                content: loonfs_types::FileContent::Ref(prepared.content_ref().clone()),
+                behavior: DestinationBehavior::NoReplace,
+                expected_inode_id: None,
+                expected_revision_no: None,
+            },
+        ),
+        vec![prepared],
+    )
+}
+
 /// A writer whose clocks are `clock`, over a store that moves `clock`
 /// forward [`ASSEMBLY_MS`] at each assembly of a content object, with an
 /// open namespace in which an append to `/a` assembles one (see
@@ -255,75 +319,23 @@ impl AssemblyClock {
     /// Returns a put of `/{name}` whose content proof expires `remaining_ms`
     /// after the clock's current time.
     async fn expiring_put(&self, name: &str, remaining_ms: u64) -> CommitCandidate {
-        let namespace_id = &self.publisher.namespace_id;
-        let live_context =
-            loonfs_core::test_support::manifest_context(&self.store, namespace_id).await;
-        let engine = self
-            .writer
-            .core
-            .writer_engine(&self.publisher.context.writer_id, namespace_id);
-        let actor = loonfs_test_support::test_actor();
-        let upload = engine
-            .begin_upload(&live_context, &actor)
-            .await
-            .expect("begin upload");
-        engine
-            .upload_content(&live_context, &upload.upload_id, name.as_bytes(), &actor)
-            .await
-            .expect("upload bytes");
-        let completed = engine
-            .complete_upload(
-                &live_context,
-                &upload.upload_id,
-                loonfs_types::CompleteUploadBody::ServiceProxied {},
-                &actor,
-            )
-            .await
-            .expect("complete upload");
-        let now = self.clock.now_ms();
-        let token = loonfs_core::content::mint_content_token(
-            "secret",
-            completed.evidence.as_ref().expect("evidence"),
-            now + remaining_ms - loonfs_core::limits::CONTENT_RECEIPT_TTL_MS,
+        expiring_put(
+            &self.store,
+            &self.writer,
+            &self.publisher,
+            name,
+            self.clock.now_ms() + remaining_ms,
         )
-        .expect("token");
-        let prepared =
-            loonfs_core::content::verify_content_token("secret", namespace_id, &token, now)
-                .expect("the proof is valid now");
-        CommitCandidate::prepared(
-            CommitIntent::single(
-                CommitId::parse(name).expect("commit id"),
-                loonfs_test_support::test_actor(),
-                None,
-                FilesystemOperation::PutFile {
-                    path: AbsolutePath::parse(format!("/{name}")).expect("path"),
-                    content: loonfs_types::FileContent::Ref(prepared.content_ref().clone()),
-                    behavior: DestinationBehavior::NoReplace,
-                    expected_inode_id: None,
-                    expected_revision_no: None,
-                },
-            ),
-            vec![prepared],
-        )
+        .await
     }
 
-    /// Admits `candidates` as one batch, a merge as a merge route does, and
-    /// returns their result receivers.
-    fn admit_batch(
+    /// Admits `candidates` in order as one batch, and returns their result
+    /// receivers.
+    fn admit_batch<const N: usize>(
         &self,
-        candidates: Vec<CommitCandidate>,
-    ) -> Vec<oneshot::Receiver<crate::Result<RecordedCommit>>> {
-        let receivers = candidates
-            .into_iter()
-            .map(|candidate| {
-                if candidate.is_merge() {
-                    try_admit_merge(&self.publisher, candidate)
-                } else {
-                    try_admit_candidate(&self.publisher, &self.publisher.namespace_id, candidate)
-                }
-                .expect("admit")
-            })
-            .collect();
+        candidates: [CommitCandidate; N],
+    ) -> [oneshot::Receiver<crate::Result<RecordedCommit>>; N] {
+        let receivers = admit_all(&self.publisher, candidates);
         join_queued_batches(&self.publisher);
         receivers
     }
@@ -345,186 +357,187 @@ fn append_to_a(commit_id: &str) -> CommitCandidate {
     ))
 }
 
-/// Receives the error code of a request that failed.
-async fn recv_error_code(receiver: oneshot::Receiver<crate::Result<RecordedCommit>>) -> ErrorCode {
-    receiver
-        .await
-        .expect("result")
-        .expect_err("the request fails")
-        .code()
+/// Receives the commit and commit time of a request that commits.
+async fn recv_committed(
+    receiver: oneshot::Receiver<crate::Result<RecordedCommit>>,
+    label: &str,
+) -> (CommitSeq, u64) {
+    let commit = recv_commit(receiver, label).await;
+    (commit.committed_seq, commit.committed_at_ms)
 }
 
 /// Checks that when a commit's content proof expires while its batch plans,
 /// the batch sends no put, that commit fails with its own error, and the
 /// batch's other commits go back to the front of the queue. The next batch
 /// commits them in arrival order, with its own commit time, ahead of a
-/// commit that arrived after them. `same-path` creates a directory at the
-/// path that the expired commit puts, so the first batch's plan refused it,
-/// and the next batch creates the directory. The merge goes back too, and
-/// commits with its merge record.
+/// commit that arrived after them in a batch of its own. `same-path`
+/// creates a directory at the path that the expired commit puts, so the
+/// first batch's plan refused it, and the next batch creates the
+/// directory. The merge goes back too, and commits with its merge record.
 #[tokio::test]
 async fn a_commit_whose_proof_expires_while_its_batch_plans_sends_the_others_back() {
     let fixture = AssemblyClock::new().await;
     let expiring = fixture.expiring_put("expires", ASSEMBLY_MS / 2).await;
-    let merge = loonfs_core::test_support::merge_candidate(
-        CommitCandidate::new(create_directory_request("merge", "merged")),
-        loonfs_types::format::wal::MergeRecord {
-            source_namespace_id: NamespaceId::parse("fork").expect("namespace"),
-            source_after_seq: CommitSeq(3),
-            source_through_seq: CommitSeq(7),
-            covered_ranges: Vec::new(),
-            conflict_report: loonfs_types::format::wal::MergeRecord::encode_conflict_report(&[]),
-        },
-        CommitSeq(3),
-        std::collections::BTreeMap::from([(
-            0,
-            loonfs_types::InodeId::generate(CommitSeq(4), std::num::NonZeroU32::MIN),
-        )]),
-    );
     let first_batch_at_ms = fixture.clock.now_ms();
-    let mut receivers = fixture.admit_batch(vec![
+    let [append, expired, same_path, merged] = fixture.admit_batch([
         append_to_a("append"),
         expiring,
         CommitCandidate::new(create_directory_request("same-path", "expires")),
-        merge,
+        merge("merge", "merged"),
     ]);
-    receivers.push(admit_commit(
-        &fixture.publisher,
-        &fixture.publisher.namespace_id,
-        create_directory_request("later", "later"),
-    ));
-    // The queue puts the later commit in the open batch, so move it to a
-    // batch of its own, as if it arrived after the worker took the batch.
-    {
-        let mut state = publisher_state(&fixture.publisher);
-        let later = state
-            .queue
-            .back_mut()
-            .and_then(|batch| batch.candidates.pop())
-            .expect("the later commit is queued");
-        state.queue.push_back(super::super::queue::OpenBatch {
-            candidates: vec![later],
-            wal_record_bytes_upper_bound: 0,
-            inline_content_bytes: 0,
-        });
-    }
+    // A bound of a whole WAL object puts the later commit in a batch of
+    // its own.
+    let mut later = PreparedCandidate::new(CommitCandidate::new(create_directory_request(
+        "later", "later",
+    )));
+    later.wal_record_bytes_upper_bound = MAX_WAL_OBJECT_BYTES - WAL_OBJECT_OVERHEAD_BYTES;
+    let later =
+        try_admit_prepared_candidate(&fixture.publisher, &fixture.publisher.namespace_id, later)
+            .expect("admit");
     assert_eq!(queued_batch_sizes(&fixture.publisher), [4, 1]);
-    let [append, expired, same_path, merged, later] =
-        <[_; 5]>::try_from(receivers).expect("five receivers");
 
     assert_eq!(
-        recv_error_code(expired).await,
+        recv_error(expired).await.code(),
         ErrorCode::ContentNotPrepared
     );
-    let mut commits = Vec::new();
-    for (receiver, label) in [
-        (append, "append"),
-        (same_path, "same-path"),
-        (merged, "merge"),
-        (later, "later"),
-    ] {
-        let commit = recv_commit(receiver, label).await;
-        commits.push((
-            commit.commit_id.as_str().to_owned(),
-            commit.committed_seq.0,
-            commit.merge.is_some(),
-            commit.committed_at_ms,
-        ));
-    }
     let next_batch_at_ms = first_batch_at_ms + ASSEMBLY_MS;
     assert_eq!(
-        commits[..3],
-        [
-            ("append".to_owned(), 4, false, next_batch_at_ms),
-            ("same-path".to_owned(), 5, false, next_batch_at_ms),
-            ("merge".to_owned(), 6, true, next_batch_at_ms),
-        ]
+        recv_committed(append, "append").await,
+        (CommitSeq(4), next_batch_at_ms)
     );
-    assert_eq!(commits[3].1, 7, "the later commit is planned after them");
+    assert_eq!(
+        recv_committed(same_path, "same-path").await,
+        (CommitSeq(5), next_batch_at_ms)
+    );
+    let merged = recv_commit(merged, "merge").await;
+    assert_eq!(
+        (merged.committed_seq, merged.committed_at_ms),
+        (CommitSeq(6), next_batch_at_ms)
+    );
+    assert!(merged.merge.is_some());
+    assert_eq!(recv_committed(later, "later").await.0, CommitSeq(7));
     fixture.publisher.wait_for_worker().await;
 }
 
 /// Checks that a commit that goes back to the queue, and whose own content
-/// proof expires while it waits, gets its own error from the next batch.
-/// Each batch that plans the append reads a time `ASSEMBLY_MS` later at its
-/// check before the put, so the first batch finds the first proof expired
-/// and the second batch the second proof. The append commits in the third
-/// batch.
+/// proof expires before the next batch's check, gets its own error from
+/// that batch. Each batch that plans the append reads a time `ASSEMBLY_MS`
+/// later at its check before the put, so the first batch finds the first
+/// proof expired and the second batch the second proof. The append commits
+/// in the third batch.
 #[tokio::test]
-async fn a_commit_sent_back_whose_proof_expires_while_it_waits_gets_its_own_error() {
+async fn a_commit_sent_back_whose_proof_expires_in_the_next_batch_gets_its_own_error() {
     let fixture = AssemblyClock::new().await;
     let first = fixture.expiring_put("first", ASSEMBLY_MS / 2).await;
-    let waits = fixture.expiring_put("waits", ASSEMBLY_MS * 3 / 2).await;
+    let second = fixture.expiring_put("second", ASSEMBLY_MS * 3 / 2).await;
     let first_batch_at_ms = fixture.clock.now_ms();
-    let [append, first, waits] =
-        <[_; 3]>::try_from(fixture.admit_batch(vec![append_to_a("append"), first, waits]))
-            .expect("three receivers");
-    assert_eq!(recv_error_code(first).await, ErrorCode::ContentNotPrepared);
-    assert_eq!(recv_error_code(waits).await, ErrorCode::ContentNotPrepared);
-    let append = recv_commit(append, "append").await;
-    assert_eq!(append.committed_seq, CommitSeq(4));
-    assert_eq!(append.committed_at_ms, first_batch_at_ms + 2 * ASSEMBLY_MS);
+    let [append, first, second] = fixture.admit_batch([append_to_a("append"), first, second]);
+    assert_eq!(
+        recv_error(first).await.code(),
+        ErrorCode::ContentNotPrepared
+    );
+    assert_eq!(
+        recv_error(second).await.code(),
+        ErrorCode::ContentNotPrepared
+    );
+    assert_eq!(
+        recv_committed(append, "append").await,
+        (CommitSeq(4), first_batch_at_ms + 2 * ASSEMBLY_MS)
+    );
+    fixture.publisher.wait_for_worker().await;
+}
+
+/// Checks that a commit admitted after a batch goes back to the queue, and
+/// before the worker takes that batch again, forms a batch of its own
+/// behind it.
+#[tokio::test]
+async fn a_commit_admitted_after_a_batch_goes_back_queues_behind_it() {
+    let fixture = AssemblyClock::new().await;
+    let namespace_id = &fixture.publisher.namespace_id;
+    let [first] = admit_all(
+        &fixture.publisher,
+        [CommitCandidate::new(create_directory_request(
+            "first", "first",
+        ))],
+    );
+    let returned = fixture.publisher.take_next_batch();
+    fixture.publisher.queue_at_front(returned);
+    let later = admit_commit(
+        &fixture.publisher,
+        namespace_id,
+        create_directory_request("later", "later"),
+    );
+    assert_eq!(queued_batch_sizes(&fixture.publisher), [1, 1]);
+    assert_eq!(recv_committed(first, "first").await.0, CommitSeq(4));
+    assert_eq!(recv_committed(later, "later").await.0, CommitSeq(5));
     fixture.publisher.wait_for_worker().await;
 }
 
 /// Checks that a session close waits for the commits that a batch whose
-/// content proof expired sent back to the queue, and that they commit
-/// before the close returns, as commits that a full WAL object left out
-/// do.
+/// content proof expired sent back to the queue: their results are ready
+/// when the close returns, and they come from the next batch, with its
+/// commit time.
 #[tokio::test]
 async fn a_close_waits_for_the_commits_that_an_expired_proof_sent_back() {
     let fixture = AssemblyClock::new().await;
     let expiring = fixture.expiring_put("expires", ASSEMBLY_MS / 2).await;
-    let [append, expired, after] = <[_; 3]>::try_from(fixture.admit_batch(vec![
+    let first_batch_at_ms = fixture.clock.now_ms();
+    let [mut append, mut expired, mut after] = fixture.admit_batch([
         append_to_a("append"),
         expiring,
         CommitCandidate::new(create_directory_request("after", "after")),
-    ]))
-    .expect("three receivers");
+    ]);
     let report = fixture.namespace.clone().close().await;
     assert_eq!(report.closed.map(|closed| closed.drained_commits), Some(3));
+    let ready = |receiver: &mut oneshot::Receiver<_>| {
+        receiver
+            .try_recv()
+            .expect("the result is ready when the close returns")
+    };
     assert_eq!(
-        recv_error_code(expired).await,
+        ready(&mut expired).expect_err("the proof expired").code(),
         ErrorCode::ContentNotPrepared
     );
+    let committed = |result: crate::Result<RecordedCommit>| {
+        let commit = result.expect("committed").into_commit();
+        (commit.committed_seq, commit.committed_at_ms)
+    };
+    let next_batch_at_ms = first_batch_at_ms + ASSEMBLY_MS;
     assert_eq!(
-        recv_commit(append, "append").await.committed_seq,
-        CommitSeq(4)
+        committed(ready(&mut append)),
+        (CommitSeq(4), next_batch_at_ms)
     );
     assert_eq!(
-        recv_commit(after, "after").await.committed_seq,
-        CommitSeq(5)
+        committed(ready(&mut after)),
+        (CommitSeq(5), next_batch_at_ms)
     );
 }
 
 /// Checks that a commit whose preparation panics in a batch whose content
 /// proof then expires gets `server_error` after one preparation, and that
 /// `loonfs.publisher.panics` records the panic once. The commit accepted
-/// beside them goes back to the queue and commits in the next batch, which
-/// doesn't prepare the panicking commit again.
+/// beside them goes back to the queue and commits in the next batch, with
+/// that batch's commit time, and that batch doesn't prepare the panicking
+/// commit again.
 #[tokio::test]
 async fn a_batch_whose_proof_expires_keeps_a_preparation_panic() {
     let fixture = AssemblyClock::new().await;
     let expiring = fixture.expiring_put("expires", ASSEMBLY_MS / 2).await;
+    let first_batch_at_ms = fixture.clock.now_ms();
     fixture.store.arm();
-    let [panicked, expired, after] = <[_; 3]>::try_from(fixture.admit_batch(vec![
+    let [panicked, expired, after] = fixture.admit_batch([
         panicking(),
         expiring,
         CommitCandidate::new(create_directory_request("after", "after")),
-    ]))
-    .expect("three receivers");
-    let error = panicked
-        .await
-        .expect("result")
-        .expect_err("the preparation panicked");
-    assert_preparation_panicked(&error);
+    ]);
+    assert_preparation_panicked(&recv_error(panicked).await);
     assert_eq!(
-        recv_error_code(expired).await,
+        recv_error(expired).await.code(),
         ErrorCode::ContentNotPrepared
     );
     assert_eq!(
-        recv_commit(after, "after").await.committed_seq,
-        CommitSeq(4)
+        recv_committed(after, "after").await,
+        (CommitSeq(4), first_batch_at_ms + ASSEMBLY_MS)
     );
     assert_eq!(
         fixture.store.attempts(),
