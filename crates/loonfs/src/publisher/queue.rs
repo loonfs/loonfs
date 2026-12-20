@@ -253,10 +253,11 @@ impl NamespacePublisher {
         };
         match state.queue.back_mut() {
             // Coalesce with the tail batch while its bound stays under the
-            // WAL object limit. A full batch opens a batch behind it. A
-            // request whose commit ID is in the tail batch opens a batch behind
-            // it, so the earlier request's batch has ended before this one is
-            // planned.
+            // WAL object limit. A full batch, including a batch that went
+            // back to the queue (see `queue_at_front`), opens a batch behind
+            // it. A request whose commit ID is in the tail batch opens a batch
+            // behind it, so the earlier request's batch has ended before this
+            // one is planned.
             Some(batch)
                 if !batch.has_commit_id(candidate.candidate.commit_id())
                     && batch

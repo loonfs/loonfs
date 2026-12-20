@@ -18,6 +18,7 @@ use loonfs_core::publish::{
 };
 use loonfs_core::time::OperationClock;
 use loonfs_core::Phase;
+use loonfs_types::format::wal::MAX_WAL_OBJECT_BYTES;
 use loonfs_types::u64_from_usize;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -162,7 +163,17 @@ impl NamespacePublisher {
     /// Puts `batch`, the commits that the worker took and that their batch
     /// left out, back at the front of the queue, so the worker takes
     /// them as its next batch, ahead of every commit that arrived after them.
-    fn queue_at_front(&self, batch: OpenBatch) {
+    ///
+    /// The batch takes no commit that arrives after it goes back: its record
+    /// bound is set to a whole WAL object, so admission opens a batch behind
+    /// it (see [`Self::admit`]). A batch goes back only after it settled at
+    /// least one of its commits (one that it published, or one whose
+    /// evidence expired), so a batch of N commits is followed by at most
+    /// N - 1 batches of its commits, whatever arrives meanwhile. Commits that
+    /// arrive while a batch publishes already form a batch behind it, so the
+    /// rule changes nothing for them.
+    pub(super) fn queue_at_front(&self, mut batch: OpenBatch) {
+        batch.wal_record_bytes_upper_bound = MAX_WAL_OBJECT_BYTES;
         let change = {
             let mut state = self.lock_state();
             state.queue.push_front(batch);
@@ -192,9 +203,9 @@ impl NamespacePublisher {
     }
 
     /// Publishes one batch and delivers each result, except to the commits
-    /// that go back to the queue (see `attempt_steps`): the new commits that
+    /// that go back to the queue (see `attempt_step`): the new commits that
     /// the engine refused at the write stop, and the commits that the batch
-    /// left out, with the retryable commits behind them.
+    /// left out.
     ///
     /// Returns those commits in arrival order, to go back to the front of
     /// the queue.
@@ -487,8 +498,8 @@ impl NamespacePublisher {
     /// `candidates`, and the number of retries.
     ///
     /// A candidate that the engine refused at the write stop or left out of
-    /// its batch goes back to the queue, and so does a retryable candidate
-    /// behind one that the batch left out (see `attempt_steps`). A wait at the write stop can end with no new
+    /// its batch goes back to the queue (see `attempt_step`). A wait at the
+    /// write stop can end with no new
     /// manifest, when the session's fold fails, so the candidate keeps its
     /// loaded rows.
     async fn publish_attempts(&self, candidates: Vec<CommitCandidate>) -> (Vec<TakenOutcome>, u64) {
@@ -520,11 +531,8 @@ impl NamespacePublisher {
                     .collect(),
             };
             let last = attempt + 1 == MAX_CONTENTION_ATTEMPTS;
-            let steps = attempt_steps(&observed);
-            for (((index, candidate), result), step) in
-                indices.into_iter().zip(candidates).zip(observed).zip(steps)
-            {
-                let outcome = match step {
+            for ((index, candidate), result) in indices.into_iter().zip(candidates).zip(observed) {
+                let outcome = match attempt_step(&result) {
                     AttemptStep::Retry if !last => {
                         pending.push((index, candidate));
                         continue;
@@ -567,8 +575,7 @@ enum TakenOutcome {
     /// The commit's result goes to its caller.
     Deliver(Result<RecordedCommit>),
     /// The commit goes back to the queue, because the engine refused it at
-    /// the write stop (with `write_stop_reason`), or its batch left it out
-    /// or left out a commit ahead of it.
+    /// the write stop (with `write_stop_reason`), or its batch left it out.
     QueueAgain {
         candidate: CommitCandidate,
         write_stop_reason: Option<String>,
@@ -586,36 +593,18 @@ enum AttemptStep {
     QueueAgain,
 }
 
-/// Returns the step for each result of one attempt, in the order of
-/// `observed`, which is the commits' arrival order. A commit that the engine
-/// refused at the write stop or left out of its batch goes back to the
-/// queue, a retryable result (see [`is_retryable_wal_publish`]) is published
-/// again, and every other result goes to the caller.
-///
-/// A retryable commit behind the first one that the batch left out goes
-/// back to the queue too, in its place, because a retry would plan it ahead
-/// of the commit in front of it.
-fn attempt_steps<T>(observed: &[std::result::Result<T, CoreError>]) -> Vec<AttemptStep> {
-    let mut behind_left_out = false;
-    observed
-        .iter()
-        .map(|result| {
-            let error = result.as_ref().err();
-            behind_left_out |=
-                error.is_some_and(|error| matches!(error, CoreError::LeftForNextBatch));
-            if error.is_some_and(returns_to_queue) {
-                AttemptStep::QueueAgain
-            } else if is_retryable_wal_publish(result) {
-                if behind_left_out {
-                    AttemptStep::QueueAgain
-                } else {
-                    AttemptStep::Retry
-                }
-            } else {
-                AttemptStep::Deliver
-            }
-        })
-        .collect()
+/// Returns the step for one commit's result of one attempt. A commit that
+/// the engine refused at the write stop or left out of its batch goes back
+/// to the queue, a retryable result (see [`is_retryable_wal_publish`]) is
+/// published again, and every other result goes to the caller.
+fn attempt_step<T>(result: &std::result::Result<T, CoreError>) -> AttemptStep {
+    if result.as_ref().err().is_some_and(returns_to_queue) {
+        AttemptStep::QueueAgain
+    } else if is_retryable_wal_publish(result) {
+        AttemptStep::Retry
+    } else {
+        AttemptStep::Deliver
+    }
 }
 
 /// Splits the outcomes of a published batch into the commits that go back to
@@ -700,40 +689,4 @@ pub(super) fn elapsed_ms_from(start: u64, end: u64) -> u64 {
 )]
 pub(crate) async fn sleep_ms(delay_ms: u64) {
     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use loonfs_types::{ManifestNo, NamespaceId};
-
-    /// Checks that a retryable commit behind the first commit that its batch
-    /// left out goes back to the queue with it, that a retryable commit
-    /// ahead of it is published again, and that a final result behind it
-    /// goes to its caller.
-    #[test]
-    fn a_retryable_commit_behind_a_left_out_commit_goes_back_to_the_queue() {
-        let replaced = || CoreError::ManifestReplaced {
-            namespace_id: NamespaceId::parse("demo").expect("namespace id"),
-            replaced_manifest_no: ManifestNo(1),
-            current_manifest_no: ManifestNo(2),
-        };
-        let observed = [
-            Err(replaced()),
-            Ok(()),
-            Err(CoreError::LeftForNextBatch),
-            Err(replaced()),
-            Err(CoreError::PathNotFound("/missing".to_owned())),
-        ];
-        assert_eq!(
-            attempt_steps(&observed),
-            [
-                AttemptStep::Retry,
-                AttemptStep::Deliver,
-                AttemptStep::QueueAgain,
-                AttemptStep::QueueAgain,
-                AttemptStep::Deliver,
-            ]
-        );
-    }
 }
