@@ -315,21 +315,22 @@ async fn assert_expired_content_ends_the_batch(elapsed_ms: u64) {
         store.release();
     };
     let (result, ()) = futures::join!(publish, advance);
-    assert_eq!(
-        result.results[0]
-            .as_ref()
-            .expect_err("expired evidence")
-            .code(),
-        loonfs_types::ErrorCode::ContentNotPrepared
-    );
+    // Each expired candidate's error names its own content.
+    let content_id =
+        |completed: &CompletedUpload| completed.prepared.content_ref().content_id.clone();
+    assert_ne!(content_id(&completed), content_id(&also_completed));
+    for (result, completed) in [
+        (&result.results[0], &completed),
+        (&result.results[2], &also_completed),
+    ] {
+        assert_matches!(
+            result,
+            Err(CoreError::ContentPreparation(
+                crate::publish::ContentPreparationError::ContentNotPrepared { content_id: refused }
+            )) if *refused == content_id(completed)
+        );
+    }
     assert_matches!(result.results[1], Err(CoreError::LeftForNextBatch));
-    assert_eq!(
-        result.results[2]
-            .as_ref()
-            .expect_err("expired evidence")
-            .code(),
-        loonfs_types::ErrorCode::ContentNotPrepared
-    );
     assert_eq!(result.results[3].as_ref().expect("replay"), &original);
     let head_unchanged = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_state()
