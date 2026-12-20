@@ -3188,7 +3188,13 @@ async fn a_plan_below_mains_head_is_refused() {
         )
         .await
         .expect_err("below the head");
-    assert_matches!(error, CoreError::InvalidMerge { param: "context", .. });
+    assert_matches!(
+        error,
+        CoreError::InvalidMerge {
+            param: "context",
+            ..
+        }
+    );
 }
 
 /// Checks that a namespace that isn't a fork of `main` can't be merged into
@@ -3523,9 +3529,10 @@ impl MergeReservation for RefusesFirstRows {
     fn grow(&self, bytes: usize) -> bool {
         let mut state = self.0.lock().expect("growths lock");
         let refused = state.1.is_none()
-            && state.0.last().is_some_and(|previous| {
-                (1..1024 * 1024).contains(&bytes.wrapping_sub(*previous))
-            });
+            && state
+                .0
+                .last()
+                .is_some_and(|previous| (1..1024 * 1024).contains(&bytes.wrapping_sub(*previous)));
         if refused {
             state.1 = Some(state.0.len());
         }
@@ -3560,7 +3567,12 @@ async fn a_merge_whose_reservation_refuses_its_rows_once_keeps_them_closed() {
         .expect("replace the files");
     family.main().folded_manifest().await.expect("fold main");
     family.allowance = Arc::new(RecordedReservation::default()).allowance(PEAK);
-    let with_room = family.plan(None).await.expect("plan").into_candidate().expect("no conflict");
+    let with_room = family
+        .plan(None)
+        .await
+        .expect("plan")
+        .into_candidate()
+        .expect("no conflict");
     assert!(with_room.loaded_rows().bytes() > 64 * 1024);
 
     let refusing = Arc::new(RefusesFirstRows::default());
