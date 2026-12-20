@@ -18,7 +18,7 @@ use loonfs_test_support::stores::{
 use loonfs_types::format::manifest::MetadataRowFamily;
 use loonfs_types::{
     AbsolutePath, AccessGrants, AccessRight, AccessRights, CommitId, ContentId, PrincipalId,
-    PrincipalSet, Subject,
+    PrincipalSet, SnapshotId, Subject,
 };
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -57,25 +57,26 @@ async fn family_keys(
     (family_runs, keys)
 }
 
+/// Creates a directory of `FILES` files whose rows a compaction rewrites
+/// into one run, and returns the ID of a snapshot taken before that
+/// compaction, so the snapshot's manifest references none of the run's
+/// segments. When `viewer` is set, the files are committed as its subject,
+/// and the subject is granted its rights on the root and on every file.
 async fn create_compacted_directory(
     store: &SharedObjectStore,
     namespace_id: &NamespaceId,
-    subject: Option<&Subject>,
-) {
+    viewer: Option<(&Subject, AccessRights)>,
+) -> SnapshotId {
     let actor = loonfs_test_support::test_actor();
+    let subject = viewer.map(|(subject, _)| subject);
     let grants = AccessGrants::new(
-        subject
+        viewer
             .into_iter()
-            .flat_map(|subject| subject.principals.iter())
-            .map(|principal| {
-                (
-                    principal.clone(),
-                    AccessRights::from_iter([
-                        AccessRight::Read,
-                        AccessRight::Create,
-                        AccessRight::Manage,
-                    ]),
-                )
+            .flat_map(|(subject, rights)| {
+                subject
+                    .principals
+                    .iter()
+                    .map(move |principal| (principal.clone(), rights))
             })
             .collect(),
     )
@@ -175,11 +176,17 @@ async fn create_compacted_directory(
             .expect("file batch");
         namespace.fold_wal().await.expect("fold file batch");
     }
+    let snapshot = namespace
+        .with_context(crate::Context::Service)
+        .create_snapshot()
+        .await
+        .expect("snapshot before the compaction");
     let report = namespace
         .maintain_metadata(&crate::MaintenanceCancellation::new())
         .await
         .expect("compact metadata");
     assert_eq!(report.outcome, crate::MetadataMaintenanceOutcome::CaughtUp);
+    snapshot.snapshot_id
 }
 
 /// Checks that a page of a compacted directory reports each file's revision
@@ -222,65 +229,90 @@ async fn a_compacted_directory_page_reads_no_revision_segment() {
     assert!(reads.iter().any(|key| binding_keys.contains(key)));
 }
 
+/// Where a page of the compacted directory is read: at the live head, or
+/// through the snapshot taken before the compaction.
+#[derive(Debug, Clone, Copy)]
+enum PageSource {
+    Head,
+    Snapshot,
+}
+
+/// Checks that a subject's page of a compacted directory looks up the
+/// children's access rows several at once, both at the live head and through
+/// a snapshot, whose access checks run at the head. The snapshot predates the
+/// compaction, so its manifest references none of the compacted run's
+/// segments, and every read of the run's access segments is a lookup at the
+/// head. Only the snapshot read is granted `history`, which it needs, so the
+/// live read still shows that a live page doesn't require `history`.
 #[tokio::test]
-async fn compacted_directory_page_overlaps_access_segment_reads() {
+async fn compacted_directory_page_overlaps_access_segment_reads_at_the_head_and_through_a_snapshot()
+{
     let subject = Subject {
         principals: PrincipalSet::new(BTreeSet::from([
             PrincipalId::parse("viewer").expect("principal")
         ]))
         .expect("principals"),
     };
-    // The delay keeps each read in flight long enough for the page's reads
-    // to overlap.
-    compacted_directory_page_overlaps_segment_reads(
-        MetadataRowFamily::AccessRevisions,
-        Some(subject),
-        Duration::from_millis(250),
-    )
-    .await;
-}
-
-async fn compacted_directory_page_overlaps_segment_reads(
-    family: MetadataRowFamily,
-    subject: Option<Subject>,
-    latency: Duration,
-) {
-    let temporary = tempdir().expect("temporary directory");
-    let store: SharedObjectStore = Arc::new(LocalFsStore::new(temporary.path()).expect("store"));
-    let namespace_id = namespace_id("compacted-directory-page");
-    create_compacted_directory(&store, &namespace_id, subject.as_ref()).await;
-    let (family_runs, segment_keys) = family_keys(&store, &namespace_id, family).await;
-    assert_eq!(family_runs, 1);
-    assert!(segment_keys.len() >= 8, "{} segments", segment_keys.len());
-    let keys = KeyPredicate::new(move |key| segment_keys.contains(key));
-    let delayed = Arc::new(LatencyStore::new(store, keys.clone(), latency));
-    let reads = Arc::new(ConcurrencyWatchStore::new(delayed.clone(), keys));
-    let reader = LoonFs::builder_with_store(reads.clone(), crate::Context::Service)
-        .read_only()
-        .build()
-        .await
-        .expect("reader");
-    let reader = match subject {
-        Some(subject) => reader.with_context(subject.into()),
-        None => reader,
-    };
-    let namespace = reader.namespace(&namespace_id);
-    let page = namespace
-        .list("/directory")
-        .page_limit(page_limit(PAGE))
-        .page()
-        .await
-        .expect("page");
-    assert_eq!(page.entries.len(), PAGE);
-    assert!(page.next_cursor.is_some());
-    let concurrency = reads.reads();
-    let read_started_at_ms = delayed.read_started_at_ms();
-    assert!(
-        concurrency.peak_in_flight >= 8,
-        "{concurrency:?}; read_started_at_ms={read_started_at_ms:?}"
-    );
-    assert!(
-        concurrency.peak_in_flight <= STORE_READS_IN_FLIGHT,
-        "{concurrency:?}"
-    );
+    for source in [PageSource::Head, PageSource::Snapshot] {
+        let mut rights =
+            AccessRights::from_iter([AccessRight::Read, AccessRight::Create, AccessRight::Manage]);
+        if let PageSource::Snapshot = source {
+            rights = rights.union(AccessRight::History.into());
+        }
+        let temporary = tempdir().expect("temporary directory");
+        let store: SharedObjectStore =
+            Arc::new(LocalFsStore::new(temporary.path()).expect("store"));
+        let namespace_id = namespace_id("compacted-directory-page");
+        let snapshot_id =
+            create_compacted_directory(&store, &namespace_id, Some((&subject, rights))).await;
+        let (family_runs, segment_keys) =
+            family_keys(&store, &namespace_id, MetadataRowFamily::AccessRevisions).await;
+        assert_eq!(family_runs, 1, "{source:?}");
+        assert!(
+            segment_keys.len() >= 8,
+            "{source:?}: {} segments",
+            segment_keys.len()
+        );
+        let keys = KeyPredicate::new(move |key| segment_keys.contains(key));
+        // The delay keeps each read in flight long enough for the page's
+        // reads to overlap.
+        let delayed = Arc::new(LatencyStore::new(
+            store,
+            keys.clone(),
+            Duration::from_millis(250),
+        ));
+        let reads = Arc::new(ConcurrencyWatchStore::new(delayed.clone(), keys));
+        let reader = LoonFs::builder_with_store(reads.clone(), crate::Context::Service)
+            .read_only()
+            .build()
+            .await
+            .expect("reader")
+            .with_context(subject.clone().into());
+        let namespace = reader.namespace(&namespace_id);
+        let pages = match source {
+            PageSource::Head => namespace.list("/directory"),
+            PageSource::Snapshot => namespace
+                .read_view_at_snapshot(&snapshot_id)
+                .await
+                .expect("snapshot view")
+                .list("/directory"),
+        };
+        let page = pages
+            .page_limit(page_limit(PAGE))
+            .page()
+            .await
+            .expect("page");
+        assert_eq!(page.entries.len(), PAGE, "{source:?}");
+        assert!(page.next_cursor.is_some(), "{source:?}");
+        let concurrency = reads.reads();
+        let read_started_at_ms = delayed.read_started_at_ms();
+        assert!(
+            concurrency.peak_in_flight >= 8,
+            "{source:?}: {concurrency:?}; read_started_at_ms={read_started_at_ms:?}"
+        );
+        assert!(
+            concurrency.peak_in_flight <= STORE_READS_IN_FLIGHT,
+            "{source:?}: {concurrency:?}"
+        );
+    }
 }
