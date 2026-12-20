@@ -154,7 +154,7 @@ pub struct RetiredNamespace {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ManifestRef {
-    /// The namespace whose prefix stores the manifest and its segments.
+    /// The namespace that stores the manifest.
     pub owner_namespace_id: NamespaceId,
     /// The number of the referenced manifest.
     pub manifest_no: ManifestNo,
