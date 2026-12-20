@@ -286,12 +286,13 @@ impl Family {
     }
 
     /// Returns the bytes of the file at `path` in `main`, or `None` when
-    /// it has no entry there.
+    /// it has no entry there. Any other error fails the test.
     async fn main_bytes(&self, path: &str) -> Option<Vec<u8>> {
-        crate::common::read_file_bytes(&self.store, &self.main, path)
-            .await
-            .ok()
-            .map(|file| file.bytes)
+        match crate::common::read_file_bytes(&self.store, &self.main, path).await {
+            Ok(file) => Some(file.bytes),
+            Err(CoreError::PathNotFound(_)) => None,
+            Err(error) => panic!("read {path} in main: {error:?}"),
+        }
     }
 
     async fn set_attribute(
@@ -3241,14 +3242,22 @@ const CHANGED_PATHS: [&str; 5] = [
 
 /// Returns a family whose fork creates `/docs/new.txt`, replaces
 /// `/docs/a.txt`, deletes `/old/x.txt`, and moves `/p/q/f.txt` to
-/// `/docs/f.txt`, with `main`'s rows folded into its manifest's segments.
-/// Before the fork, `main` has a root access row, and an attribute on each
-/// file that the merge changes, so its manifest has segments of those
-/// families too.
+/// `/docs/f.txt` after it deletes the `/docs/f.txt` of `main`, with `main`'s
+/// rows folded into its manifest's segments. Before the fork, `main` has a
+/// root access row, and an attribute on each file that the merge changes,
+/// so its manifest has segments of those families too, and it deletes
+/// `/docs` and restores it, so each path through `/docs` has a tombstone row
+/// to read. The move's name has a binding in `main` to read.
 async fn changed_family() -> Family {
     let family = Family::empty(None);
     family.main().create().await.expect("create main");
-    for path in ["/docs/a.txt", "/docs/b.txt", "/old/x.txt", "/p/q/f.txt"] {
+    for path in [
+        "/docs/a.txt",
+        "/docs/b.txt",
+        "/docs/f.txt",
+        "/old/x.txt",
+        "/p/q/f.txt",
+    ] {
         family
             .main()
             .write_file_bytes(path, path.as_bytes(), None)
@@ -3263,6 +3272,21 @@ async fn changed_family() -> Family {
         .set_root_access(grants(&[("prn_team", &[AccessRight::Read])]))
         .await
         .expect("set the root access row");
+    let docs = family.inode(&family.main, "/docs").await;
+    let deleted = family
+        .main()
+        .delete_path("/docs", None)
+        .await
+        .expect("delete /docs");
+    family
+        .main()
+        .submit_operation(
+            CommitId::generate(),
+            restore_deleted(docs, &deleted),
+            Vec::new(),
+        )
+        .await
+        .expect("restore /docs");
     family.fork_main().await;
     let fork = family.fork();
     fork.write_file_bytes("/docs/new.txt", b"new", None)
@@ -3272,6 +3296,9 @@ async fn changed_family() -> Family {
         .await
         .expect("replace");
     fork.delete_path("/old/x.txt", None).await.expect("delete");
+    fork.delete_path("/docs/f.txt", None)
+        .await
+        .expect("free the name");
     fork.move_path("/p/q/f.txt", "/docs/f.txt", None)
         .await
         .expect("move");
@@ -3365,13 +3392,6 @@ const KEPT_FAMILIES: [MetadataRowFamily; 5] = [
     MetadataRowFamily::FileRevisions,
 ];
 
-fn kept_family_reads(reads: &BTreeMap<MetadataRowFamily, usize>) -> usize {
-    KEPT_FAMILIES
-        .iter()
-        .filter_map(|family| reads.get(family))
-        .sum()
-}
-
 /// Checks that the writer plans a merge that creates, replaces, deletes, and
 /// moves files from the rows that the merge's plan kept, so on an empty
 /// block cache it sends no segment read of the inode, both binding, the
@@ -3391,7 +3411,6 @@ async fn the_writer_plans_a_merge_from_the_rows_that_its_plan_kept() {
         .expect("no conflict");
     assert!(candidate.loaded_rows().bytes() > 0);
     let (commit, reads) = publish_counting_reads(&family, &mut writer, candidate).await;
-    assert_eq!(kept_family_reads(&reads), 0, "{reads:?}");
     assert!(
         reads.keys().all(|family| matches!(
             family,
@@ -3412,7 +3431,9 @@ async fn the_writer_plans_a_merge_from_the_rows_that_its_plan_kept() {
     let (commit_without_rows, reads_without_rows) =
         publish_counting_reads(&without_rows, &mut writer, candidate).await;
     assert!(
-        kept_family_reads(&reads_without_rows) > 0,
+        KEPT_FAMILIES
+            .iter()
+            .all(|kept| reads_without_rows.contains_key(kept)),
         "{reads_without_rows:?}"
     );
     assert_eq!(
@@ -3495,12 +3516,84 @@ async fn a_merges_reservation_covers_its_estimate_and_its_rows() {
     assert_eq!(with_rows, estimate + rows);
 }
 
-/// Checks that a merge whose rows are for a manifest that a fold replaced
-/// between the plan and the publication commits the same change. The
-/// writer's plan finds no answers in the rows, and reads the new manifest's
-/// segments.
+/// Admits every growth of a merge's reservation except the first that adds
+/// more than nothing and less than 1 MiB to the growth before it, and
+/// records each growth and the position of the refused one. With a peak
+/// factor of 100,000, the plan's estimates change by more than that, so the
+/// refused growth is the plan's first growth by its rows.
+#[derive(Default)]
+struct RefusesFirstRows(std::sync::Mutex<(Vec<usize>, Option<usize>)>);
+
+impl MergeReservation for RefusesFirstRows {
+    fn grow(&self, bytes: usize) -> bool {
+        let mut state = self.0.lock().expect("growths lock");
+        let refused = state.1.is_none()
+            && state.0.last().is_some_and(|previous| {
+                (1..1024 * 1024).contains(&bytes.wrapping_sub(*previous))
+            });
+        if refused {
+            state.1 = Some(state.0.len());
+        }
+        state.0.push(bytes);
+        !refused
+    }
+}
+
+/// Checks that a merge whose reservation refuses an early growth by its
+/// rows, and has room for every later growth, keeps its rows closed: the
+/// plan grows its reservation after the refusal, by its estimate alone, and
+/// its commit has no rows. The fork replaces 200 files of `main`, and with
+/// room for each growth, the same merge keeps more than the 64 KiB that
+/// bounds an ordinary request's rows.
 #[tokio::test]
-async fn a_merge_planned_before_a_fold_commits_the_same_change() {
+async fn a_merge_whose_reservation_refuses_its_rows_once_keeps_them_closed() {
+    const FILES: usize = 200;
+    const PEAK: usize = 100_000;
+    let mut family = Family::empty(None);
+    family.main().create().await.expect("create main");
+    let paths: Vec<_> = (0..FILES).map(|index| format!("/f-{index:03}")).collect();
+    family
+        .main()
+        .write_files_bytes(&paths, b"a file")
+        .await
+        .expect("files");
+    family.fork_main().await;
+    family
+        .fork()
+        .write_files_bytes(&paths, b"replaced")
+        .await
+        .expect("replace the files");
+    family.main().folded_manifest().await.expect("fold main");
+    family.allowance = Arc::new(RecordedReservation::default()).allowance(PEAK);
+    let with_room = family.plan(None).await.expect("plan").into_candidate().expect("no conflict");
+    assert!(with_room.loaded_rows().bytes() > 64 * 1024);
+
+    let refusing = Arc::new(RefusesFirstRows::default());
+    family.allowance = MergeAllowance {
+        max_bytes: std::num::NonZeroUsize::MAX,
+        peak_per_planned_byte: PEAK,
+        reservation: Arc::clone(&refusing) as Arc<dyn MergeReservation>,
+    };
+    let candidate = family
+        .plan(None)
+        .await
+        .unwrap_or_else(|error| panic!("{error:?}: {:?}", refusing.0.lock().expect("lock")))
+        .into_candidate()
+        .expect("no conflict");
+    assert_eq!(candidate.loaded_rows().bytes(), 0);
+    let (growths, refused_at) = refusing.0.lock().expect("growths lock").clone();
+    let refused_at = refused_at.expect("a refused growth by the rows");
+    assert!(refused_at + 1 < growths.len(), "{growths:?}");
+}
+
+/// Checks that a merge whose rows are for a manifest that a fold replaced
+/// between the plan and the publication isn't planned from them. Between
+/// the two, `main` moves `/old/x.txt`, whose bindings the rows loaded, and
+/// folds the move into a new manifest. The writer finds no answers in the
+/// rows, reads the new manifest's segments, and refuses the merge's delete
+/// of `/old/x.txt`, which expects the binding that the move replaced.
+#[tokio::test]
+async fn a_merge_planned_before_a_fold_reads_the_new_manifest() {
     let family = changed_family().await;
     let mut writer = recorded_writer(&family).await;
     let candidate = family
@@ -3509,31 +3602,35 @@ async fn a_merge_planned_before_a_fold_commits_the_same_change() {
         .expect("plan")
         .into_candidate()
         .expect("no conflict");
-    let unrelated = CommitCandidate::new(CommitIntent::single(
+    assert!(candidate.loaded_rows().bytes() > 0);
+    let moved = CommitCandidate::new(CommitIntent::single(
         CommitId::generate(),
         loonfs_test_support::test_actor(),
         None,
-        create_directory("/unrelated"),
+        FilesystemOperation::MovePath {
+            source_path: AbsolutePath::parse("/old/x.txt").expect("source"),
+            destination_path: AbsolutePath::parse("/old/moved.txt").expect("destination"),
+            precondition: loonfs_types::DestinationPrecondition {
+                behavior: loonfs_types::DestinationBehavior::NoReplace,
+                expected_inode_id: None,
+                expected_revision_no: None,
+            },
+        },
     ));
     writer
         .1
-        .publish_batch_alone(vec![unrelated], &family.writer.clock())
+        .publish_batch_alone(vec![moved], &family.writer.clock())
         .await
         .results
         .remove(0)
-        .expect("an unrelated commit");
+        .expect("move /old/x.txt in main");
     writer.1.fold().await.expect("fold main");
-    let (commit, reads) = publish_counting_reads(&family, &mut writer, candidate).await;
-    assert!(kept_family_reads(&reads) > 0, "{reads:?}");
-
-    let without_fold = changed_family().await;
-    without_fold
-        .commit(&without_fold.main, create_directory("/unrelated"))
+    let error = writer
+        .1
+        .publish_batch_alone(vec![candidate], &family.writer.clock())
         .await
-        .expect("an unrelated commit");
-    let commit_without_fold = without_fold.merge("plan", None).await.expect("merge");
-    assert_eq!(
-        merged(&family, &commit).await,
-        merged(&without_fold, &commit_without_fold).await
-    );
+        .results
+        .remove(0)
+        .expect_err("the delete's binding moved");
+    assert_eq!(error.code(), ErrorCode::BindingVersionMismatch, "{error:?}");
 }
