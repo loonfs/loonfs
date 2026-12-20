@@ -930,6 +930,164 @@ async fn queued_copies_of_a_small_file_split_into_batches_at_the_inline_limit() 
     publisher.wait_for_worker().await;
 }
 
+/// Returns a candidate that puts `count` files of 256 KiB each with inline
+/// content, under paths that start with `name`.
+fn inline_put_candidate(name: &str, count: usize) -> CommitCandidate {
+    use loonfs_core::publish::InlineContent;
+    use loonfs_types::format::wal::MAX_WAL_INLINE_CONTENT_BYTES;
+
+    let values: Vec<_> = (0..count)
+        .map(|_| {
+            InlineContent::new(
+                loonfs_types::ContentId::generate(),
+                Bytes::from(vec![1; MAX_WAL_INLINE_CONTENT_BYTES]),
+                loonfs_types::ChecksumAlgorithm::Crc64nvme,
+            )
+        })
+        .collect();
+    let request = CommitIntent {
+        commit_id: CommitId::parse(name).expect("commit"),
+        actor_id: loonfs_test_support::test_actor(),
+        subject: None,
+        message: None,
+        preconditions: Vec::new(),
+        operations: values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| FilesystemOperation::PutFile {
+                path: AbsolutePath::parse(format!("/{name}-{index}")).expect("path"),
+                content: loonfs_types::FileContent::Ref(value.content_ref().clone()),
+                behavior: DestinationBehavior::NoReplace,
+                expected_inode_id: None,
+                expected_revision_no: None,
+            })
+            .collect(),
+    };
+    CommitCandidate::with_inline_content(request, Vec::new(), values)
+}
+
+/// Joins every queued batch into one, as a queue whose bound counted fewer
+/// bytes than the plans write would have grouped them.
+fn join_queued_batches(publisher: &NamespacePublisher) {
+    let mut state = publisher_state(publisher);
+    let mut joined = state.queue.pop_front().expect("a queued batch");
+    while let Some(batch) = state.queue.pop_front() {
+        joined.wal_record_bytes_upper_bound += batch.wal_record_bytes_upper_bound;
+        joined.inline_content_bytes += batch.inline_content_bytes;
+        joined.candidates.extend(batch.candidates);
+    }
+    state.queue.push_back(joined);
+}
+
+/// Returns a publisher whose WAL objects take the whole inline limit, after
+/// a first commit, with `store` reset, so that it records only later puts.
+async fn inline_limit_publisher(
+    store: &Arc<RecordingStore<LocalFsStore>>,
+    namespace_id: &NamespaceId,
+) -> (TestSession, NamespacePublisher) {
+    use loonfs_types::format::wal::MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
+
+    let mut core = TestCore::unpaced();
+    core.config
+        .inline_content
+        .inline_content_wal_object_budget_bytes = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
+    let (session, publisher) = session_publisher(store.clone(), namespace_id, core).await;
+    recv_commit(
+        admit_commit(
+            &publisher,
+            namespace_id,
+            create_directory_request("warmup", "warmup"),
+        ),
+        "warmup",
+    )
+    .await;
+    store.reset();
+    (session, publisher)
+}
+
+/// Checks that commits that the worker takes as one batch all commit when
+/// their plans pass the WAL object's inline limit together, though each one
+/// fits by itself. A and B each put 3 MiB of inline content, and C creates a
+/// directory, all in one batch. A fills the first WAL object, and B and C go
+/// back to the front of the queue and commit in the second, in arrival
+/// order.
+#[tokio::test]
+async fn a_batch_whose_plans_pass_the_wal_object_commits_in_two_wal_objects() {
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("full-batch").expect("namespace");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+    ));
+    let (_session, publisher) = inline_limit_publisher(&store, &namespace_id).await;
+    let responses = [
+        try_admit_candidate(&publisher, &namespace_id, inline_put_candidate("a", 12)),
+        try_admit_candidate(&publisher, &namespace_id, inline_put_candidate("b", 12)),
+        try_admit_commit(
+            &publisher,
+            &namespace_id,
+            create_directory_request("c", "c"),
+        ),
+    ]
+    .map(|response| response.expect("admit"));
+    join_queued_batches(&publisher);
+    assert_eq!(queued_batch_sizes(&publisher), [3]);
+    for (response, expected_seq) in
+        responses
+            .into_iter()
+            .zip([CommitSeq(2), CommitSeq(3), CommitSeq(4)])
+    {
+        assert_eq!(
+            recv_commit(response, "batched commit").await.committed_seq,
+            expected_seq
+        );
+    }
+    assert_eq!(store.count(OperationSelector::PutCreateIfAbsent), 2);
+    publisher.wait_for_worker().await;
+}
+
+/// Checks that a commit that a full WAL object left out is planned before a
+/// commit that arrived after it. A and B, which each put 3 MiB of inline
+/// content, are one batch, and C arrives after them in a batch of its own.
+/// B goes back to the front of the queue, ahead of C, so the three commit
+/// in arrival order in three WAL objects.
+#[tokio::test]
+async fn a_commit_left_out_of_a_full_wal_object_is_planned_before_a_later_one() {
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("full-batch-order").expect("namespace");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+    ));
+    let (_session, publisher) = inline_limit_publisher(&store, &namespace_id).await;
+    let mut responses = Vec::new();
+    for name in ["a", "b"] {
+        responses.push(
+            try_admit_candidate(&publisher, &namespace_id, inline_put_candidate(name, 12))
+                .expect("admit"),
+        );
+    }
+    join_queued_batches(&publisher);
+    responses.push(admit_commit(
+        &publisher,
+        &namespace_id,
+        create_directory_request("c", "c"),
+    ));
+    assert_eq!(queued_batch_sizes(&publisher), [2, 1]);
+    for (response, expected_seq) in
+        responses
+            .into_iter()
+            .zip([CommitSeq(2), CommitSeq(3), CommitSeq(4)])
+    {
+        assert_eq!(
+            recv_commit(response, "commit").await.committed_seq,
+            expected_seq
+        );
+    }
+    assert_eq!(store.count(OperationSelector::PutCreateIfAbsent), 3);
+    publisher.wait_for_worker().await;
+}
+
 /// Checks that the queue charges a restore's possible piece to its batch's
 /// record bound, so that the bound, and not the inline budget, splits a
 /// batch that a restore would take past one WAL object. The first commit's

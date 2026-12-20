@@ -86,6 +86,13 @@ pub enum CoreError {
         estimated_bytes: usize,
         max_bytes: usize,
     },
+    /// The WAL object of the commit's batch is full: the commit's plan
+    /// doesn't fit beside the commits accepted ahead of it, so the batch
+    /// ends before the commit. Only a batch's plan returns this error, and
+    /// the publisher puts the commit back at the front of its queue, so no
+    /// caller receives it.
+    #[error("the batch's WAL object has no room for this commit")]
+    WalObjectFull,
     /// A merge's estimated bytes exceed one WAL object or the publisher's
     /// merge allowance, so no retry can admit it. The caller merges the
     /// fork's commits in smaller ranges.
@@ -627,6 +634,9 @@ impl CoreError {
             // A bug in the server stopped the commit, and the same request
             // would reach the same bug again.
             CoreError::CommitPreparationPanicked(_) => ErrorCode::ServerError,
+            // The publisher queues the commit again, so a caller that sees
+            // this error has met a bug in the server.
+            CoreError::WalObjectFull => ErrorCode::ServerError,
             CoreError::UploadNotFound { .. } => ErrorCode::UploadNotFound,
             CoreError::BuildNotFound { .. } => ErrorCode::BuildNotFound,
             CoreError::UploadAlreadyCompleted { .. } => ErrorCode::UploadAlreadyCompleted,
@@ -786,6 +796,7 @@ impl CoreError {
             | CoreError::RevisionNotFound { .. }
             | CoreError::ContentTooLarge { .. }
             | CoreError::CommitTooLarge { .. }
+            | CoreError::WalObjectFull
             | CoreError::MergeTooLarge { .. }
             | CoreError::AppendTooLarge { .. }
             | CoreError::InlineContentTooLarge { .. }
