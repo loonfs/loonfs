@@ -142,18 +142,6 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
     clock: PublicationClock<'_>,
     session: &SharedWriterSessionStatus,
 ) -> PublishBatchReport {
-    // The publisher puts merges only in batches of merges. A merge's queue
-    // bound is its planned WAL bytes, so a batch of merges never plans more
-    // than the sum of bounds that the publisher fit in one WAL object, and no
-    // merge that fits a WAL object by itself is refused for the room that
-    // the commits ahead of it used. An ordinary commit's plan can add
-    // layouts that its bound leaves out, so a merge behind ordinary commits
-    // could be refused that way.
-    assert!(
-        candidates.iter().all(CommitCandidate::is_merge)
-            || !candidates.iter().any(CommitCandidate::is_merge),
-        "a batch should contain merges only or no merge"
-    );
     // The publisher puts a request whose commit ID is already in a batch in a
     // later batch, which plans it after the earlier request's batch has
     // ended, so no candidate's result depends on another candidate under its
