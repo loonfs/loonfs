@@ -121,10 +121,9 @@ pub trait MergeReservation: Send + Sync {
 
     /// Grows the reservation to at least `bytes`, the merge's estimate plus
     /// the weight of the rows that its plan keeps for the writer's plan, as
-    /// [`Self::grow`] does. A refused growth refuses only the rows.
-    fn grow_with_rows(&self, bytes: usize) -> bool {
-        self.grow(bytes)
-    }
+    /// [`Self::grow`] does. A refusal refuses only the rows, so the host
+    /// reports no rejection.
+    fn grow_with_rows(&self, bytes: usize) -> bool;
 }
 
 /// The reservation of a merge that shares the allowance with no other merge,
@@ -133,6 +132,10 @@ struct UnsharedReservation;
 
 impl MergeReservation for UnsharedReservation {
     fn grow(&self, _estimated_bytes: usize) -> bool {
+        true
+    }
+
+    fn grow_with_rows(&self, _bytes: usize) -> bool {
         true
     }
 }
