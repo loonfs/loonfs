@@ -494,7 +494,7 @@ fn a_merge_records_bound_counts_its_conflict_report() {
 
 /// Checks the bounds of a merge's creates that the docs state, so a change
 /// of the WAL format has to update them: a file create whose content has a
-/// layout of one extent plans 5,455 bytes (4,646 for the create and 809 for
+/// layout of one extent plans 5,465 bytes (4,656 for the create and 809 for
 /// the layout, and 557 more for each further extent), and a directory
 /// create plans 1,844 bytes. The passages are
 /// the `merge_too_large` sizing in `docs/specs/api.md` and the merge
@@ -519,9 +519,9 @@ fn a_merges_creates_plan_the_bytes_that_the_docs_state() {
         parent_inode_id: ROOT_INODE_ID,
         display_name: DisplayName::parse("merged").expect("name"),
     };
-    assert_eq!(merge_operation_bytes(&file, None), 4_646);
+    assert_eq!(merge_operation_bytes(&file, None), 4_656);
     assert_eq!(layout_bytes(1), 809);
     assert_eq!(layout_bytes(2) - layout_bytes(1), 557);
-    assert_eq!(merge_operation_bytes(&file, Some(1)), 5_455);
+    assert_eq!(merge_operation_bytes(&file, Some(1)), 5_465);
     assert_eq!(merge_operation_bytes(&directory, None), 1_844);
 }

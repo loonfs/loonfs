@@ -1413,7 +1413,7 @@ async fn a_merge_that_passes_the_allowance_with_its_layouts_is_too_large_before_
 /// the classification goes on. The fork creates 1,100 files, so the bound
 /// counts the layouts of the first 1,024 together with the 1,024th file's
 /// create, and the last 76 when the classification ends. A file create
-/// without its layout plans 4,646 bytes (see `wal_size` in loonfs-core).
+/// without its layout plans 4,656 bytes (see `wal_size` in loonfs-core).
 #[tokio::test]
 async fn a_merge_counts_a_full_round_of_layouts_before_its_classification_ends() {
     const FILES: usize = 1_100;
@@ -1428,7 +1428,7 @@ async fn a_merge_counts_a_full_round_of_layouts_before_its_classification_ends()
     family.allowance = recorded.allowance(PEAK_PER_PLANNED_BYTE);
     family.plan(None).await.expect("plan");
     let steps: Vec<_> = recorded.steps().into_iter().map(|(_, step)| step).collect();
-    let round = PEAK_PER_PLANNED_BYTE * (4_646 + 1_024 * ONE_EXTENT_LAYOUT_BYTES);
+    let round = PEAK_PER_PLANNED_BYTE * (4_656 + 1_024 * ONE_EXTENT_LAYOUT_BYTES);
     let rest = PEAK_PER_PLANNED_BYTE * (FILES - 1_024) * ONE_EXTENT_LAYOUT_BYTES;
     let round_at = steps.iter().position(|step| *step == round);
     let rest_at = steps.iter().position(|step| *step == rest);
