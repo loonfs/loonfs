@@ -449,9 +449,9 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// [`CoreError::LeftForNextBatch`], and so does each later candidate. So
     /// does every candidate whose result depends on the batch when an
     /// accepted candidate's content evidence expires before the put, and the
-    /// batch then sends no put. The caller publishes those candidates again,
-    /// in their order, in a later batch that the first of them leads, so the
-    /// first is planned with nothing accepted ahead of it.
+    /// batch then sends no put. The caller sends those candidates again, in
+    /// their order, in a later batch that the first of them leads, which
+    /// plans them again, the first with nothing accepted ahead of it.
     ///
     /// # Panics
     ///
