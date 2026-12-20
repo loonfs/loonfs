@@ -12,8 +12,8 @@ use loonfs_core::publish::RecordedCommit;
 use loonfs_core::publish::WalPublishError;
 use loonfs_core::Phase;
 use loonfs_types::format::wal::{MAX_WAL_OBJECT_BYTES, WAL_OBJECT_OVERHEAD_BYTES};
-use loonfs_types::u64_from_usize;
 use loonfs_types::Commit;
+use loonfs_types::{u64_from_usize, CommitId};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
@@ -40,45 +40,51 @@ pub(super) enum BatchAdmission {
 }
 
 impl QueuedBatch {
-    /// Adds `candidate`, whose bounds are `wal_record_bytes` and
-    /// `inline_bytes`, when the batch is open, has no request with its commit
-    /// ID, and stays under the WAL object limit and `inline_budget_bytes`.
-    /// Otherwise returns `candidate`, which opens a batch behind this one.
+    /// Returns whether admission may add a request under `commit_id`, whose
+    /// bounds are `wal_record_bytes` and `inline_bytes`: the batch is open,
+    /// stays under the WAL object limit and `inline_budget_bytes`, and has
+    /// no request under `commit_id`. Otherwise the request opens a batch
+    /// behind this one.
     ///
     /// A request whose commit ID is in the batch goes into a later batch, so
     /// the earlier request's batch has ended before this one is planned.
-    fn coalesce(
-        &mut self,
-        candidate: BatchCandidate,
+    fn admits(
+        &self,
+        commit_id: &CommitId,
         wal_record_bytes: usize,
         inline_bytes: usize,
         inline_budget_bytes: usize,
-    ) -> std::result::Result<(), BatchCandidate> {
+    ) -> bool {
         let BatchAdmission::Open {
             wal_record_bytes_upper_bound,
             inline_content_bytes,
-        } = &mut self.admission
+        } = self.admission
         else {
-            return Err(candidate);
+            return false;
         };
-        let commit_id = candidate.candidate.commit_id();
-        let fits = wal_record_bytes_upper_bound
+        wal_record_bytes_upper_bound
             .saturating_add(wal_record_bytes)
             .saturating_add(WAL_OBJECT_OVERHEAD_BYTES)
             <= MAX_WAL_OBJECT_BYTES
-            && inline_content_bytes.saturating_add(inline_bytes) <= inline_budget_bytes;
-        if !fits
-            || self
+            && inline_content_bytes.saturating_add(inline_bytes) <= inline_budget_bytes
+            && !self
                 .candidates
                 .iter()
                 .any(|queued| queued.candidate.commit_id() == commit_id)
+    }
+
+    /// Adds `candidate`, whose bounds are `wal_record_bytes` and
+    /// `inline_bytes`, to the batch, which [`Self::admits`] it.
+    fn add(&mut self, candidate: BatchCandidate, wal_record_bytes: usize, inline_bytes: usize) {
+        if let BatchAdmission::Open {
+            wal_record_bytes_upper_bound,
+            inline_content_bytes,
+        } = &mut self.admission
         {
-            return Err(candidate);
+            *wal_record_bytes_upper_bound += wal_record_bytes;
+            *inline_content_bytes += inline_bytes;
         }
-        *wal_record_bytes_upper_bound += wal_record_bytes;
-        *inline_content_bytes += inline_bytes;
         self.candidates.push(candidate);
-        Ok(())
     }
 }
 
@@ -301,23 +307,29 @@ impl NamespacePublisher {
             write_stop_wait_recorded: false,
             write_stop_reason: None,
         };
-        let unqueued = match state.queue.back_mut() {
-            Some(batch) => batch.coalesce(
-                candidate,
-                wal_record_bytes_upper_bound,
-                inline_content_bytes,
-                inline_content.inline_content_wal_object_budget_bytes,
-            ),
-            None => Err(candidate),
-        };
-        if let Err(candidate) = unqueued {
-            state.queue.push_back(QueuedBatch {
+        let inline_budget_bytes = inline_content.inline_content_wal_object_budget_bytes;
+        match state.queue.back_mut() {
+            Some(batch)
+                if batch.admits(
+                    candidate.candidate.commit_id(),
+                    wal_record_bytes_upper_bound,
+                    inline_content_bytes,
+                    inline_budget_bytes,
+                ) =>
+            {
+                batch.add(
+                    candidate,
+                    wal_record_bytes_upper_bound,
+                    inline_content_bytes,
+                );
+            }
+            _ => state.queue.push_back(QueuedBatch {
                 candidates: vec![candidate],
                 admission: BatchAdmission::Open {
                     wal_record_bytes_upper_bound,
                     inline_content_bytes,
                 },
-            });
+            }),
         }
         state.in_flight.insert(admission_no, waiter);
         self.spawn_worker_if_idle(&mut state);
