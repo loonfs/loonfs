@@ -487,10 +487,7 @@ impl NamespacePublisher {
     /// a full WAL object goes back to the queue. A wait at the write stop can
     /// end with no new manifest, when the session's fold fails, so the
     /// candidate keeps its loaded rows.
-    async fn publish_attempts(
-        &self,
-        candidates: Vec<CommitCandidate>,
-    ) -> (Vec<TakenOutcome>, u64) {
+    async fn publish_attempts(&self, candidates: Vec<CommitCandidate>) -> (Vec<TakenOutcome>, u64) {
         if self.context.writer.upgrade().is_none() {
             let error = Error::from(CoreError::ShuttingDown);
             let outcomes = candidates
