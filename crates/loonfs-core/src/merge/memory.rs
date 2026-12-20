@@ -78,14 +78,6 @@ impl PlanningMemory {
         &self.rows
     }
 
-    /// Takes the plan's rows for the merge's commit, after the plan's last
-    /// report, when nothing else refers to the plan's memory.
-    pub(super) fn take_rows(memory: &mut Arc<Self>) -> LoadedRows {
-        let memory = Arc::get_mut(memory)
-            .expect("only the plan refers to its memory once the classifier is dropped");
-        std::mem::take(&mut memory.rows)
-    }
-
     /// Sets the plan's planned WAL bytes to `planned_bytes`, and checks the
     /// allowance.
     pub(super) fn check_planned(&self, planned_bytes: usize) -> Result<()> {

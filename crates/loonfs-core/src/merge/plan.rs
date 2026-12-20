@@ -112,7 +112,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             intent.message.as_deref(),
             Some(&record),
         );
-        let mut memory = PlanningMemory::new(allowance.clone());
+        let memory = PlanningMemory::new(allowance.clone());
         let range = (source_after_seq, record.source_through_seq);
         let RangeCommits {
             touched,
@@ -158,8 +158,8 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         .await?;
         record.covered_ranges = covered_ranges;
         // The reads of the target at its head keep the manifest's answers in
-        // the plan's rows, which the merge's commit takes for the writer's
-        // plan. The other readers read other views, so they keep nothing.
+        // the plan's rows, which the commit of the merge or the replay takes
+        // for the writer's plan. The other readers read other views, so they keep nothing.
         let mut classifier = Classifier {
             main,
             target: StateReader::new(
@@ -306,7 +306,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             allowance,
         )
         .await?;
-        let candidate = candidate.with_loaded_rows(PlanningMemory::take_rows(&mut memory));
+        let candidate = candidate.with_loaded_rows(memory.rows().take());
         Ok(PlannedMergeCommit {
             candidate,
             record,
