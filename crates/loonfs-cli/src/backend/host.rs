@@ -29,8 +29,10 @@ tokio::task_local! {
 /// while it ran, and returns the command's output.
 ///
 /// The process exits when the command does, which would abandon a fold or
-/// compaction that the command's requests started. A runtime opened outside
-/// `command` isn't drained.
+/// compaction that the command's requests started. The drain waits until the
+/// compaction that those folds started has nothing due, so a command whose
+/// writes left a backlog of compaction units waits for the backlog too. A
+/// runtime opened outside `command` isn't drained.
 pub(crate) async fn run_then_drain<T>(command: impl Future<Output = T>) -> T {
     let (output, runtimes) = OPENED_RUNTIMES
         .scope(RefCell::new(Vec::new()), async {

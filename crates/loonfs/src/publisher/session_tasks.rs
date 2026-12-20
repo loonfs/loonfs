@@ -145,23 +145,32 @@ impl NamespacePublisher {
     ///
     /// A call that published a unit and stopped with work still due is
     /// followed by another call at once, so a backlog that a burst of writes
-    /// left drains without waiting for the next fold. A call that published
-    /// nothing (after refused units, or once the session's stop is set) ends
-    /// the task, and the next fold starts it again. Each unit takes the
-    /// namespace's compaction lock and a compaction permit for itself, so
-    /// another namespace's unit, or a host's metadata call on this
-    /// namespace, waits for at most one unit of this session's backlog.
+    /// left drains without waiting for the next fold. The task ends after a
+    /// call that found nothing due, a call that published nothing (after
+    /// three refused units in a row, or once the session's stop is set), or
+    /// a call that failed, and before a call once the session no longer
+    /// admits work, which is the check that [`Self::start_compaction`] makes
+    /// before it starts the task. The next fold starts it again. A call that
+    /// published one unit before three refused units counts as progress, so
+    /// the task calls once more, and the window can be built and refused
+    /// three more times before the task ends. Each unit takes the
+    /// namespace's compaction lock and a compaction permit for itself, and a
+    /// host's metadata call on this namespace does the same for each of its
+    /// units, so the two take turns unit by unit, and another namespace's
+    /// unit that is already waiting for a permit gets one before this
+    /// session's next unit.
     async fn run_compaction(&self) {
         loop {
-            if self.context.writer.upgrade().is_none() {
+            if self.context.writer.upgrade().is_none()
+                || self.admitted_session(&self.lock_state()).is_err()
+            {
                 return;
             }
             let result = Box::pin(self.compact_namespace(None, &self.stop)).await;
             match result {
                 Ok(response)
                     if response.outcome == MetadataMaintenanceOutcome::Due
-                        && response.compaction_units > 0
-                        && !self.stop.is_cancelled() => {}
+                        && response.compaction_units > 0 => {}
                 Ok(_) => return,
                 Err(error) => {
                     phase_event!(

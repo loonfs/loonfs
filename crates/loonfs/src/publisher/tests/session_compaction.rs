@@ -1133,3 +1133,58 @@ async fn a_session_compaction_drains_a_backlog_longer_than_one_call() {
     );
     writer.shutdown().await.expect("shut down writer");
 }
+
+/// Checks that once the runtime's admission closes, a session's compaction
+/// ends with the call in progress and leaves the rest of the backlog due. The
+/// first unit is parked at its first segment write when admission closes.
+#[tokio::test]
+async fn a_session_compaction_ends_with_its_call_once_admission_closes() {
+    let temp_dir = tempdir().expect("tempdir");
+    let store = Arc::new(BlockingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::metadata_segment(),
+        OperationSelector::Put,
+    ));
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+        .metrics_recorder(recorder.clone())
+        .build()
+        .await
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
+    let namespace_id = NamespaceId::parse("backlog").expect("namespace id");
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("create namespace");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
+    for index in 0..4 * loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS.get() {
+        namespace
+            .put_file(&format!("/file-{index}"), b"body")
+            .await
+            .expect("put a file");
+        namespace.fold_wal().await.expect("fold the write");
+    }
+
+    let publisher = namespace.session().publisher.clone();
+    store.block_next();
+    publisher.start_compaction();
+    bounded(Duration::from_secs(10), store.wait_until_blocked())
+        .await
+        .expect("the first unit writes its first segment");
+    writer.close_admission();
+    store.release();
+    bounded(Duration::from_secs(10), publisher.wait_for_compaction())
+        .await
+        .expect("the session's compaction ends")
+        .expect("the compaction task");
+
+    assert!(compactions(&recorder, "completed") <= 16);
+    let due = writer.maintenance().due(&namespace_id).await.expect("due");
+    assert!(due.compaction_due, "the rest of the backlog is still due");
+    writer.shutdown().await.expect("shut down writer");
+}
