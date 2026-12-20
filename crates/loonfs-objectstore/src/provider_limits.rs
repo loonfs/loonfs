@@ -75,9 +75,10 @@ pub const PROVIDER_TRANSFER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120)
 
 /// Request-phase allowance for a single-request publication.
 ///
-/// The provider client checks its retry deadline before backoff, so a
-/// resent request may finish one backoff and one payload attempt after that
-/// deadline. The bound is the sum of the operation deadline, the largest
+/// LoonFS checks a publication put's retry deadline after each backoff as
+/// well as before it, so no send of the put is admitted after that deadline,
+/// and the largest retry backoff in the bound is a conservative allowance.
+/// The bound is the sum of the operation deadline, the largest
 /// retry backoff, and the transfer attempt timeout, rounded up to 5 minutes,
 /// and the assertion below checks only that sum. The work before a request
 /// goes out (a checksum, credentials) isn't in it, and neither retry loop
