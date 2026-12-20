@@ -384,7 +384,7 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
         let mut readable = vec![true; children.len()];
         async {
             if !access.is_service() {
-                session.preload_access_rows(&children).await?;
+                access.preload_access_rows(session, &children).await?;
                 for (child, readable) in children.iter().zip(&mut readable) {
                     *readable = access
                         .can_read(session, child.binding.child_inode_id)
