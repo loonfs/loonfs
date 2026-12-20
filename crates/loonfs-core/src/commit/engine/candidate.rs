@@ -201,8 +201,7 @@ impl CommitCandidate {
         self.merge.as_ref()
     }
 
-    /// Returns whether the commit is a merge, which LoonFS publishes in a
-    /// WAL object of its own.
+    /// Returns whether the commit is a merge.
     pub fn is_merge(&self) -> bool {
         self.merge.is_some()
     }
@@ -409,8 +408,7 @@ impl CommitCandidate {
     /// Publication adds their extent bounds before accepting the plan.
     /// A merge's bound includes the layout that each of its revision deltas
     /// records, from the merge's proofs, so it's the merge's planned WAL
-    /// bytes. One WAL object stores the merge alone, and the merge allowance
-    /// is charged a multiple of these bytes.
+    /// bytes, and the merge allowance is charged a multiple of these bytes.
     pub fn wal_record_bytes_upper_bound(&self) -> usize {
         let intent = self.intent();
         match &self.merge {

@@ -446,8 +446,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     ///
     /// # Panics
     ///
-    /// Panics if a commit ID appears more than once in `candidates`, or if a
-    /// merge shares the batch with another candidate.
+    /// Panics if a commit ID appears more than once in `candidates`.
     pub async fn publish_batch(
         &mut self,
         candidates: impl AsRef<[CommitCandidate]>,

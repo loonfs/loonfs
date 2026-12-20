@@ -142,13 +142,6 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
     clock: PublicationClock<'_>,
     session: &SharedWriterSessionStatus,
 ) -> PublishBatchReport {
-    // The publisher puts a merge in a batch of its own, so the WAL object's
-    // size bound applies to the merge alone, and no other commit shares a
-    // WAL object that the merge's size could refuse.
-    assert!(
-        candidates.len() == 1 || !candidates.iter().any(CommitCandidate::is_merge),
-        "a merge should be published in a batch of its own"
-    );
     // The publisher puts a request whose commit ID is already in a batch in a
     // later batch, which plans it after the earlier request's batch has
     // ended, so no candidate's result depends on another candidate under its
