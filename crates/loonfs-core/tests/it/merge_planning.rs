@@ -3412,7 +3412,13 @@ async fn a_merge_without_room_for_its_rows_commits_without_them() {
     let recorded = Arc::new(RecordedReservation::default());
     family.allowance = recorded.allowance(ROWS_PEAK_PER_PLANNED_BYTE);
     family.plan(None).await.expect("plan");
-    let largest = *recorded.0.lock().expect("growths lock").iter().max().expect("a growth");
+    let largest = *recorded
+        .0
+        .lock()
+        .expect("growths lock")
+        .iter()
+        .max()
+        .expect("a growth");
     family.allowance = MergeAllowance::unshared(
         std::num::NonZeroUsize::new(largest - 1).expect("nonzero"),
         ROWS_PEAK_PER_PLANNED_BYTE,
