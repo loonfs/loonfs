@@ -376,13 +376,15 @@ pub(crate) fn select_family_group(
 }
 
 /// Returns the groups that have delta rows, the group with the most delta
-/// runs first, and groups with as many delta runs in the group order.
+/// runs first, and groups with the same number of delta runs in the group
+/// order.
 ///
 /// Each fold adds one delta run that has rows of every group the fold
 /// writes, so a group's count of delta runs shows how many folds its
 /// compaction is behind. A group whose folds write few rows can be as far
-/// behind as a group whose folds write many, and ranked by rows it was
-/// served only when no group with more rows had a window due.
+/// behind as a group whose folds write many, and a ranking by rows would
+/// serve the group with few rows only when no group with more rows had a
+/// window due.
 pub(super) fn ranked_family_groups(payload: &NamespaceManifestPayload) -> Vec<MetadataFamilyGroup> {
     let mut ranked = MetadataFamilyGroup::ALL
         .into_iter()
@@ -501,8 +503,8 @@ mod planning_tests {
     /// Checks that the planner serves the group with the most delta runs
     /// first: the content layouts, with two delta runs of one row each, come
     /// before the inodes, with one delta run of 600 rows. With one delta run
-    /// each, the groups keep the group order, though the content layouts,
-    /// the later group, have more rows.
+    /// each, the groups keep the group order, even though the content
+    /// layouts, the later group, have more rows.
     #[test]
     fn the_group_with_the_most_delta_runs_is_selected_before_the_group_with_the_most_rows() {
         const BASE: &[(MetadataRowFamily, u64)] = &[

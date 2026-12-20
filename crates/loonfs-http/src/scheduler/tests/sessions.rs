@@ -457,10 +457,11 @@ async fn session_steps_leave_unheld_namespaces_for_the_round() {
 
 /// Checks that a metadata step that published units and left work due runs
 /// again at the next interval, and that one that published nothing waits for
-/// the retry interval. The step stops after 16 units, the next step
-/// continues at once, then three refused units (the store reports no
-/// provider timestamp for the outputs) leave the step to wait for the retry
-/// interval, and the steps after that finish the backlog with no publish.
+/// the retry interval. The first step stops after 16 units and is due again
+/// at the next interval. The next step's units are all refused (the store
+/// reports no provider timestamp for the outputs), so that step stops after
+/// three refused units and waits for the retry interval. The steps after
+/// that finish the backlog with no further commit.
 #[tokio::test]
 async fn session_steps_finish_more_than_sixteen_metadata_units_without_another_publish() {
     let directory = tempdir().expect("tempdir");

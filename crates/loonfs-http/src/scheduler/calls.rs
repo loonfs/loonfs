@@ -73,11 +73,11 @@ impl Scheduler {
         };
         // A caught-up session's position shows nothing due, so asking again
         // costs nothing. A call that published a compaction unit and stopped
-        // with work still due is asked again at once too, so a backlog that a
-        // burst of writes left drains without waiting for the retry interval.
-        // A call that published one unit before three refused units counts
-        // as progress too, so the next step builds and refuses the window up
-        // to three more times before the step waits. A call that published
+        // with work still due is asked again at the next interval too, so a
+        // backlog that a burst of writes left drains without waiting for the
+        // retry interval. That includes a call that published one unit before
+        // three refused units, so the next step can build and refuse the
+        // window three more times before the step waits. A call that published
         // nothing waits for the retry interval, and a tail that waits for its
         // fold age is asked again at that age, or after the retry interval if
         // that comes first.

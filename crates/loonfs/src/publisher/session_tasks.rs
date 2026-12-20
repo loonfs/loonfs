@@ -143,22 +143,20 @@ impl NamespacePublisher {
     /// is due, through the namespace's one compaction path (see
     /// [`Self::compact_namespace`]).
     ///
-    /// A call that published a unit and stopped with work still due is
-    /// followed by another call at once, so a backlog that a burst of writes
-    /// left drains without waiting for the next fold. The task ends after a
-    /// call that found nothing due, a call that published nothing (after
-    /// three refused units in a row, or once the session's stop is set), or
-    /// a call that failed, and before a call once the session no longer
-    /// admits work, which is the check that [`Self::start_compaction`] makes
-    /// before it starts the task. The next fold starts it again. A call that
-    /// published one unit before three refused units counts as progress, so
-    /// the task calls once more, and the window can be built and refused
-    /// three more times before the task ends. Each unit takes the
-    /// namespace's compaction lock and a compaction permit for itself, and a
-    /// host's metadata call on this namespace does the same for each of its
-    /// units, so the two take turns unit by unit, and another namespace's
-    /// unit that is already waiting for a permit gets one before this
-    /// session's next unit.
+    /// The task calls again at once while a call publishes a unit and stops
+    /// with work still due, so a backlog that a burst of writes left drains
+    /// without waiting for the next fold. A call that published one unit and
+    /// then stopped after three refused units counts as progress, so the
+    /// same window can be built and refused three more times. The task ends
+    /// after a call that finds nothing due, publishes nothing or fails, and
+    /// before a call once the session no longer admits work (the check that
+    /// [`Self::start_compaction`] makes). The next fold starts it again.
+    ///
+    /// Each unit takes the namespace's compaction lock and a compaction
+    /// permit for itself, so this task and a host's metadata call on the
+    /// namespace take turns unit by unit, and another namespace's unit that
+    /// is already waiting for a permit gets one before this session's next
+    /// unit.
     async fn run_compaction(&self) {
         loop {
             if self.context.writer.upgrade().is_none()
