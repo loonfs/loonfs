@@ -537,12 +537,19 @@ async fn session_steps_finish_more_than_sixteen_metadata_units_without_another_p
         .await;
     assert_eq!(manifest_no().await, before, "every unit is refused");
     assert_eq!(
-        server
-            .retry(&namespace_id, MaintenanceCall::Metadata)
-            .retry_at_ms,
-        server.scheduler.inner.timer.monotonic_now_ms()
-            + config.scheduler.metadata_retry_interval_ms.get(),
-        "a step that published nothing waits for the retry interval"
+        server.counter("loonfs.maintenance.compactions", &[("outcome", "refused")]),
+        3,
+        "the call ends after three refused units"
+    );
+    let retry = server.retry(&namespace_id, MaintenanceCall::Metadata);
+    assert_eq!(
+        (retry.attempts, retry.retry_at_ms),
+        (
+            0,
+            server.scheduler.inner.timer.monotonic_now_ms()
+                + config.scheduler.metadata_retry_interval_ms.get()
+        ),
+        "a step that published nothing, and didn't fail, waits for the retry interval"
     );
     refused.store(false, Ordering::SeqCst);
     store.reset();
@@ -550,16 +557,31 @@ async fn session_steps_finish_more_than_sixteen_metadata_units_without_another_p
         .run_steps_after(config.scheduler.metadata_retry_interval_ms.get() - 1)
         .await;
     assert!(store.take().is_empty(), "the step waits for its retry time");
+    let before = manifest_no().await;
+    server.run_steps_after(1).await;
+    assert!(
+        manifest_no().await > before,
+        "the step at the retry time publishes units"
+    );
 
     for _ in 0..8 {
         server
             .run_steps_after(config.scheduler.maintenance_interval_ms.get())
             .await;
     }
-    assert!(server.metadata_caught_up(&namespace_id).await);
-    store.reset();
-    server.scheduler.run_due_steps().await;
-    assert!(store.take().is_empty(), "the backlog catches up");
+    let response = server
+        .maintenance
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace")
+        .maintain_metadata(&loonfs::MaintenanceCancellation::new())
+        .await
+        .expect("the metadata call");
+    assert_eq!(
+        (response.outcome, response.compaction_units),
+        (loonfs::MetadataMaintenanceOutcome::CaughtUp, 0),
+        "the scheduler's steps finished the backlog"
+    );
     server.runtime.shutdown().await.expect("shutdown");
 }
 
