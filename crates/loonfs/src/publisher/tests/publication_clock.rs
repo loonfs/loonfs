@@ -461,7 +461,7 @@ async fn a_commit_admitted_after_a_batch_goes_back_queues_behind_it() {
         ))],
     );
     let returned = fixture.publisher.take_next_batch();
-    fixture.publisher.queue_at_front(returned);
+    fixture.publisher.queue_at_front(returned.candidates);
     let later = admit_commit(
         &fixture.publisher,
         namespace_id,

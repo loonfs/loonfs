@@ -3,7 +3,7 @@
 
 use super::folds::{fold_due, WalTailState};
 use super::metrics::PublishOutcome;
-use super::queue::{queued_candidates, BatchCandidate, OpenBatch};
+use super::queue::{queue_returned, queued_candidates, BatchCandidate, QueuedBatch};
 use super::session_tasks::WorkerHandle;
 use super::{NamespacePublisher, NamespacePublisherState};
 use crate::metrics::RESULT_OK;
@@ -18,7 +18,6 @@ use loonfs_core::publish::{
 };
 use loonfs_core::time::OperationClock;
 use loonfs_core::Phase;
-use loonfs_types::format::wal::MAX_WAL_OBJECT_BYTES;
 use loonfs_types::u64_from_usize;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -81,11 +80,7 @@ impl NamespacePublisher {
                 queue_depth_end = u64_from_usize(batch.candidates.len()),
                 collect_ms = self.elapsed_ms_since(collect_started)
             );
-            let OpenBatch {
-                candidates,
-                wal_record_bytes_upper_bound,
-                inline_content_bytes,
-            } = batch;
+            let candidates = batch.candidates;
             let requests = candidates
                 .iter()
                 .map(|candidate| candidate.admission_no)
@@ -102,18 +97,12 @@ impl NamespacePublisher {
             };
             drop(publication);
             if !returned.is_empty() {
-                let returned = OpenBatch {
-                    candidates: returned,
-                    wal_record_bytes_upper_bound,
-                    inline_content_bytes,
-                };
                 // A commit behind one that the engine refused at the write
                 // stop would be refused too, so they all wait. When the wait
                 // passes, only a commit with a write-stop reason is refused,
                 // and the others are published next. When no commit was
                 // refused at the write stop, the commits are the next batch.
                 if returned
-                    .candidates
                     .iter()
                     .any(|candidate| candidate.write_stop_reason.is_some())
                 {
@@ -144,7 +133,7 @@ impl NamespacePublisher {
     }
 
     /// Takes the next batch, from a queue that the worker found not empty.
-    pub(super) fn take_next_batch(&self) -> OpenBatch {
+    pub(super) fn take_next_batch(&self) -> QueuedBatch {
         let mut state = self.lock_state();
         // Only the worker removes batches from the queue (here and in
         // `end_write_stop_wait`), so the queue that it found not empty still
@@ -160,23 +149,14 @@ impl NamespacePublisher {
         batch
     }
 
-    /// Puts `batch`, the commits that the worker took and that their batch
-    /// left out, back at the front of the queue, so the worker takes
-    /// them as its next batch, ahead of every commit that arrived after them.
-    ///
-    /// The batch takes no commit that arrives after it goes back: its record
-    /// bound is set to a whole WAL object, so admission opens a batch behind
-    /// it (see [`Self::admit`]). A batch goes back only after it settled at
-    /// least one of its commits (one that it published, or one whose
-    /// evidence expired), so a batch of N commits is followed by at most
-    /// N - 1 batches of its commits, whatever arrives meanwhile. Commits that
-    /// arrive while a batch publishes already form a batch behind it, so the
-    /// rule changes nothing for them.
-    pub(super) fn queue_at_front(&self, mut batch: OpenBatch) {
-        batch.wal_record_bytes_upper_bound = MAX_WAL_OBJECT_BYTES;
+    /// Puts `candidates`, the commits that the worker took and that their
+    /// batch left out, back at the front of the queue, so the worker takes
+    /// them as its next batch, ahead of every commit that arrived after them
+    /// (see [`queue_returned`]).
+    pub(super) fn queue_at_front(&self, candidates: Vec<BatchCandidate>) {
         let change = {
             let mut state = self.lock_state();
-            state.queue.push_front(batch);
+            queue_returned(&mut state, candidates);
             self.count_queued(&mut state)
         };
         self.report_queued(change);
