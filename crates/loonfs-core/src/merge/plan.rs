@@ -69,7 +69,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// the memory that the plan uses (see [`PlanningMemory`]), and returns
     /// `server_busy` when other merges' reservations leave no room for the
     /// growth. The commit includes, as its loaded rows, the answers that the
-    /// plan read from `main`'s manifest, which the check also charges to the
+    /// plan read from `main`'s manifest, which the plan also charges to the
     /// reservation when the allowance has room for them.
     #[allow(
         clippy::too_many_arguments,
@@ -159,7 +159,8 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         record.covered_ranges = covered_ranges;
         // The reads of the target at its head keep the manifest's answers in
         // the plan's rows, which the commit of the merge or the replay takes
-        // for the writer's plan. The other readers read other views, so they keep nothing.
+        // for the writer's plan. The other readers read other views, so they
+        // keep nothing.
         let mut classifier = Classifier {
             main,
             target: StateReader::new(

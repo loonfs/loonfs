@@ -334,9 +334,9 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// merge's content expire `OPERATION_SNAPSHOT_TTL_MS` after
     /// `prepared_at_ms`.
     ///
-    /// `context` reads this namespace at its head, and a context that reads
-    /// below the head returns `invalid_request` before the plan reads
-    /// anything. `fork_context` is a read of the fork through a snapshot of
+    /// `context` reads this namespace at its head, and for a context that
+    /// reads below the head, the plan returns `invalid_request` before it
+    /// reads anything. `fork_context` is a read of the fork through a snapshot of
     /// its manifest, so it has no WAL tail, and the range ends at the head of
     /// that manifest unless the request sets an earlier `through_seq`. Any
     /// other `fork_context` panics, because it would give the commit layouts
@@ -649,15 +649,8 @@ pub(crate) async fn ensure_ranges_continue<S: ObjectStore + ?Sized>(
     Ok(())
 }
 
-/// Panics unless `fork_context` is a read through a snapshot. Every layout
-/// that a merge or a replay takes from its fork has to be in a snapshot's
-/// manifest, which roots the layout's objects for pool collection until the
-/// merge commits (format spec, "Cross-namespace copies and moves"). A layout
-/// from the fork's WAL tail has no such root, so a plan from a context with
-/// a tail, or from a context of the fork's current manifest, is a bug in the
-/// caller.
-/// Returns `invalid_request` for a context of the namespace that a merge or
-/// a rebase's replay commit goes into that reads below the namespace's
+/// Returns `invalid_request` when `context`, a read of the namespace that a
+/// merge or a rebase's replay commit goes into, reads below the namespace's
 /// head. The plan's preconditions and its loaded rows are of the head, and
 /// no caller plans against an earlier state.
 pub(crate) fn ensure_read_at_head(context: &RuntimeReadContext) -> Result<()> {
@@ -675,6 +668,13 @@ pub(crate) fn ensure_read_at_head(context: &RuntimeReadContext) -> Result<()> {
     })
 }
 
+/// Panics unless `fork_context` is a read through a snapshot. Every layout
+/// that a merge or a replay takes from its fork has to be in a snapshot's
+/// manifest, which roots the layout's objects for pool collection until the
+/// merge commits (format spec, "Cross-namespace copies and moves"). A layout
+/// from the fork's WAL tail has no such root, so a plan from a context with
+/// a tail, or from a context of the fork's current manifest, is a bug in the
+/// caller.
 pub(crate) fn assert_fork_read_at_a_snapshot(fork_context: &RuntimeReadContext) {
     assert!(
         fork_context.reads_a_snapshot(),

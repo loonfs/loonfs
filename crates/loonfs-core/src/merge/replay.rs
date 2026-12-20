@@ -163,8 +163,8 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// rebase runs. For a replay with a subject, the plan checks the
     /// subject's rights on the replay commit as [`Self::plan_merge`] does,
     /// so the commit's `inode_not_found` means that this namespace changed
-    /// after the plan. A `context` that reads below this namespace's head
-    /// returns `invalid_request`, as it does for a merge.
+    /// after the plan. For a `context` that reads below this namespace's
+    /// head, the plan returns `invalid_request`, as a merge's plan does.
     #[allow(
         clippy::too_many_arguments,
         reason = "a replay reads this namespace at two contexts and the fork at a third"

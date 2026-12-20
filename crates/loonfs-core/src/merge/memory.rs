@@ -28,11 +28,11 @@ const PATH_REPORT_BYTES: usize = 1024 * 1024;
 /// of the last reported estimate, after each report that the allowance
 /// accepts and at the end of each step that reads them without a report:
 /// the subtree check, the target check, the replay's conflict skip, and the
-/// order. So the rows read within one step are charged at that step's end.
-/// When the allowance has no room for them, the plan closes the rows and
-/// goes on without them, so a merge is never refused for its own rows, and
-/// the writer then reads those rows from the segments. The reservation,
-/// rows included, still takes room that another merge may then lack.
+/// order. When the allowance has no room for them, the plan closes the
+/// rows and goes on without them, so a merge is never refused for its own
+/// rows, and the writer then reads those rows from the segments. The
+/// reservation, rows included, still takes room that another merge may
+/// then lack.
 ///
 /// The working bytes that a report checks never fall short of the
 /// planner's estimate by more than one page of the fork's commits, which the

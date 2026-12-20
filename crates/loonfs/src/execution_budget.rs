@@ -65,7 +65,8 @@ pub const DEFAULT_MAX_MERGE_BYTES: NonZeroUsize = NonZeroUsize::new(512 * 1024 *
 /// at once with `server_busy`, and a merge whose estimate exceeds the whole
 /// allowance fails with `merge_too_large`. The estimate is required, and a
 /// reservation's growth by the rows that the merge's plan keeps for the
-/// writer is optional: without room for it, the merge drops the rows. Permit
+/// writer is optional. Without room for that growth, the merge drops the
+/// rows. Permit
 /// waits are first come, first served, whichever runtime they belong to. No
 /// runtime has a reserved share, so an idle runtime reserves nothing. A
 /// host that wants to isolate runtimes from each other gives them separate

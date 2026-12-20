@@ -26,25 +26,25 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// caller's load fills them, through one view of one manifest, before the
 /// request is queued (see [`crate::NamespaceEngine::load_commit_rows`]).
 /// The plan of a merge or a rebase's replay commit fills the commit's rows
-/// as it reads. The request's plan then reads them. A lookup through a view of the same
-/// manifest uses the answer for its key in place of reading the segments,
-/// and a lookup without an answer reads the segments and keeps nothing. A
-/// manifest's segments never change, and a view at or above the manifest's
-/// head finds every one of the manifest's rows of a key, so an answer is the
-/// same for every such view of the manifest, whatever the WAL tail and the
-/// commits above it contain. The view composes those on top of the answer,
-/// as it composes them on top of the segments. A plan at a newer manifest
-/// finds no answers in the rows.
+/// as it reads the namespace that the commit goes into. The request's plan
+/// then reads them. A lookup through a view of the same manifest uses the
+/// answer for its key in place of reading the segments, and a lookup
+/// without an answer reads the segments and keeps nothing. A manifest's
+/// segments never change, and a view at or above the manifest's head finds
+/// every one of the manifest's rows of a key, so an answer is the same for
+/// every such view of the manifest, whatever the WAL tail and the commits
+/// above it contain. The view composes those on top of the answer, as it
+/// composes them on top of the segments. A plan at a newer manifest finds
+/// no answers in the rows.
 ///
 /// The answers weigh at most the rows' bound, and an answer past that isn't
 /// kept. An ordinary request's rows are bounded by
 /// [`MAX_LOADED_ROWS_BYTES`], and their weight is charged to the request's
-/// admission, for as long as the admission lasts. The plan of a merge or a
-/// rebase's replay commit keeps the answers that it reads from the manifest
-/// of the namespace that the commit goes into, bounded by the merge
-/// allowance, and charges them to the commit's reservation of the
-/// allowance. When the reservation has no room for them, the plan closes
-/// the rows: it drops every answer, and the rows keep nothing more.
+/// admission, for as long as the admission lasts. The rows of a merge or a
+/// rebase's replay commit are bounded by the merge allowance, and the
+/// commit's plan charges them to the commit's reservation of the allowance.
+/// When the allowance has no room for them, the plan closes the rows, which
+/// drops every answer, and the rows keep nothing more.
 pub struct LoadedRows {
     inner: Mutex<Rows>,
 }
@@ -81,10 +81,10 @@ impl Default for LoadedRows {
 }
 
 impl LoadedRows {
-    /// Returns rows with no answers whose answers weigh at most
-    /// `max_bytes`. An ordinary request's rows have the default bound,
-    /// [`MAX_LOADED_ROWS_BYTES`], and the rows of a merge or a rebase's
-    /// replay commit the merge allowance.
+    /// Returns rows with no answers and a bound of `max_bytes`. An ordinary
+    /// request's rows have the default bound, [`MAX_LOADED_ROWS_BYTES`], and
+    /// the rows of a merge or a rebase's replay commit have the merge
+    /// allowance as their bound.
     pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(Rows {

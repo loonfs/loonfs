@@ -193,9 +193,9 @@ impl CommitCandidate {
         self
     }
 
-    /// Gives the candidate `loaded_rows`, the answers that the plan of a
-    /// merge or a rebase's replay commit kept from the manifest that it
-    /// read, for the writer's plan.
+    /// Sets the candidate's loaded rows to `loaded_rows`, the answers that
+    /// the plan of a merge or a rebase's replay commit kept from the
+    /// manifest that it read, for the writer's plan.
     pub(crate) fn with_loaded_rows(mut self, loaded_rows: LoadedRows) -> Self {
         self.loaded_rows = loaded_rows;
         self
