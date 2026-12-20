@@ -2,8 +2,8 @@
 
 use crate::error::{CoreError, Result};
 use crate::metadata::access::{effective_rights, is_administrator, EffectiveRightsMemo};
-use crate::metadata::MetadataViewSession;
 use crate::metadata::{ancestry_allows_read, MetadataVisibilityReads};
+use crate::metadata::{MetadataViewSession, VisibleChildEntry};
 use crate::path::read::LoadedMetadataView;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::{AccessRight, AccessRights, InodeId, PrincipalSet, Subject};
@@ -215,6 +215,20 @@ impl<'a, S: ObjectStore + ?Sized> ReadAccess<'a, S> {
                 .await?
         };
         Ok(rights.is_subset_of(effective))
+    }
+
+    /// Looks up the newest access row of each of `children`, several at
+    /// once, on the session that [`Self::can_read`] evaluates on, so the
+    /// checks of those children read the rows from that session's cache.
+    pub(crate) async fn preload_access_rows(
+        &mut self,
+        session: &mut MetadataViewSession<'_, '_, S>,
+        children: &[VisibleChildEntry],
+    ) -> Result<()> {
+        match &mut self.at_head {
+            Some(head) => head.session.preload_access_rows(children).await,
+            None => session.preload_access_rows(children).await,
+        }
     }
 }
 

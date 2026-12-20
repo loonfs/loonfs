@@ -3,6 +3,7 @@
 
 use super::block_memo::SessionBlockMemo;
 use super::cache::MetadataSegmentCache;
+use super::cache_only::CacheOnlyStore;
 use super::data_block_load::load_segment_data_block_span;
 use super::index_block_load::{load_segment_filter, load_segment_index_for_compaction};
 #[cfg(any(test, feature = "test-support"))]
@@ -71,11 +72,9 @@ pub(crate) enum BlocksPerRefill {
     /// within the same caps as `KeyRange`. A scan of one directory's children
     /// uses this mode, because a recursive listing scans a tree's directories
     /// one after another and the next directory's rows are often in the
-    /// blocks that follow. A diff page and a merge plan use this mode too
-    /// when they look up an inode's rows, because the inodes that a series of
-    /// commits touches often have their rows in the blocks that follow, and a
-    /// merge plan looks up the inodes that the fork's commits touch in ID
-    /// order (see [What a read fetches](https://github.com/loonfs/loonfs/blob/main/docs/design/block-cache.md#what-a-read-fetches)).
+    /// blocks that follow. A diff page uses this mode too when it looks up an
+    /// inode's rows, because the inodes that a series of commits touches
+    /// often have their rows in the blocks that follow (see [What a read fetches](https://github.com/loonfs/loonfs/blob/main/docs/design/block-cache.md#what-a-read-fetches)).
     /// The scan keeps a refill's blocks as it does for `KeyRange`, and the
     /// refill inserts every block that it fetches into the block cache.
     /// Without a block cache, a scan in this mode reads no further than a
@@ -133,6 +132,14 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         scan_runs: Vec<MetadataRunManifest>,
     ) -> Self {
         Self::with_initial_manifest(store, Some(segment_cache), scan_runs)
+    }
+
+    /// Returns the segments of `scan_runs` without a block cache.
+    pub(crate) fn from_runs_without_cache(
+        store: &'a S,
+        scan_runs: Vec<MetadataRunManifest>,
+    ) -> Self {
+        Self::with_initial_manifest(store, None, scan_runs)
     }
 }
 
@@ -318,6 +325,28 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
             self.manifest_bytes,
             Arc::clone(&self.scan_runs),
             self.keeper.clone(),
+        )
+    }
+
+    /// The same runs over the same block cache, through a store that
+    /// refuses every request and a keeper that checks nothing, with an empty
+    /// block memo of their own. A read through them finds what the block
+    /// cache has, fails where it would fetch a block, a filter or an index,
+    /// and leaves these segments' keeper and memo as they were.
+    ///
+    /// A read that finds a load of the same block, filter or index in
+    /// flight waits for it, as every read of the cache does, and takes its
+    /// value. When the load fails, the read fails without a request; the
+    /// load's keeper check stays with the read that sent it.
+    pub(crate) fn cache_only(&self) -> VerifiedMetadataSegments<'_, CacheOnlyStore> {
+        VerifiedMetadataSegments::new(
+            &CacheOnlyStore,
+            self.segment_cache,
+            self.manifest_object_key.clone(),
+            Arc::clone(&self.manifest),
+            self.manifest_bytes,
+            Arc::clone(&self.scan_runs),
+            SegmentKeeper::unchecked(),
         )
     }
 
@@ -764,7 +793,7 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
 /// `validate_segment_key_ranges` rejects a manifest in which a segment of a
 /// run and family has no rows or starts at or below the previous segment's
 /// last key, so both the first keys and the last keys of `segments` rise.
-fn segments_in_key_range<'a>(
+pub(super) fn segments_in_key_range<'a>(
     segments: &'a [MetadataSegmentRef],
     lower_bound: &str,
     upper_bound: Option<&str>,

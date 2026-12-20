@@ -14,9 +14,10 @@ use super::index_block_load::{
 use super::segment_block_cache::LoadedSegmentBlock;
 use crate::heap_bytes::data_block_heap_bytes;
 use crate::in_flight::STORE_READS_IN_FLIGHT;
+use crate::limits::{MAX_JOINED_READ_GAP_BYTES, MAX_SCAN_REFILL_BYTES};
 use crate::manifest::error::ManifestLoadError;
 use bytes::Bytes;
-use futures::{stream, StreamExt, TryStreamExt};
+use futures::{stream, StreamExt, TryFutureExt, TryStreamExt};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::MetadataSegmentRef;
@@ -120,6 +121,79 @@ pub(crate) async fn load_segment_data_block_refill<S: ObjectStore + ?Sized>(
     .await
 }
 
+/// Loads the data blocks that `segments` list into the block cache, without
+/// the memo, so that the lookups that follow find the blocks in the cache.
+///
+/// Each item is a segment and the blocks to load from it, in offset order.
+/// The load drops the blocks that the cache already has, and joins the rest
+/// of each segment's blocks into ranged GETs (see [`joined_reads`]). The GETs
+/// of every segment run together, with up to [`STORE_READS_IN_FLIGHT`] in
+/// flight. Each GET goes through the block cache's single flight on its first
+/// block, and decodes and inserts its blocks, as a refill's GET does. When a
+/// concurrent load fetches that first block, this load's GET isn't sent,
+/// and the lookups that read the GET's other blocks fetch the ones that the
+/// concurrent load didn't insert. The bytes of the blocks between two
+/// joined blocks are fetched and dropped, so they aren't decoded, checked, or
+/// inserted.
+pub(crate) async fn load_data_blocks_into_cache<S: ObjectStore + ?Sized>(
+    store: &S,
+    segment_cache: &MetadataSegmentCache,
+    segments: Vec<(&MetadataSegmentRef, Vec<SegmentIndexEntry>)>,
+) -> Result<(), ManifestLoadError> {
+    let mut reads = Vec::new();
+    for (descriptor, entries) in segments {
+        let mut probe_key = segment_block_cache_key(descriptor, SegmentBlockKind::Data, 0);
+        let mut missing = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if cached_data_block(Some(segment_cache), &mut probe_key, &entry)
+                .await
+                .is_none()
+            {
+                missing.push(entry);
+            }
+        }
+        reads.extend(
+            joined_reads(missing)
+                .into_iter()
+                .map(|blocks| (descriptor, blocks)),
+        );
+    }
+    // The closure takes an index, not a read, because the compiler can't
+    // prove that a caller's boxed future is `Send` when the closure's
+    // argument has a lifetime.
+    stream::iter(0..reads.len())
+        .map(|index| {
+            let (descriptor, blocks) = &reads[index];
+            load_span(store, Some(segment_cache), None, descriptor, blocks).map_ok(drop)
+        })
+        .buffer_unordered(STORE_READS_IN_FLIGHT)
+        .try_collect()
+        .await
+}
+
+/// Groups `entries`, blocks of one segment in offset order, into the blocks
+/// of each ranged GET. A block joins the GET before it when the stored bytes
+/// between them are at most [`MAX_JOINED_READ_GAP_BYTES`] and the GET then
+/// spans at most [`MAX_SCAN_REFILL_BYTES`] stored. A block larger than that
+/// limit is fetched alone.
+fn joined_reads(entries: Vec<SegmentIndexEntry>) -> Vec<Vec<SegmentIndexEntry>> {
+    let mut reads: Vec<Vec<SegmentIndexEntry>> = Vec::new();
+    for entry in entries {
+        let joins = reads.last().is_some_and(|read| {
+            let (first, last) = (&read[0].block, &read[read.len() - 1].block);
+            let last_end = last.offset + u64::from(last.stored_bytes);
+            let end = entry.block.offset + u64::from(entry.block.stored_bytes);
+            entry.block.offset - last_end <= MAX_JOINED_READ_GAP_BYTES
+                && end - first.offset <= MAX_SCAN_REFILL_BYTES
+        });
+        match reads.last_mut() {
+            Some(read) if joins => read.push(entry),
+            _ => reads.push(vec![entry]),
+        }
+    }
+    reads
+}
+
 /// Returns the data block of `entry` when the block cache has it.
 /// `probe_key` is the segment's data block key, reused across lookups.
 async fn cached_data_block(
@@ -204,9 +278,10 @@ pub(crate) fn decode_data_blocks_from_object(
         .collect()
 }
 
-/// Loads the blocks of `span` through the block cache's single flight on the
-/// span's first block. Returns every block of the span when this load
-/// fetched it, and the first block alone when a concurrent load fetched it.
+/// Loads the blocks of `span`, which are in offset order, through the block
+/// cache's single flight on the span's first block. Returns every block of
+/// the span when this load fetched it, and the first block alone when a
+/// concurrent load fetched it.
 async fn load_span<S: ObjectStore + ?Sized>(
     store: &S,
     segment_cache: Option<&MetadataSegmentCache>,
@@ -323,10 +398,13 @@ fn missing_block_spans(
     spans
 }
 
-/// Fetches one contiguous span with a single ranged GET, decodes every
-/// block, keeps the decodes in `winner_decodes`, and inserts each block into
-/// the per-view memo and the block cache. Returns the first block's cache
-/// entry, with its stored bytes, for the single-flight cell.
+/// Fetches the bytes from the first block of `span` to the end of its last
+/// block with a single ranged GET, decodes every block of the span, keeps the
+/// decodes in `winner_decodes`, and inserts each block into the per-view memo
+/// and the block cache. The blocks of `span` are in offset order, and the
+/// bytes of any block between them that `span` doesn't list are dropped.
+/// Returns the first block's cache entry, with its stored bytes, for the
+/// single-flight cell.
 async fn load_and_publish_span<S: ObjectStore + ?Sized>(
     store: &S,
     segment_cache: Option<&MetadataSegmentCache>,

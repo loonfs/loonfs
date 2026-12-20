@@ -42,6 +42,8 @@ pub(crate) use self::rows::{
 };
 pub(crate) use self::tail_rows::RowOrders;
 pub(crate) use self::view::MetadataView;
+#[cfg(test)]
+pub(crate) use self::view::{INODES_EXAMINED, INODES_PER_LOAD_STEP};
 pub(crate) use self::view_revisions::{access_revision_no, attributes_revision_no};
 pub(crate) use self::view_session::{
     preload_inode_groups, LeafRevisionPreload, MetadataViewSession,

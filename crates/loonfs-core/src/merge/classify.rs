@@ -12,7 +12,7 @@ use super::operations::{
     revision_update, BindingChange, InodePlan, Skip,
 };
 use super::replay::Replay;
-use super::state::{InodeState, StateReader};
+use super::state::{InodeState, LoadedSteps, StateReader};
 use crate::authorize::{require, Absence, Authorizer};
 use crate::commit::wal_size::{conflict_bytes, layout_bytes, merge_operation_bytes};
 use crate::error::{CoreError, Result};
@@ -139,14 +139,30 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// `merge_too_large` in place of that error when the plans before the
     /// inode passed a bound, as it would if the bound counted each layout
     /// with its operation.
+    ///
+    /// Before it classifies the next inodes, it loads the blocks of their
+    /// rows, and of their ancestors' rows, in the four readers that read
+    /// their states (see [`LoadedSteps`]). The load leaves out `fork_head`,
+    /// which reads the same snapshot's segments as `source`.
     pub(super) async fn classify(&mut self, touched: BTreeSet<InodeId>) -> Result<()> {
-        for inode_id in touched {
-            let classified = match self.classify_inode(inode_id).await {
-                Ok(()) => self.memory.check(),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = classified {
-                return Err(self.too_large_before(error).await);
+        let mut steps = LoadedSteps::new(touched.into_iter().collect());
+        while let Some(step) = steps
+            .next(&[
+                self.source.view(),
+                self.before.view(),
+                self.target.view(),
+                self.base.view(),
+            ])
+            .await
+        {
+            for &inode_id in step {
+                let classified = match self.classify_inode(inode_id).await {
+                    Ok(()) => self.memory.check(),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = classified {
+                    return Err(self.too_large_before(error).await);
+                }
             }
         }
         self.add_layouts().await?;

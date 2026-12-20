@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 /// Checks that a cold merge reads a fork's `inodes` and
-/// `direntry_bindings_by_child` segments in refills of many blocks.
+/// `direntry_bindings_by_child` segments in a few GETs of many blocks.
 ///
 /// The fork creates 20,000 directories in path order, 500 directories in
 /// each commit. After compaction, most of the directories' inode rows fill one
@@ -27,18 +27,18 @@ use tempfile::tempdir;
 /// binding rows fill one segment of about 128 blocks (740 KB stored), in the
 /// order of the directories' inode IDs. A merge of the fork reads the inode
 /// row, the parent binding, and the subtree tombstone of each directory, in
-/// inode ID order. Each lookup that fetches a block reads ahead up to the
-/// scan's 2 MiB decoded budget, about 32 of these blocks, so the merge sends
-/// about 2 GETs of the inode segment's data blocks and about 5 of the binding
-/// segment's, and the test allows 6 for each segment. If each lookup fetched
-/// only the block with the directory's rows, the merge would send one GET
-/// for each block, about 48 and 128.
+/// inode ID order. Before it looks up those rows, it loads their blocks for
+/// up to 16,384 directories at a time, and a load joins neighboring blocks
+/// into GETs of up to 1 MiB. So the merge sends 2 GETs of each segment's
+/// data blocks, one for each of its two loads, and the test allows 6 for
+/// each segment. Without loads, each lookup fetches the block with its
+/// directory's rows, and the merge sends one GET for each block, 48 and 128.
 ///
 /// After compaction, the fork commits one more directory and folds it, and
 /// the merge stops at the last of the 20,000 directories' commits. A merge
 /// through a split hint reads the fork at a sequence below its newest run,
-/// so the merge's lookups merge every run, and the test checks that those
-/// lookups read ahead too.
+/// so the merge's lookups merge every run, and the test checks that the
+/// loads cover the blocks of those lookups too.
 #[tokio::test]
 async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_gets() {
     const DIRECTORIES: usize = 20_000;
