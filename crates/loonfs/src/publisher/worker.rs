@@ -580,18 +580,29 @@ enum AttemptStep {
 }
 
 /// Returns the step for each result of one attempt, in the order of
-/// `observed`. A commit that the engine refused at the write stop or left
-/// out of a full WAL object goes back to the queue, a retryable result (see
-/// [`is_retryable_wal_publish`]) is published again, and every other result
-/// goes to the caller.
+/// `observed`, which is the commits' arrival order. A commit that the engine
+/// refused at the write stop or left out of a full WAL object goes back to
+/// the queue, a retryable result (see [`is_retryable_wal_publish`]) is
+/// published again, and every other result goes to the caller.
+///
+/// A retryable commit behind the first one that a full WAL object left out
+/// goes back to the queue too, in its place, because a retry would plan it
+/// ahead of the commit in front of it.
 fn attempt_steps<T>(observed: &[std::result::Result<T, CoreError>]) -> Vec<AttemptStep> {
+    let mut behind_full = false;
     observed
         .iter()
         .map(|result| {
-            if result.as_ref().err().is_some_and(returns_to_queue) {
+            let error = result.as_ref().err();
+            behind_full |= error.is_some_and(|error| matches!(error, CoreError::WalObjectFull));
+            if error.is_some_and(returns_to_queue) {
                 AttemptStep::QueueAgain
             } else if is_retryable_wal_publish(result) {
-                AttemptStep::Retry
+                if behind_full {
+                    AttemptStep::QueueAgain
+                } else {
+                    AttemptStep::Retry
+                }
             } else {
                 AttemptStep::Deliver
             }
@@ -681,4 +692,40 @@ pub(super) fn elapsed_ms_from(start: u64, end: u64) -> u64 {
 )]
 pub(crate) async fn sleep_ms(delay_ms: u64) {
     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loonfs_types::{ManifestNo, NamespaceId};
+
+    /// Checks that a retryable commit behind the first commit that a full
+    /// WAL object left out goes back to the queue with it, that a retryable
+    /// commit ahead of it is published again, and that a final result
+    /// behind it goes to its caller.
+    #[test]
+    fn a_retryable_commit_behind_a_full_wal_object_goes_back_to_the_queue() {
+        let replaced = || CoreError::ManifestReplaced {
+            namespace_id: NamespaceId::parse("demo").expect("namespace id"),
+            replaced_manifest_no: ManifestNo(1),
+            current_manifest_no: ManifestNo(2),
+        };
+        let observed = [
+            Err(replaced()),
+            Ok(()),
+            Err(CoreError::WalObjectFull),
+            Err(replaced()),
+            Err(CoreError::PathNotFound("/missing".to_owned())),
+        ];
+        assert_eq!(
+            attempt_steps(&observed),
+            [
+                AttemptStep::Retry,
+                AttemptStep::Deliver,
+                AttemptStep::QueueAgain,
+                AttemptStep::QueueAgain,
+                AttemptStep::Deliver,
+            ]
+        );
+    }
 }
