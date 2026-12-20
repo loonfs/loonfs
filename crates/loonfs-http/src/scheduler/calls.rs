@@ -37,7 +37,9 @@ impl Scheduler {
 
     /// Makes a session's metadata step on `writer`, the session's writable
     /// handle, and returns its outcome, or the code that it failed with.
-    /// Unfinished work, or a failure, leaves the step due again after
+    /// A call that published a compaction unit and left work due is due
+    /// again at the next interval, as a caught-up call is. Other unfinished
+    /// work, or a failure, leaves the step due again after
     /// `metadata_retry_interval_ms`.
     pub(super) async fn maintain_metadata(
         &self,
@@ -69,11 +71,21 @@ impl Scheduler {
             _ => None,
         };
         // A caught-up session's position shows nothing due, so asking again
-        // costs nothing. A tail that waits for its fold age is asked again
-        // at that age, or after the retry interval if that comes first.
+        // costs nothing. A call that published a compaction unit and stopped
+        // with work still due is asked again at once too, so a backlog that a
+        // burst of writes left drains without waiting for the retry interval.
+        // A call that published nothing waits for the retry interval, and a
+        // tail that waits for its fold age is asked again at that age, or
+        // after the retry interval if that comes first.
         let interval_ms = inner.config.metadata_retry_interval_ms.get();
-        let work_wait_ms = match outcome {
-            Ok(MetadataMaintenanceOutcome::CaughtUp) => 0,
+        let work_wait_ms = match &result {
+            Ok(response)
+                if response.outcome == MetadataMaintenanceOutcome::CaughtUp
+                    || (response.outcome == MetadataMaintenanceOutcome::Due
+                        && response.compaction_units > 0) =>
+            {
+                0
+            }
             _ => fold_wait_ms.map_or(interval_ms, |wait_ms| wait_ms.min(interval_ms)),
         };
         self.record_step(

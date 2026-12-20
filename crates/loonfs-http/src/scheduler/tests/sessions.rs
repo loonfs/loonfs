@@ -12,13 +12,14 @@ use loonfs_grep::GramIndexBuildPolicy;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_test_support::stores::{
-    write_keys, BlockingStore, KeyPredicate, MemoryStore, OperationSelector, RecordedOperation,
-    RecordingStore,
+    write_keys, BlockingStore, KeyPredicate, MemoryStore, MetadataMapStore, OperationSelector,
+    RecordedOperation, RecordingStore,
 };
 use loonfs_types::ChecksumAlgorithm;
 use std::assert_matches;
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -454,11 +455,30 @@ async fn session_steps_leave_unheld_namespaces_for_the_round() {
     assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
 }
 
+/// Checks that a metadata step that published units and left work due runs
+/// again at the next interval, and that one that published nothing waits for
+/// the retry interval. The step stops after 16 units, the next step
+/// continues at once, then three refused units (the store reports no
+/// provider timestamp for the outputs) leave the step to wait for the retry
+/// interval, and the steps after that finish the backlog with no publish.
 #[tokio::test]
 async fn session_steps_finish_more_than_sixteen_metadata_units_without_another_publish() {
     let directory = tempdir().expect("tempdir");
+    let refused = Arc::new(AtomicBool::new(false));
     let store = Arc::new(RecordingStore::new(
-        LocalFsStore::new(directory.path()).expect("store"),
+        MetadataMapStore::new(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::metadata_segment(),
+            {
+                let refused = Arc::clone(&refused);
+                move |mut metadata| {
+                    if refused.load(Ordering::SeqCst) {
+                        metadata.last_modified_at_ms = None;
+                    }
+                    metadata
+                }
+            },
+        ),
         KeyPredicate::any(),
     ));
     let config = scheduler_config(None);
@@ -489,44 +509,57 @@ async fn session_steps_finish_more_than_sixteen_metadata_units_without_another_p
             .await
             .expect("fold");
     }
-    let before = server
-        .maintenance
-        .maintenance()
-        .diagnostics(&namespace_id)
-        .await
-        .expect("diagnostics")
-        .current_manifest_no
-        .expect("manifest");
+    let manifest_no = || async {
+        server
+            .maintenance
+            .maintenance()
+            .diagnostics(&namespace_id)
+            .await
+            .expect("diagnostics")
+            .current_manifest_no
+            .expect("manifest")
+            .0
+    };
+    let before = manifest_no().await;
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    let after = server
-        .maintenance
-        .maintenance()
-        .diagnostics(&namespace_id)
-        .await
-        .expect("diagnostics")
-        .current_manifest_no
-        .expect("manifest");
-    assert_eq!(after.0 - before.0, 16, "16 compaction units");
-    assert!(server.metadata_left_due(&namespace_id));
+    assert_eq!(manifest_no().await - before, 16, "16 compaction units");
+    assert!(
+        !server.metadata_left_due(&namespace_id),
+        "a step that published units is due again at once"
+    );
+
+    refused.store(true, Ordering::SeqCst);
+    let before = manifest_no().await;
+    server
+        .run_steps_after(config.scheduler.maintenance_interval_ms.get())
+        .await;
+    assert_eq!(manifest_no().await, before, "every unit is refused");
+    assert_eq!(
+        server
+            .retry(&namespace_id, MaintenanceCall::Metadata)
+            .retry_at_ms,
+        server.scheduler.inner.timer.monotonic_now_ms()
+            + config.scheduler.metadata_retry_interval_ms.get(),
+        "a step that published nothing waits for the retry interval"
+    );
+    refused.store(false, Ordering::SeqCst);
     store.reset();
     server
-        .run_steps_after(config.scheduler.metadata_retry_interval_ms.get())
+        .run_steps_after(config.scheduler.metadata_retry_interval_ms.get() - 1)
         .await;
-    assert!(
-        !store.take().is_empty(),
-        "the unit cap leaves this session due"
-    );
+    assert!(store.take().is_empty(), "the step waits for its retry time");
+
     for _ in 0..8 {
         server
-            .run_steps_after(config.scheduler.metadata_retry_interval_ms.get())
+            .run_steps_after(config.scheduler.maintenance_interval_ms.get())
             .await;
     }
     assert!(server.metadata_caught_up(&namespace_id).await);
     store.reset();
     server.scheduler.run_due_steps().await;
-    assert!(store.take().is_empty(), "the backlog eventually catches up");
+    assert!(store.take().is_empty(), "the backlog catches up");
     server.runtime.shutdown().await.expect("shutdown");
 }
 
