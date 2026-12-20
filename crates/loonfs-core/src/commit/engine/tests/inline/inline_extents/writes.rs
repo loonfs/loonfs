@@ -990,13 +990,19 @@ async fn a_merge_writes_an_inline_extent_to_one_object() {
     }
 }
 
-/// Records each estimate that a merge's reservation grows to.
+/// Records each estimate that a merge's reservation grows to, and admits
+/// every growth, including each growth to an estimate plus the plan's rows,
+/// which it doesn't record.
 #[derive(Default)]
 struct RecordedReservation(std::sync::Mutex<Vec<usize>>);
 
 impl crate::MergeReservation for RecordedReservation {
     fn grow(&self, estimated_bytes: usize) -> bool {
         self.0.lock().expect("estimates lock").push(estimated_bytes);
+        true
+    }
+
+    fn grow_with_rows(&self, _bytes: usize) -> bool {
         true
     }
 }

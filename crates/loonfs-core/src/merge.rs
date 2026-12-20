@@ -118,6 +118,13 @@ pub trait MergeReservation: Send + Sync {
     /// whether the allowance had room. A refused growth leaves the
     /// reservation as it was.
     fn grow(&self, estimated_bytes: usize) -> bool;
+
+    /// Grows the reservation to at least `bytes`, the merge's estimate plus
+    /// the weight of the rows that its plan keeps for the writer's plan, as
+    /// [`Self::grow`] does. A refused growth refuses only the rows.
+    fn grow_with_rows(&self, bytes: usize) -> bool {
+        self.grow(bytes)
+    }
 }
 
 /// The reservation of a merge that shares the allowance with no other merge,
@@ -172,9 +179,7 @@ impl MergeAllowance {
                 split_at_seq: None,
             });
         }
-        let estimated_bytes = planned_bytes
-            .saturating_mul(self.peak_per_planned_byte)
-            .max(working_bytes);
+        let estimated_bytes = self.estimated_bytes(planned_bytes, working_bytes);
         if estimated_bytes > self.max_bytes.get() {
             return Err(CoreError::MergeTooLarge {
                 bound: MergeBound::MergeAllowance,
@@ -187,6 +192,32 @@ impl MergeAllowance {
             return Err(CoreError::ServerBusy);
         }
         Ok(())
+    }
+
+    /// Grows the merge's reservation to the merge's estimate, as
+    /// [`Self::check`] computes it, plus `rows_bytes`, the weight of the rows
+    /// that the merge's plan keeps for the writer's plan, and returns
+    /// whether the allowance had room. A growth without room leaves the
+    /// reservation as it was and refuses nothing, because the merge then
+    /// drops its rows.
+    pub(crate) fn grow_with_rows(
+        &self,
+        planned_bytes: usize,
+        working_bytes: usize,
+        rows_bytes: usize,
+    ) -> bool {
+        let bytes = self
+            .estimated_bytes(planned_bytes, working_bytes)
+            .saturating_add(rows_bytes);
+        bytes <= self.max_bytes.get() && self.reservation.grow_with_rows(bytes)
+    }
+
+    /// Returns the merge's estimate: the larger of `peak_per_planned_byte`
+    /// times the planned bytes and the working bytes.
+    fn estimated_bytes(&self, planned_bytes: usize, working_bytes: usize) -> usize {
+        planned_bytes
+            .saturating_mul(self.peak_per_planned_byte)
+            .max(working_bytes)
     }
 
     /// Returns this allowance with an unshared reservation, for a measure

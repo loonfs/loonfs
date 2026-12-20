@@ -68,7 +68,9 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// merge's reservation of the allowance to cover the planned bytes and
     /// the memory that the plan uses (see [`PlanningMemory`]), and returns
     /// `server_busy` when other merges' reservations leave no room for the
-    /// growth.
+    /// growth. The commit includes, as its loaded rows, the answers that the
+    /// plan read from `main`'s manifest, which the check also charges to the
+    /// reservation when the allowance has room for them.
     #[allow(
         clippy::too_many_arguments,
         reason = "a merge and a replay commit share every input, and a replay commit adds the snapshot"
@@ -110,7 +112,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             intent.message.as_deref(),
             Some(&record),
         );
-        let memory = PlanningMemory::new(allowance.clone());
+        let mut memory = PlanningMemory::new(allowance.clone());
         let range = (source_after_seq, record.source_through_seq);
         let RangeCommits {
             touched,
@@ -155,9 +157,15 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         )
         .await?;
         record.covered_ranges = covered_ranges;
+        // The reads of the target at its head keep the manifest's answers in
+        // the plan's rows, which the merge's commit takes for the writer's
+        // plan. The other readers read other views, so they keep nothing.
         let mut classifier = Classifier {
             main,
-            target: StateReader::new(main.metadata_view(), &memory),
+            target: StateReader::new(
+                main.metadata_view().with_rows_to_load(memory.rows()),
+                &memory,
+            ),
             base: StateReader::new(
                 snapshot.unwrap_or(main).metadata_view_at(fork_point_seq),
                 &memory,
@@ -298,6 +306,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             allowance,
         )
         .await?;
+        let candidate = candidate.with_loaded_rows(PlanningMemory::take_rows(&mut memory));
         Ok(PlannedMergeCommit {
             candidate,
             record,

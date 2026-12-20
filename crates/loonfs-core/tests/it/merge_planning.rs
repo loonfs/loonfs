@@ -6,7 +6,9 @@ use crate::common::{
     content_objects, default_writer, namespace_engine, namespace_fixture, put_inline, read_context,
     resolve_path, submit_commit,
 };
-use loonfs_core::publish::{CommitIntent, FilesystemOperation};
+use loonfs_core::publish::{
+    CommitCandidate, CommitIntent, FilesystemOperation, NamespaceCommitEngine,
+};
 use loonfs_core::test_support::{
     administrator_of, namespace_store_with_segment_cache, NamespaceFixture, WriterAt,
 };
@@ -16,6 +18,8 @@ use loonfs_core::{
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::{attribute_key, attribute_text, namespace_id};
+use loonfs_test_support::stores::RecordingStore;
+use loonfs_types::format::manifest::MetadataRowFamily;
 use loonfs_types::options::StatOptions;
 use loonfs_types::{
     AbsolutePath, AccessGrants, AccessRight, AccessRights, Commit, CommitId, CommitSeq, ErrorCode,
@@ -23,6 +27,7 @@ use loonfs_types::{
     PathEntry, PrincipalId, RetentionTarget, RevisionNo, Subject,
 };
 use std::assert_matches;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -1290,13 +1295,19 @@ async fn the_merges_subject_has_to_read_the_forks_change() {
 }
 
 /// Records each estimate that a merge's reservation of the allowance grows
-/// to, and admits every growth.
+/// to, and apart from them each growth to an estimate plus the rows that
+/// the plan keeps, and admits every growth.
 #[derive(Default)]
-struct RecordedReservation(std::sync::Mutex<Vec<usize>>);
+struct RecordedReservation(std::sync::Mutex<Vec<usize>>, std::sync::Mutex<Vec<usize>>);
 
 impl MergeReservation for RecordedReservation {
     fn grow(&self, estimated_bytes: usize) -> bool {
         self.0.lock().expect("estimates lock").push(estimated_bytes);
+        true
+    }
+
+    fn grow_with_rows(&self, bytes: usize) -> bool {
+        self.1.lock().expect("growths lock").push(bytes);
         true
     }
 }
@@ -3195,5 +3206,320 @@ async fn a_namespace_that_isnt_a_fork_of_main_is_refused() {
             param: "source_namespace_id",
             ..
         }
+    );
+}
+
+/// The paths that [`changed_family`]'s merge changes in `main`.
+const CHANGED_PATHS: [&str; 5] = [
+    "/docs/new.txt",
+    "/docs/a.txt",
+    "/old/x.txt",
+    "/p/q/f.txt",
+    "/docs/f.txt",
+];
+
+/// Returns a family whose fork creates `/docs/new.txt`, replaces
+/// `/docs/a.txt`, deletes `/old/x.txt`, and moves `/p/q/f.txt` to
+/// `/docs/f.txt`, with `main`'s rows folded into its manifest's segments.
+/// Before the fork, `main` has a root access row, and an attribute on each
+/// file that the merge changes, so its manifest has segments of those
+/// families too.
+async fn changed_family() -> Family {
+    let family = Family::empty(None);
+    family.main().create().await.expect("create main");
+    for path in ["/docs/a.txt", "/docs/b.txt", "/old/x.txt", "/p/q/f.txt"] {
+        family
+            .main()
+            .write_file_bytes(path, path.as_bytes(), None)
+            .await
+            .expect("seed");
+    }
+    for path in ["/docs/a.txt", "/old/x.txt", "/p/q/f.txt"] {
+        family.set_attribute(family.main(), path, "seed").await;
+    }
+    family
+        .main()
+        .set_root_access(grants(&[("prn_team", &[AccessRight::Read])]))
+        .await
+        .expect("set the root access row");
+    family.fork_main().await;
+    let fork = family.fork();
+    fork.write_file_bytes("/docs/new.txt", b"new", None)
+        .await
+        .expect("create");
+    fork.write_file_bytes("/docs/a.txt", b"replaced", None)
+        .await
+        .expect("replace");
+    fork.delete_path("/old/x.txt", None).await.expect("delete");
+    fork.move_path("/p/q/f.txt", "/docs/f.txt", None)
+        .await
+        .expect("move");
+    family.main().folded_manifest().await.expect("fold main");
+    family
+}
+
+/// Returns the merge's commit's event kinds, and the bytes of each of
+/// [`CHANGED_PATHS`] in `main` after it, or `None` for a path with no
+/// entry.
+async fn merged(family: &Family, commit: &Commit) -> (Vec<&'static str>, Vec<Option<Vec<u8>>>) {
+    let kinds = commit
+        .events
+        .iter()
+        .map(crate::common::event_kind)
+        .collect();
+    let mut bytes = Vec::new();
+    for path in CHANGED_PATHS {
+        bytes.push(family.main_bytes(path).await);
+    }
+    (kinds, bytes)
+}
+
+/// A writer session over `main` whose block cache is empty, over a store
+/// that records its segment reads.
+type RecordedWriter = NamespaceCommitEngine<Arc<RecordingStore<LocalFsStore>>>;
+
+/// Opens a writer session over `main` and claims the namespace, as the
+/// runtime opens its writer session before a merge plans. The claim
+/// publishes a manifest, which the plan then reads.
+async fn recorded_writer(family: &Family) -> (Arc<RecordingStore<LocalFsStore>>, RecordedWriter) {
+    let store = Arc::new(RecordingStore::metadata_segments(
+        LocalFsStore::new(family._directory.path()).expect("store"),
+    ));
+    let mut writer = NamespaceCommitEngine::new(
+        loonfs_core::test_support::namespace_store(Arc::clone(&store), &family.main),
+        family.writer.writer_id.clone(),
+    );
+    writer.claim_alone().await.expect("claim main");
+    (store, writer)
+}
+
+/// Publishes `candidate` through `writer`, and returns the commit and the
+/// number of segment GETs of each family of `main`'s current manifest that
+/// the publication sent.
+async fn publish_counting_reads(
+    family: &Family,
+    (store, writer): &mut (Arc<RecordingStore<LocalFsStore>>, RecordedWriter),
+    candidate: CommitCandidate,
+) -> (Commit, BTreeMap<MetadataRowFamily, usize>) {
+    let families: HashMap<String, MetadataRowFamily> =
+        loonfs_core::test_support::namespace_store(store.as_ref(), &family.main)
+            .load_current_manifest()
+            .await
+            .expect("manifest")
+            .payload()
+            .runs
+            .iter()
+            .flat_map(|run| &run.segments)
+            .map(|segment| {
+                (
+                    loonfs_objectstore::keys::metadata_segment_object_key(segment),
+                    segment.family,
+                )
+            })
+            .collect();
+    store.reset();
+    let commit = writer
+        .publish_batch_alone(vec![candidate], &family.writer.clock())
+        .await
+        .results
+        .remove(0)
+        .expect("the merge commits")
+        .into_commit();
+    let mut reads = BTreeMap::new();
+    for key in store.take_get_keys() {
+        let family = families
+            .get(&key)
+            .unwrap_or_else(|| panic!("a segment of another manifest: {key}"));
+        *reads.entry(*family).or_insert(0) += 1;
+    }
+    (commit, reads)
+}
+
+/// The families of the rows that a merge's plan keeps for the writer.
+const KEPT_FAMILIES: [MetadataRowFamily; 5] = [
+    MetadataRowFamily::Inodes,
+    MetadataRowFamily::DirentryBindings,
+    MetadataRowFamily::DirentryBindingsByChild,
+    MetadataRowFamily::Tombstones,
+    MetadataRowFamily::FileRevisions,
+];
+
+fn kept_family_reads(reads: &BTreeMap<MetadataRowFamily, usize>) -> usize {
+    KEPT_FAMILIES
+        .iter()
+        .filter_map(|family| reads.get(family))
+        .sum()
+}
+
+/// Checks that the writer plans a merge that creates, replaces, deletes, and
+/// moves files from the rows that the merge's plan kept, so on an empty
+/// block cache it sends no segment read of the inode, both binding, the
+/// tombstone, or the revision family. It still reads the commit receipts,
+/// for the merge's commit ID, and the merge index, for the merge's range,
+/// which need the writer's own state. The same merge without its rows reads
+/// those families, and commits the same change.
+#[tokio::test]
+async fn the_writer_plans_a_merge_from_the_rows_that_its_plan_kept() {
+    let family = changed_family().await;
+    let mut writer = recorded_writer(&family).await;
+    let candidate = family
+        .plan(None)
+        .await
+        .expect("plan")
+        .into_candidate()
+        .expect("no conflict");
+    assert!(candidate.loaded_rows().bytes() > 0);
+    let (commit, reads) = publish_counting_reads(&family, &mut writer, candidate).await;
+    assert_eq!(kept_family_reads(&reads), 0, "{reads:?}");
+    assert!(
+        reads.keys().all(|family| matches!(
+            family,
+            MetadataRowFamily::CommitReceipts | MetadataRowFamily::Merges
+        )),
+        "{reads:?}"
+    );
+
+    let without_rows = changed_family().await;
+    let mut writer = recorded_writer(&without_rows).await;
+    let candidate = without_rows
+        .plan(None)
+        .await
+        .expect("plan")
+        .into_candidate()
+        .expect("no conflict");
+    candidate.loaded_rows().clear();
+    let (commit_without_rows, reads_without_rows) =
+        publish_counting_reads(&without_rows, &mut writer, candidate).await;
+    assert!(
+        kept_family_reads(&reads_without_rows) > 0,
+        "{reads_without_rows:?}"
+    );
+    assert_eq!(
+        merged(&family, &commit).await,
+        merged(&without_rows, &commit_without_rows).await
+    );
+}
+
+/// The peak factor of the allowance in the tests of a merge's rows, large
+/// enough that a merge's estimate is its planned bytes' and not its working
+/// memory.
+const ROWS_PEAK_PER_PLANNED_BYTE: usize = 1_000;
+
+/// Checks that a merge whose allowance has room for its estimate and not
+/// for its rows commits without rows, and commits the same change as with
+/// them. The allowance is the largest estimate that the merge's plan grows
+/// its reservation to, which a plan admits today.
+#[tokio::test]
+async fn a_merge_without_room_for_its_rows_commits_without_them() {
+    let mut family = changed_family().await;
+    let recorded = Arc::new(RecordedReservation::default());
+    family.allowance = recorded.allowance(ROWS_PEAK_PER_PLANNED_BYTE);
+    family.plan(None).await.expect("plan");
+    let estimate = *recorded
+        .0
+        .lock()
+        .expect("estimates lock")
+        .iter()
+        .max()
+        .expect("an estimate");
+    family.allowance = MergeAllowance::unshared(
+        std::num::NonZeroUsize::new(estimate).expect("nonzero"),
+        ROWS_PEAK_PER_PLANNED_BYTE,
+    );
+    let candidate = family
+        .plan(None)
+        .await
+        .expect("the estimate fits")
+        .into_candidate()
+        .expect("no conflict");
+    assert_eq!(candidate.loaded_rows().bytes(), 0);
+    let commit = family
+        .main()
+        .publish_candidates(vec![candidate])
+        .await
+        .pop()
+        .expect("one result")
+        .expect("the merge commits");
+
+    let with_rows = changed_family().await;
+    let commit_with_rows = with_rows.merge("plan", None).await.expect("merge");
+    assert_eq!(
+        merged(&family, &commit).await,
+        merged(&with_rows, &commit_with_rows).await
+    );
+}
+
+/// Checks that when the allowance has room, a merge's reservation covers
+/// its estimate and its rows: the plan's last report grows the reservation
+/// to its estimate, and then to that estimate plus the weight of the rows
+/// that the merge's commit carries.
+#[tokio::test]
+async fn a_merges_reservation_covers_its_estimate_and_its_rows() {
+    let mut family = changed_family().await;
+    let recorded = Arc::new(RecordedReservation::default());
+    family.allowance = recorded.allowance(ROWS_PEAK_PER_PLANNED_BYTE);
+    let candidate = family
+        .plan(None)
+        .await
+        .expect("plan")
+        .into_candidate()
+        .expect("no conflict");
+    let rows = candidate.loaded_rows().bytes();
+    assert!(rows > 0);
+    let estimate = *recorded
+        .0
+        .lock()
+        .expect("estimates lock")
+        .last()
+        .expect("an estimate");
+    let with_rows = *recorded
+        .1
+        .lock()
+        .expect("growths lock")
+        .last()
+        .expect("a growth with the rows");
+    assert_eq!(with_rows, estimate + rows);
+}
+
+/// Checks that a merge whose rows are for a manifest that a fold replaced
+/// between the plan and the publication commits the same change. The
+/// writer's plan finds no answers in the rows, and reads the new manifest's
+/// segments.
+#[tokio::test]
+async fn a_merge_planned_before_a_fold_commits_the_same_change() {
+    let family = changed_family().await;
+    let mut writer = recorded_writer(&family).await;
+    let candidate = family
+        .plan(None)
+        .await
+        .expect("plan")
+        .into_candidate()
+        .expect("no conflict");
+    let unrelated = CommitCandidate::new(CommitIntent::single(
+        CommitId::generate(),
+        loonfs_test_support::test_actor(),
+        None,
+        create_directory("/unrelated"),
+    ));
+    writer
+        .1
+        .publish_batch_alone(vec![unrelated], &family.writer.clock())
+        .await
+        .results
+        .remove(0)
+        .expect("an unrelated commit");
+    writer.1.fold().await.expect("fold main");
+    let (commit, reads) = publish_counting_reads(&family, &mut writer, candidate).await;
+    assert!(kept_family_reads(&reads) > 0, "{reads:?}");
+
+    let without_fold = changed_family().await;
+    without_fold
+        .commit(&without_fold.main, create_directory("/unrelated"))
+        .await
+        .expect("an unrelated commit");
+    let commit_without_fold = without_fold.merge("plan", None).await.expect("merge");
+    assert_eq!(
+        merged(&family, &commit).await,
+        merged(&without_fold, &commit_without_fold).await
     );
 }

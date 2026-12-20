@@ -13,6 +13,7 @@ use loonfs_types::{ContentId, InodeId};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The answers that one request's lookups found in the segments of one
@@ -24,7 +25,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 ///
 /// A request starts with no answers, so its rows match no manifest. The
 /// caller's load fills them, through one view of one manifest, before the
-/// request is queued (see [`crate::NamespaceEngine::load_commit_rows`]).
+/// request is queued (see [`crate::NamespaceEngine::load_commit_rows`]), and
+/// a merge's plan fills a merge's rows as it reads.
 /// The request's plan then reads them. A lookup through a view of the same
 /// manifest uses the answer for its key in place of reading the segments,
 /// and a lookup without an answer reads the segments and keeps nothing. A
@@ -35,12 +37,19 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// as it composes them on top of the segments. A plan at a newer manifest
 /// finds no answers in the rows.
 ///
-/// The answers weigh at most [`MAX_LOADED_ROWS_BYTES`], and an answer past
-/// that isn't kept. Their weight is charged to the request's admission, for
-/// as long as the admission lasts.
-#[derive(Default)]
+/// The answers weigh at most the rows' bound, and an answer past that isn't
+/// kept. A request's rows are bounded by [`MAX_LOADED_ROWS_BYTES`], and
+/// their weight is charged to the request's admission, for as long as the
+/// admission lasts. A merge's plan keeps the answers that it reads from the
+/// manifest of the namespace it merges into, bounded by the merge
+/// allowance, and charges them to the merge's reservation of the
+/// allowance. When the reservation has no room for them, the plan closes
+/// the rows: it drops every answer, and the rows keep nothing more.
 pub struct LoadedRows {
     inner: Mutex<Option<ManifestAnswers>>,
+    /// The most that the answers can weigh. Closed rows have a bound of
+    /// zero, so they keep nothing.
+    max_bytes: AtomicUsize,
 }
 
 /// The answers found in the segments of one manifest, and their weight.
@@ -59,7 +68,23 @@ pub(super) struct ManifestAnswers {
 /// Picks the answers of one lookup.
 pub(super) type AnswersOf<K, V> = fn(&mut ManifestAnswers) -> &mut HashMap<K, V>;
 
+impl Default for LoadedRows {
+    fn default() -> Self {
+        Self::with_max_bytes(MAX_LOADED_ROWS_BYTES)
+    }
+}
+
 impl LoadedRows {
+    /// Returns rows with no answers whose answers weigh at most
+    /// `max_bytes`. A request's rows have the default bound,
+    /// [`MAX_LOADED_ROWS_BYTES`], and a merge's rows the merge allowance.
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::default(),
+            max_bytes: AtomicUsize::new(max_bytes),
+        }
+    }
+
     /// Locks the answers. A panic leaves every answer complete, because one
     /// insert adds an answer whole, so a poisoned lock is taken as it is.
     fn lock(&self) -> MutexGuard<'_, Option<ManifestAnswers>> {
@@ -82,7 +107,7 @@ impl LoadedRows {
     }
 
     /// Keeps `answer`, found for `key` in the segments of `manifest`, unless
-    /// it would take the rows past [`MAX_LOADED_ROWS_BYTES`].
+    /// it would take the rows past their bound.
     pub(super) fn keep<K: Eq + Hash + HeapBytes, V: HeapBytes>(
         &self,
         manifest: &NamespaceManifestEnvelope,
@@ -91,7 +116,15 @@ impl LoadedRows {
         answer: V,
     ) {
         let mut inner = self.lock();
-        let answers = inner.get_or_insert_with(|| ManifestAnswers::new(manifest));
+        let max_bytes = self.max_bytes.load(Ordering::Relaxed);
+        if inner.is_none() {
+            let empty = ManifestAnswers::new(manifest);
+            if empty.bytes > max_bytes {
+                return;
+            }
+            *inner = Some(empty);
+        }
+        let answers = inner.as_mut().expect("the rows have answers");
         assert!(
             is_manifest(&answers.manifest, manifest),
             "a request's rows are loaded through one view of one manifest"
@@ -99,7 +132,7 @@ impl LoadedRows {
         let total = answers
             .bytes
             .saturating_add(size_of::<(K, V)>() + key.heap_bytes() + answer.heap_bytes());
-        if total <= MAX_LOADED_ROWS_BYTES && answers_of(answers).insert(key, answer).is_none() {
+        if total <= max_bytes && answers_of(answers).insert(key, answer).is_none() {
             answers.bytes = total;
         }
     }
@@ -108,6 +141,13 @@ impl LoadedRows {
     /// namespace or budget has no room for the rows.
     pub fn clear(&self) {
         *self.lock() = None;
+    }
+
+    /// Drops every answer and keeps nothing more, when a merge's reservation
+    /// of the merge allowance has no room for the rows.
+    pub(crate) fn close(&self) {
+        self.max_bytes.store(0, Ordering::Relaxed);
+        self.clear();
     }
 
     /// Returns the weight of the answers that these rows keep. The request's
@@ -157,6 +197,7 @@ impl Clone for LoadedRows {
     fn clone(&self) -> Self {
         Self {
             inner: Mutex::new(self.lock().clone()),
+            max_bytes: AtomicUsize::new(self.max_bytes.load(Ordering::Relaxed)),
         }
     }
 }

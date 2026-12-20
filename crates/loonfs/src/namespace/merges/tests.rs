@@ -1596,3 +1596,100 @@ async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap_at_the
     );
     assert_eq!(family.fresh_read(main, "/log").await, expected);
 }
+
+/// Checks that the runtime's writer plans a merge from the rows that the
+/// merge's plan kept. The runtime has no block cache, and `main`'s rows are
+/// in its manifest's segments, so the writer would read each row that the
+/// rows don't answer from the store. The merge creates, replaces, deletes,
+/// and moves files, and its publication sends no segment read of the inode,
+/// both binding, the tombstone, or the revision family.
+#[tokio::test]
+async fn the_writer_plans_a_merge_from_the_rows_that_its_plan_kept() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let recording = Arc::new(RecordingStore::metadata_segments(
+        LocalFsStore::new(directory.path()).expect("store"),
+    ));
+    let store: crate::SharedObjectStore = recording.clone();
+    let runtime = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+        .writer_id(writer_id("merge-writer"))
+        .metadata_cache(crate::MetadataCache::builder().max_segment_bytes(0).build())
+        .build()
+        .await
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
+    let main_id = namespace_id("main");
+    runtime.create_namespace(&main_id).await.expect("main");
+    let main = runtime.open_namespace(&main_id).await.expect("open main");
+    for path in ["/a.txt", "/d/x.txt", "/d/y.txt"] {
+        main.put_file(path, b"a").await.expect("seed");
+    }
+    let fork_id = namespace_id("main-fork");
+    runtime
+        .fork_namespace(&main_id, &fork_id)
+        .await
+        .expect("fork");
+    let fork = runtime.open_namespace(&fork_id).await.expect("open fork");
+    fork.put_file("/b.txt", b"b").await.expect("create");
+    fork.put_file_with_options(
+        "/a.txt",
+        b"replaced",
+        &crate::PutFileOptions {
+            behavior: loonfs_types::DestinationBehavior::Replace,
+            ..crate::PutFileOptions::default()
+        },
+    )
+    .await
+    .expect("replace");
+    fork.delete_path("/d/x.txt").await.expect("delete");
+    fork.move_path("/d/y.txt", "/y.txt").await.expect("move");
+    main.fold_wal().await.expect("fold main");
+    let family = Family {
+        _directory: directory,
+        store,
+        runtime,
+        main,
+        fork,
+    };
+    let planned = family.plan(&family.request("merge")).await;
+    assert!(planned.candidate.loaded_rows().bytes() > 0);
+    let kept_families: std::collections::BTreeSet<String> =
+        loonfs_core::test_support::namespace_store(recording.as_ref(), &main_id)
+            .load_current_manifest()
+            .await
+            .expect("manifest")
+            .payload()
+            .runs
+            .iter()
+            .flat_map(|run| &run.segments)
+            .filter(|segment| {
+                matches!(
+                    segment.family,
+                    loonfs_types::format::manifest::MetadataRowFamily::Inodes
+                        | loonfs_types::format::manifest::MetadataRowFamily::DirentryBindings
+                        | loonfs_types::format::manifest::MetadataRowFamily::DirentryBindingsByChild
+                        | loonfs_types::format::manifest::MetadataRowFamily::FileRevisions
+                        | loonfs_types::format::manifest::MetadataRowFamily::Tombstones
+                )
+            })
+            .map(loonfs_objectstore::keys::metadata_segment_object_key)
+            .collect();
+    assert!(!kept_families.is_empty());
+
+    recording.reset();
+    family
+        .main
+        .submit_merge(planned.candidate, &planned.reservation)
+        .await
+        .expect("merge");
+    let reads = recording.take_get_keys();
+    assert!(
+        reads.iter().all(|key| !kept_families.contains(key)),
+        "{reads:?}"
+    );
+    assert_eq!(
+        family.main.read_file("/a.txt").await.expect("read").bytes,
+        b"replaced"
+    );
+    assert!(family.main.read_file("/y.txt").await.is_ok());
+    assert!(family.main.read_file("/d/x.txt").await.is_err());
+}

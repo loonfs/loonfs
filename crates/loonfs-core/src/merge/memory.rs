@@ -3,6 +3,7 @@
 
 use super::MergeAllowance;
 use crate::error::Result;
+use crate::metadata::LoadedRows;
 use std::sync::{Arc, Mutex};
 
 /// How much the plan's path caches grow between two reports of their bytes.
@@ -20,6 +21,18 @@ const PATH_REPORT_BYTES: usize = 1024 * 1024;
 /// was measured on whole merges, so it already includes the planner's
 /// memory for a merge whose changes survive.
 ///
+/// The plan also keeps, in its rows, the answers that it reads from the
+/// manifest of the namespace that it merges into, for the writer's plan of
+/// the merge (see [`LoadedRows`]). The rows last from the plan to the
+/// merge's publication, so each report that the allowance accepts also
+/// grows the reservation to the estimate plus the rows' weight. When the
+/// allowance has no room for that, the report closes the rows and the plan
+/// goes on without them, so a merge is never refused for its rows, and the
+/// writer then reads those rows from the segments. The rows that the
+/// reservation leaves out are those read since the last report: one inode's
+/// during the classification, and after it the target check's and the
+/// order's, which the commit's final check charges.
+///
 /// The working bytes that a report checks never fall short of the
 /// planner's estimate by more than one page of the fork's commits, which the
 /// planner reports after it reads the page, plus 1 MiB of paths, which the
@@ -29,6 +42,7 @@ const PATH_REPORT_BYTES: usize = 1024 * 1024;
 pub(super) struct PlanningMemory {
     allowance: MergeAllowance,
     usage: Mutex<Usage>,
+    rows: LoadedRows,
 }
 
 /// The bytes that one plan reports, and the path bytes at its last report.
@@ -53,9 +67,23 @@ impl PlanningMemory {
     /// Returns the memory of a new plan that checks `allowance`.
     pub(super) fn new(allowance: MergeAllowance) -> Arc<Self> {
         Arc::new(Self {
+            rows: LoadedRows::with_max_bytes(allowance.max_bytes.get()),
             allowance,
             usage: Mutex::new(Usage::default()),
         })
+    }
+
+    /// Returns the rows that the plan keeps for the writer's plan.
+    pub(super) fn rows(&self) -> &LoadedRows {
+        &self.rows
+    }
+
+    /// Takes the plan's rows for the merge's commit, after the plan's last
+    /// report, when nothing else refers to the plan's memory.
+    pub(super) fn take_rows(memory: &mut Arc<Self>) -> LoadedRows {
+        let memory = Arc::get_mut(memory)
+            .expect("only the plan refers to its memory once the classifier is dropped");
+        std::mem::take(&mut memory.rows)
     }
 
     /// Sets the plan's planned WAL bytes to `planned_bytes`, and checks the
@@ -103,8 +131,9 @@ impl PlanningMemory {
     }
 
     /// Applies `update` to the usage, and checks the allowance when `update`
-    /// returns true. The check grows the merge's reservation through a
-    /// trait object, so it runs after the lock is released.
+    /// returns true, then charges the rows, or closes them when the
+    /// allowance has no room. The check grows the merge's reservation
+    /// through a trait object, so it runs after the lock is released.
     fn report(&self, update: impl FnOnce(&mut Usage) -> bool) -> Result<()> {
         let (planned_bytes, working_bytes) = {
             let mut usage = self.lock();
@@ -114,7 +143,16 @@ impl PlanningMemory {
             usage.reported_path_bytes = usage.path_bytes;
             (usage.planned_bytes, usage.working_bytes())
         };
-        self.allowance.check(planned_bytes, working_bytes)
+        self.allowance.check(planned_bytes, working_bytes)?;
+        let rows_bytes = self.rows.bytes();
+        if rows_bytes > 0
+            && !self
+                .allowance
+                .grow_with_rows(planned_bytes, working_bytes, rows_bytes)
+        {
+            self.rows.close();
+        }
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Usage> {
