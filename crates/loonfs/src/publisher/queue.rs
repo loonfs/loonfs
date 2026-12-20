@@ -26,16 +26,16 @@ pub(super) struct QueuedBatch {
 
 /// Whether admission may add a request to a queued batch.
 pub(super) enum BatchAdmission {
-    /// Admission adds a request while the batch's bounds stay under a WAL
-    /// object's limits: the upper bound of its WAL record bytes and of its
-    /// inline content bytes.
+    /// Admission adds a request while the upper bound of the batch's WAL
+    /// record bytes stays within a WAL object's limit and its inline content
+    /// bytes stay within the inline content budget of a WAL object.
     Open {
         wal_record_bytes_upper_bound: usize,
         inline_content_bytes: usize,
     },
     /// The worker took the batch and put it back at the front of the queue
-    /// (see [`queue_returned`]), so it takes no request
-    /// that arrives after it.
+    /// (see [`queue_returned`]), so it takes no request that arrives after
+    /// it.
     Returned,
 }
 
@@ -74,7 +74,8 @@ impl QueuedBatch {
     }
 
     /// Adds `candidate`, whose bounds are `wal_record_bytes` and
-    /// `inline_bytes`, to the batch, which [`Self::admits`] it.
+    /// `inline_bytes`, to the batch, after [`Self::admits`] returned true for
+    /// it.
     fn add(&mut self, candidate: BatchCandidate, wal_record_bytes: usize, inline_bytes: usize) {
         if let BatchAdmission::Open {
             wal_record_bytes_upper_bound,
@@ -358,12 +359,12 @@ impl NamespacePublisher {
 /// worker takes next and which takes no request that arrives after it. Every
 /// batch that goes back to the queue goes back through here.
 ///
-/// A batch goes back when its batch left commits out, because a WAL object
+/// Commits go back when their batch left them out, because its WAL object
 /// was full or an accepted commit's evidence expired, or when the engine
-/// refused commits at the write stop. Each return for the first two causes
-/// settles at least one of the batch's commits, and a returned batch takes
-/// no later arrivals, so those causes send a batch of N commits back at most
-/// N - 1 times. A wait at the write stop is bounded by the write-stop wait
+/// refused them at the write stop. A batch that ends for either of the first
+/// two causes settles at least one of its commits, and a returned batch
+/// takes no later arrivals, so those causes send a batch of N commits back
+/// at most N - 1 times. A wait at the write stop is bounded by the write-stop wait
 /// instead (see [`NamespacePublisher::wait_at_write_stop`]).
 pub(super) fn queue_returned(state: &mut NamespacePublisherState, candidates: Vec<BatchCandidate>) {
     state.queue.push_front(QueuedBatch {

@@ -307,8 +307,8 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
 }
 
 /// Returns the slot of a candidate that the batch's full WAL object leaves
-/// out. The result depends on the batch, because it says that the batch's
-/// put contains the candidates accepted ahead of this one.
+/// out. The result depends on the batch, because the WAL object is full only
+/// with the candidates accepted ahead of this one.
 fn wal_object_full_slot() -> BatchOutcomeSlot {
     BatchOutcomeSlot::Settled {
         outcome: Err(CoreError::LeftForNextBatch),

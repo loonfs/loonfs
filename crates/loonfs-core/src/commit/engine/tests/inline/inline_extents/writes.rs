@@ -910,7 +910,7 @@ async fn a_batch_whose_evidence_expires_leaves_the_append_for_the_next_batch() {
     );
     assert_matches!(left_out, Err(CoreError::LeftForNextBatch));
     assert_eq!(slowed.attempts(), 1, "the batch plans once");
-    assert_eq!(wal_puts(&file, &target), 0, "the batch sent a WAL put");
+    assert_eq!(wal_puts(&file, &target), 0, "the batch sends no WAL put");
 
     let next_at_ms = 1_000 + STOP_MS;
     let clock = crate::time::OperationClock::start(next_at_ms, timer.clone());

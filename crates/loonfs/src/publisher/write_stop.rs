@@ -11,9 +11,8 @@ use tokio::sync::watch;
 impl NamespacePublisher {
     /// Keeps the commits that the engine refused at the write stop at the
     /// front of the queue, as a returned batch (see [`queue_returned`]), and
-    /// waits until a fold of this session publishes,
-    /// the fold task exits, or the oldest of the commits reaches the
-    /// write-stop wait.
+    /// waits until a fold of this session publishes, the fold task exits, or
+    /// the oldest of the commits reaches the write-stop wait.
     ///
     /// A fold that fails, or finds its tail already folded, publishes
     /// nothing, so the fold task's exit also ends the wait. The worker then

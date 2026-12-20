@@ -450,9 +450,10 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// does every candidate whose result depends on the batch when an
     /// accepted candidate's content evidence expires before the put, and the
     /// batch then sends no put. A candidate left out of a batch whose put
-    /// fails or that stops at the publication budget gets that batch's error
-    /// instead (see the order of precedence in `docs/specs/format.md`,
-    /// "Publication and group commit"). The caller sends the candidates that
+    /// fails, that stops at the publication budget, or that sends no put and
+    /// finds its view replaced gets that batch's error instead (see the order
+    /// of precedence in `docs/specs/format.md`, "Publication and group
+    /// commit"). The caller sends the candidates that
     /// fail with `LeftForNextBatch` again, in their order, in a later batch
     /// that the first of them leads.
     ///

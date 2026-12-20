@@ -479,9 +479,8 @@ impl NamespacePublisher {
     ///
     /// A candidate that the engine refused at the write stop or left out of
     /// its batch goes back to the queue (see `attempt_step`). A wait at the
-    /// write stop can end with no new
-    /// manifest, when the session's fold fails, so the candidate keeps its
-    /// loaded rows.
+    /// write stop can end with no new manifest, when the session's fold
+    /// fails, so the candidate keeps its loaded rows.
     async fn publish_attempts(&self, candidates: Vec<CommitCandidate>) -> (Vec<TakenOutcome>, u64) {
         if self.context.writer.upgrade().is_none() {
             let error = Error::from(CoreError::ShuttingDown);
