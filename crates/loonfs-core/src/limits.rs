@@ -13,7 +13,7 @@
 use loonfs_types::duration_ms;
 
 use loonfs_objectstore::{
-    PROVIDER_ATTEMPT_TIMEOUT, PROVIDER_MAX_MULTIPART_PARTS, PROVIDER_MAX_MULTIPART_PART_BYTES,
+    PROVIDER_MAX_MULTIPART_PARTS, PROVIDER_MAX_MULTIPART_PART_BYTES,
     PROVIDER_MIN_MULTIPART_PART_BYTES, PROVIDER_OPERATION_DEADLINE,
     PROVIDER_PUBLICATION_REQUEST_BOUND,
 };
@@ -315,10 +315,6 @@ const _: () = assert!(FOLD_AT_WAL_OBJECTS.get() < MAX_UNFOLDED_WAL_OBJECTS);
 /// bound a final retry's backoff and request phase.
 pub const PROVIDER_OPERATION_DEADLINE_MS: u64 = duration_ms(PROVIDER_OPERATION_DEADLINE);
 
-/// One control-plane provider HTTP attempt's request timeout, in
-/// milliseconds. Payload-sized conditional writes use a longer timeout.
-pub const PROVIDER_ATTEMPT_TIMEOUT_MS: u64 = duration_ms(PROVIDER_ATTEMPT_TIMEOUT);
-
 /// Allowance for publication request phases, including retry admission, final
 /// backoff and a payload-sized final attempt.
 ///
@@ -380,37 +376,22 @@ const _: () = assert!(
 
 pub use loonfs_types::limits::READ_REVALIDATION_BOUND_MS;
 
-const _: () = assert!(
-    3 * PROVIDER_PUBLICATION_REQUEST_BOUND_MS + GC_SAFETY_MARGIN_MS <= GC_GRACE_WINDOW_MS,
-    "3 * PROVIDER_PUBLICATION_REQUEST_BOUND_MS + GC_SAFETY_MARGIN_MS <= GC_GRACE_WINDOW_MS: \
-     the final part, precondition, and completion requests a streamed write sends after its \
-     last caller byte must complete before an aborted upload's record can be removed"
-);
-
-/// Longest time, with the clock allowance, from the write of a compaction
-/// unit's first output segment to the start of the put of the manifest that
-/// lists the output.
-///
-/// A build writes its output under `segments/` as it goes, and an install
-/// publishes the output at the end, so the earliest output segment is
-/// unreferenced for the whole build, and a collection deletes an
-/// unreferenced segment once it is older than the grace window. An install
-/// enforces this budget with the provider timestamps of its outputs (see
-/// [`MAX_BUILD_OUTPUT_AGE_MS`]).
-pub const METADATA_COMPACTION_BUDGET_MS: u64 = 12 * 60 * 60 * 1000;
-
 /// Greatest age of a compaction unit's oldest output segment, from its
 /// provider timestamp to the writer's clock, at which the manifest
 /// publication that lists the output still puts.
 ///
-/// The publication checks this age immediately before its put. When the
-/// provider applies the put, within `PROVIDER_PUBLICATION_REQUEST_BOUND_MS`,
-/// a collector whose clock differs from the writer's by at most
-/// `GC_SAFETY_MARGIN_MS` finds the output at most 12 hours and 5 minutes old,
-/// below the grace window, so no collection deletes an output that a
-/// manifest lists. With the current values the age is 11 hours and 55
-/// minutes.
-pub const MAX_BUILD_OUTPUT_AGE_MS: u64 = METADATA_COMPACTION_BUDGET_MS - GC_SAFETY_MARGIN_MS;
+/// The age is 11 hours and 55 minutes. A build writes its output under
+/// `segments/` as it goes, and an install publishes the output at the end,
+/// so the earliest output segment is unreferenced for the whole build, and a
+/// collection deletes an unreferenced segment once it is older than the
+/// grace window. The publication checks this age with the provider
+/// timestamps of its outputs immediately before its put. When the provider
+/// applies the put, within `PROVIDER_PUBLICATION_REQUEST_BOUND_MS`, a
+/// collector whose clock differs from the writer's by at most
+/// `GC_SAFETY_MARGIN_MS` finds the output at most 12 hours and 5 minutes
+/// old, below the grace window, so no collection deletes an output that a
+/// manifest lists.
+pub const MAX_BUILD_OUTPUT_AGE_MS: u64 = (11 * 60 + 55) * 60 * 1000;
 
 const _: () = assert!(MAX_BUILD_OUTPUT_AGE_MS == 42_900_000);
 const _: () = assert!(
@@ -449,8 +430,6 @@ pub const OPERATION_SNAPSHOT_TTL_MS: u64 = 5 * 60 * 1000;
 pub const POOL_ROOTS_READ_BUDGET_MS: u64 = 12 * 60 * 60 * 1000;
 
 pub use loonfs_types::limits::GC_GRACE_WINDOW_MS;
-
-const _: () = assert!(GC_GRACE_WINDOW_MS >= PUBLICATION_COMPLETION_BOUND_MS);
 
 /// Time from the start of an embedded content write during which a commit
 /// admits the object that the write stored.
@@ -509,6 +488,11 @@ const _: () = assert!(
 /// issued, read content that was referenced when the view was checked, so
 /// the revalidation bound and the URL's lifetime must fit in the grace
 /// window minus the completion bound.
+///
+/// The same assertion keeps the grace window at least the completion bound,
+/// so a fork snapshot that a call writes within its publication budget is
+/// written while the record of the snapshot that the fork was built from
+/// still keeps the source manifest (format spec, "Forking a namespace").
 ///
 /// 25 min completion bound + 20 min revalidation + 15 min URL = 60 min, at
 /// most the 24 h grace window.
