@@ -3165,6 +3165,31 @@ async fn a_merge_below_either_floor_returns_below_retention_floor() {
     );
 }
 
+/// Checks that a plan whose context of `main` reads below `main`'s head is
+/// refused with `invalid_request`, because the plan's preconditions and its
+/// loaded rows are of the head.
+#[tokio::test]
+async fn a_plan_below_mains_head_is_refused() {
+    let family = Family::new().await;
+    let head = read_context(&family.store, &family.main).await;
+    let below = head
+        .at_seq(CommitSeq(head.visible_seq().0 - 1))
+        .expect("below the head");
+    let error = family
+        .engine(&family.main, None)
+        .plan_merge(
+            &below,
+            &family.engine(&family.fork, None),
+            &family.fork().snapshot_read_context().await.expect("fork"),
+            &family.request("below", None),
+            family.writer.now_ms,
+            family.allowance.clone(),
+        )
+        .await
+        .expect_err("below the head");
+    assert_matches!(error, CoreError::InvalidMerge { param: "context", .. });
+}
+
 /// Checks that a namespace that isn't a fork of `main` can't be merged into
 /// it, and that the request fails before anything is read from the fork.
 #[tokio::test]

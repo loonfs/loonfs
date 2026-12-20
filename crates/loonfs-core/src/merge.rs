@@ -334,8 +334,10 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// merge's content expire `OPERATION_SNAPSHOT_TTL_MS` after
     /// `prepared_at_ms`.
     ///
-    /// `fork_context` is a read of the fork through a snapshot of its
-    /// manifest, so it has no WAL tail, and the range ends at the head of
+    /// `context` reads this namespace at its head, and a context that reads
+    /// below the head returns `invalid_request` before the plan reads
+    /// anything. `fork_context` is a read of the fork through a snapshot of
+    /// its manifest, so it has no WAL tail, and the range ends at the head of
     /// that manifest unless the request sets an earlier `through_seq`. Any
     /// other `fork_context` panics, because it would give the commit layouts
     /// that no snapshot roots. Before
@@ -370,6 +372,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         allowance: MergeAllowance,
     ) -> Result<MergePlan> {
         assert_fork_read_at_a_snapshot(fork_context);
+        ensure_read_at_head(context)?;
         let main = self.namespace.load_metadata_view(context).await?;
         let fork_view = fork.namespace.load_metadata_view(fork_context).await?;
         let range = range_start(&main, &fork_view, request, &main.head().namespace_id).await?;
@@ -653,6 +656,25 @@ pub(crate) async fn ensure_ranges_continue<S: ObjectStore + ?Sized>(
 /// from the fork's WAL tail has no such root, so a plan from a context with
 /// a tail, or from a context of the fork's current manifest, is a bug in the
 /// caller.
+/// Returns `invalid_request` for a context of the namespace that a merge or
+/// a rebase's replay commit goes into that reads below the namespace's
+/// head. The plan's preconditions and its loaded rows are of the head, and
+/// no caller plans against an earlier state.
+pub(crate) fn ensure_read_at_head(context: &RuntimeReadContext) -> Result<()> {
+    let head_seq = context.read_basis().head.seq;
+    if context.visible_seq() == head_seq {
+        return Ok(());
+    }
+    Err(CoreError::InvalidMerge {
+        param: "context",
+        message: format!(
+            "a merge plans against the head of the namespace that it goes into, at {head_seq}, \
+             not at {}",
+            context.visible_seq()
+        ),
+    })
+}
+
 pub(crate) fn assert_fork_read_at_a_snapshot(fork_context: &RuntimeReadContext) {
     assert!(
         fork_context.reads_a_snapshot(),
