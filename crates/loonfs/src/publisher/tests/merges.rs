@@ -1,14 +1,16 @@
 //! Merges in the publisher's queue: a merge's admission, merges that share
-//! the merge allowance, and a merge's publication in a WAL object of its own.
+//! the merge allowance, and merges that share a batch with other merges.
 
 use super::*;
 use loonfs_test_support::stores::RecordedOperation;
 use loonfs_types::format::wal::MergeRecord;
 use loonfs_types::{
-    InodeId, MergeConflict, MergeConflictVersion, MergeTargetConflict, NamespaceId,
+    CommitPrecondition, InodeId, MergeConflict, MergeConflictVersion, MergeTargetConflict,
+    NamespaceId,
 };
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use tempfile::TempDir;
 
 /// A merge under `commit_id` of the fork's commits above 3, through 7, which
 /// creates `/{name}` under an inode ID from the fork.
@@ -32,10 +34,30 @@ fn merge_reporting(
     through_seq: u64,
     conflicts: &[MergeConflict],
 ) -> CommitCandidate {
+    fork_merge(
+        "fork",
+        create_directory_request(commit_id, name),
+        after_seq,
+        through_seq,
+        conflicts,
+    )
+}
+
+/// A merge of the fork `fork`'s commits above `after_seq`, through
+/// `through_seq`, from a fork made at 3, which makes `request`'s change and
+/// creates its inode under an ID that the fork's commit after `after_seq`
+/// made, and whose merge record stores `conflicts`.
+fn fork_merge(
+    fork: &str,
+    request: CommitIntent,
+    after_seq: u64,
+    through_seq: u64,
+    conflicts: &[MergeConflict],
+) -> CommitCandidate {
     loonfs_core::test_support::merge_candidate(
-        CommitCandidate::new(create_directory_request(commit_id, name)),
+        CommitCandidate::new(request),
         MergeRecord {
-            source_namespace_id: NamespaceId::parse("fork").expect("namespace"),
+            source_namespace_id: NamespaceId::parse(fork).expect("namespace"),
             source_after_seq: CommitSeq(after_seq),
             source_through_seq: CommitSeq(through_seq),
             covered_ranges: Vec::new(),
@@ -62,17 +84,21 @@ async fn submit_merge(
         .into_commit())
 }
 
-/// Checks that a merge opens a batch of its own, that nothing joins it, and
-/// that its WAL object contains the merge alone.
-#[tokio::test]
-async fn a_merge_is_published_alone_in_its_wal_object() {
+/// Returns a publisher of a new namespace on a store that records its WAL
+/// puts, after one commit at sequence 1, with the recording cleared.
+async fn recorded_publisher() -> (
+    TempDir,
+    Arc<RecordingStore<LocalFsStore>>,
+    TestSession,
+    NamespacePublisher,
+) {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("main").expect("namespace");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(temp_dir.path()).expect("store"),
         KeyPredicate::prefix(wal_prefix(&namespace_id)),
     ));
-    let (_session, publisher) =
+    let (session, publisher) =
         session_publisher(store.clone(), &namespace_id, TestCore::unpaced()).await;
     recv_commit(
         admit_commit(
@@ -84,42 +110,43 @@ async fn a_merge_is_published_alone_in_its_wal_object() {
     )
     .await;
     store.reset();
+    (temp_dir, store, session, publisher)
+}
 
-    let mut responses = Vec::new();
-    for candidate in [
-        CommitCandidate::new(create_directory_request("before-1", "before-1")),
-        CommitCandidate::new(create_directory_request("before-2", "before-2")),
-        merge("merge", "merged"),
-        CommitCandidate::new(create_directory_request("after-1", "after-1")),
-        CommitCandidate::new(create_directory_request("after-2", "after-2")),
-    ] {
-        let admitted = if candidate.is_merge() {
-            try_admit_merge(&publisher, candidate)
+/// A merge under `commit_id` of the fork `fork`'s commits above 3, through 7,
+/// which creates `/{name}`.
+fn merge_of(fork: &str, commit_id: &str, name: &str) -> CommitCandidate {
+    fork_merge(fork, create_directory_request(commit_id, name), 3, 7, &[])
+}
+
+/// Admits each of `candidates` in order, a merge as a merge route does and
+/// any other commit as a write does, and returns their result receivers.
+fn admit_all<const N: usize>(
+    publisher: &NamespacePublisher,
+    candidates: [CommitCandidate; N],
+) -> [oneshot::Receiver<crate::Result<RecordedCommit>>; N] {
+    let namespace_id = publisher.namespace_id.clone();
+    candidates.map(|candidate| {
+        if candidate.is_merge() {
+            try_admit_merge(publisher, candidate)
         } else {
-            try_admit_candidate(&publisher, &namespace_id, candidate)
-        };
-        responses.push(admitted.expect("admit"));
-    }
-    let batches = publisher_state(&publisher)
-        .queue
-        .iter()
-        .map(|batch| batch.candidates.len())
-        .collect::<Vec<_>>();
-    assert_eq!(batches, [2, 1, 2]);
+            try_admit_candidate(publisher, &namespace_id, candidate)
+        }
+        .expect("admit")
+    })
+}
 
-    let mut seqs = Vec::new();
-    for response in responses {
-        seqs.push(
-            response
-                .await
-                .expect("result")
-                .expect("commit")
-                .commit()
-                .committed_seq
-                .0,
-        );
-    }
-    assert_eq!(seqs, [2, 3, 4, 5, 6]);
+/// Receives the error of a request that failed.
+async fn recv_error(receiver: oneshot::Receiver<crate::Result<RecordedCommit>>) -> Error {
+    receiver
+        .await
+        .expect("result")
+        .expect_err("the request fails")
+}
+
+/// Returns the records of each WAL object that `store` recorded a put of, as
+/// the committed sequence and whether the record is a merge's.
+async fn wal_objects(store: &RecordingStore<LocalFsStore>) -> Vec<Vec<(u64, bool)>> {
     let mut objects = Vec::new();
     for operation in store.snapshot() {
         if let RecordedOperation::Put { key, .. } = operation {
@@ -132,17 +159,162 @@ async fn a_merge_is_published_alone_in_its_wal_object() {
                     .records()
                     .iter()
                     .map(|record| (record.committed_seq.0, record.merge.is_some()))
-                    .collect::<Vec<_>>(),
+                    .collect(),
             );
         }
     }
-    assert_eq!(
-        objects,
+    objects
+}
+
+/// Checks that a merge doesn't join a batch of ordinary commits, that an
+/// ordinary commit doesn't join a batch of merges, and that merges queued
+/// together share one WAL object, in which each request gets its own merge's
+/// commit.
+#[tokio::test]
+async fn a_merge_shares_a_wal_object_only_with_other_merges() {
+    let (_temp_dir, store, _session, publisher) = recorded_publisher().await;
+    let [before, first, second, after] = admit_all(
+        &publisher,
         [
-            vec![(2, false), (3, false)],
-            vec![(4, true)],
-            vec![(5, false), (6, false)]
+            CommitCandidate::new(create_directory_request("before", "before")),
+            merge_of("fork", "merge-a", "a"),
+            merge_of("other-fork", "merge-b", "b"),
+            CommitCandidate::new(create_directory_request("after", "after")),
+        ],
+    );
+    assert_eq!(queued_batch_sizes(&publisher), [1, 2, 1]);
+    assert_eq!(recv_commit(before, "before").await.committed_seq.0, 2);
+    for (receiver, seq, fork) in [(first, 3, "fork"), (second, 4, "other-fork")] {
+        let commit = recv_commit(receiver, fork).await;
+        assert_eq!(commit.committed_seq.0, seq);
+        assert_eq!(
+            commit
+                .merge
+                .expect("a merge commit")
+                .source_namespace_id
+                .as_str(),
+            fork
+        );
+    }
+    assert_eq!(recv_commit(after, "after").await.committed_seq.0, 5);
+    assert_eq!(
+        wal_objects(&store).await,
+        [
+            vec![(2, false)],
+            vec![(3, true), (4, true)],
+            vec![(5, false)]
         ]
+    );
+    publisher.wait_for_worker().await;
+}
+
+/// Checks that of two merges under different commit IDs whose ranges start
+/// at the same place, queued together, the first commits and the writer
+/// refuses the second with `merge_range_conflict`, because the second is
+/// checked against the first's merge index row in the same batch.
+#[tokio::test]
+async fn a_second_merge_of_a_range_in_the_same_batch_is_a_range_conflict() {
+    let (_temp_dir, store, _session, publisher) = recorded_publisher().await;
+    let [first, second] = admit_all(&publisher, [merge("merge-a", "a"), merge("merge-b", "b")]);
+    assert_eq!(queued_batch_sizes(&publisher), [2]);
+    assert!(recv_commit(first, "merge-a").await.merge.is_some());
+    assert_eq!(
+        recv_error(second).await.code(),
+        ErrorCode::MergeRangeConflict
+    );
+    assert_eq!(wal_objects(&store).await, [vec![(2, true)]]);
+    publisher.wait_for_worker().await;
+}
+
+/// Checks that a merge that fails a check in a batch of merges gets its own
+/// error, and that the merges before and after it in the batch commit.
+#[tokio::test]
+async fn a_merge_that_fails_in_a_shared_batch_settles_only_its_own_result() {
+    let (_temp_dir, store, _session, publisher) = recorded_publisher().await;
+    let [before, failed, after] = admit_all(
+        &publisher,
+        [
+            merge_of("fork", "merge-a", "taken"),
+            merge_of("other-fork", "merge-b", "taken"),
+            merge_of("third-fork", "merge-c", "c"),
+        ],
+    );
+    assert_eq!(recv_commit(before, "merge-a").await.committed_seq.0, 2);
+    assert_eq!(recv_error(failed).await.code(), ErrorCode::PathConflict);
+    assert_eq!(recv_commit(after, "merge-c").await.committed_seq.0, 3);
+    assert_eq!(wal_objects(&store).await, [vec![(2, true), (3, true)]]);
+    publisher.wait_for_worker().await;
+}
+
+/// Checks that a merge joins a batch of merges only while the batch's bound
+/// and the merge's stay within one WAL object, as any other commit does, and
+/// opens the next batch when they don't.
+#[tokio::test]
+async fn a_merge_whose_bound_doesnt_fit_the_tail_batch_opens_the_next_batch() {
+    for extra_bytes in [0, 1] {
+        let (_temp_dir, store, _session, publisher) = recorded_publisher().await;
+        let second = merge_of("other-fork", "merge-b", "b");
+        let mut first = PreparedCandidate::new(merge("merge-a", "a"));
+        first.wal_record_bytes_upper_bound = MAX_WAL_OBJECT_BYTES
+            - WAL_OBJECT_OVERHEAD_BYTES
+            - PreparedCandidate::new(second.clone()).wal_record_bytes_upper_bound
+            + extra_bytes;
+        // The first merge is admitted without the allowance's check of its
+        // bound, which a bound this large wouldn't pass.
+        let reservation = publisher.reserve_merge().expect("reserve");
+        let (sender, first_result) = oneshot::channel();
+        publisher
+            .admit(
+                first,
+                AdmittedWaiter::new(sender, &reservation.permit),
+                publisher.context.runtime_core.timer().monotonic_now_ms(),
+            )
+            .expect("admit");
+        let responses = [
+            first_result,
+            try_admit_merge(&publisher, second).expect("admit"),
+        ];
+        let expected_batches = if extra_bytes == 0 {
+            vec![2]
+        } else {
+            vec![1, 1]
+        };
+        assert_eq!(queued_batch_sizes(&publisher), expected_batches);
+        for response in responses {
+            recv_commit(response, "bounded").await;
+        }
+        assert_eq!(wal_objects(&store).await.len(), expected_batches.len());
+        publisher.wait_for_worker().await;
+    }
+}
+
+/// Checks that a merge that expects the namespace's head fails with
+/// `stale_head`, an error after which a merge route plans the merge again,
+/// when another merge ahead of it in its batch is accepted, and that the
+/// merge submitted again with the new head commits.
+#[tokio::test]
+async fn a_merge_behind_an_accepted_merge_fails_its_head_check_and_commits_when_resubmitted() {
+    let (_temp_dir, store, _session, publisher) = recorded_publisher().await;
+    let expecting_head = |head_seq: u64| {
+        let mut request = create_directory_request("merge-b", "b");
+        request.preconditions = vec![CommitPrecondition::NamespaceHead {
+            expected_head_seq: CommitSeq(head_seq),
+        }];
+        fork_merge("other-fork", request, 3, 7, &[])
+    };
+    let [first, stale] = admit_all(&publisher, [merge("merge-a", "a"), expecting_head(1)]);
+    assert_eq!(queued_batch_sizes(&publisher), [2]);
+    assert_eq!(recv_commit(first, "merge-a").await.committed_seq.0, 2);
+    let error = recv_error(stale).await;
+    assert_eq!(error.code(), ErrorCode::StaleHead);
+    assert_matches!(&error, Error::Core(error) if error.is_stale_plan());
+    let commit = submit_merge(&publisher, expecting_head(2))
+        .await
+        .expect("the merge submitted again commits");
+    assert_eq!(commit.committed_seq.0, 3);
+    assert_eq!(
+        wal_objects(&store).await,
+        [vec![(2, true)], vec![(3, true)]]
     );
     publisher.wait_for_worker().await;
 }

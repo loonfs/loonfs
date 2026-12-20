@@ -24,7 +24,8 @@ pub(super) struct OpenBatch {
 }
 
 impl OpenBatch {
-    /// Returns whether the batch is a merge's, which no other commit joins.
+    /// Returns whether the batch's commits are merges. A batch contains
+    /// merges only or no merge.
     fn is_merge(&self) -> bool {
         self.candidates
             .iter()
@@ -262,13 +263,13 @@ impl NamespacePublisher {
         match state.queue.back_mut() {
             // Coalesce with the tail batch while its bound stays under the
             // WAL object limit. A full batch opens a batch behind it. A merge
-            // opens a batch of its own, and nothing joins a merge's batch. A
-            // request whose commit ID is in the tail batch opens a batch
-            // behind it, so the earlier request's batch has ended before this
-            // one is planned.
+            // joins only a batch of merges, and any other commit only a batch
+            // without merges (see the engine's batch assert for why). A
+            // request whose commit ID is in the tail batch opens a batch behind
+            // it, so the earlier request's batch has ended before this one is
+            // planned.
             Some(batch)
-                if !is_merge
-                    && !batch.is_merge()
+                if is_merge == batch.is_merge()
                     && !batch.has_commit_id(candidate.candidate.commit_id())
                     && batch
                         .wal_record_bytes_upper_bound
