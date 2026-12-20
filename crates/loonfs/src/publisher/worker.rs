@@ -233,12 +233,9 @@ impl NamespacePublisher {
             .await;
         let (returned, delivered_requests, delivered) =
             split_returned_commits(requests, outcomes, &queued);
-        let result = if returned.is_empty() {
-            batch_result_label(&delivered)
-        } else {
-            PublishOutcome::Error
-        };
-        publish_span.record("result", result.as_str());
+        // A commit that goes back to the queue has no result yet, so the
+        // label comes from the delivered results.
+        publish_span.record("result", batch_result_label(&delivered).as_str());
         publish_span.record("retry_count", retry_count);
         drop(publish_span);
         self.deliver_batch_results(delivered_requests, delivered, selected_at);
