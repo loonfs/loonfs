@@ -3442,11 +3442,6 @@ async fn the_writer_plans_a_merge_from_the_rows_that_its_plan_kept() {
     );
 }
 
-/// The peak factor of the allowance in the tests of a merge's rows, large
-/// enough that a merge's estimate is its planned bytes' and not its working
-/// memory.
-const ROWS_PEAK_PER_PLANNED_BYTE: usize = 1_000;
-
 /// Checks that a merge whose allowance has room for its estimate and not
 /// for its rows commits without rows, and commits the same change as with
 /// them. The allowance is one byte below the largest growth of the merge's
@@ -3456,7 +3451,7 @@ const ROWS_PEAK_PER_PLANNED_BYTE: usize = 1_000;
 async fn a_merge_without_room_for_its_rows_commits_without_them() {
     let mut family = changed_family().await;
     let recorded = Arc::new(RecordedReservation::default());
-    family.allowance = recorded.allowance(ROWS_PEAK_PER_PLANNED_BYTE);
+    family.allowance = recorded.allowance(PEAK_PER_PLANNED_BYTE);
     family.plan(None).await.expect("plan");
     let largest = *recorded
         .0
@@ -3467,7 +3462,7 @@ async fn a_merge_without_room_for_its_rows_commits_without_them() {
         .expect("a growth");
     family.allowance = MergeAllowance::unshared(
         std::num::NonZeroUsize::new(largest - 1).expect("nonzero"),
-        ROWS_PEAK_PER_PLANNED_BYTE,
+        PEAK_PER_PLANNED_BYTE,
     );
     let candidate = family
         .plan(None)
@@ -3500,7 +3495,7 @@ async fn a_merge_without_room_for_its_rows_commits_without_them() {
 async fn a_merges_reservation_covers_its_estimate_and_its_rows() {
     let mut family = changed_family().await;
     let recorded = Arc::new(RecordedReservation::default());
-    family.allowance = recorded.allowance(ROWS_PEAK_PER_PLANNED_BYTE);
+    family.allowance = recorded.allowance(PEAK_PER_PLANNED_BYTE);
     let candidate = family
         .plan(None)
         .await
