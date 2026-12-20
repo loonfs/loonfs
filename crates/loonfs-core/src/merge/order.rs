@@ -84,12 +84,15 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 None => {}
             }
         }
-        let view = self.target.view();
+        // The classification's walks read these bindings through the
+        // target's session, which keeps them, so the edges come from there.
+        let session = self.target.session();
         let mut edges = HashMap::new();
         for start in starts {
             let mut inode_id = start;
             while !edges.contains_key(&inode_id) {
-                let Some(binding) = view.current_parent_binding_for_child(inode_id).await? else {
+                let Some(binding) = session.current_parent_binding_for_child(inode_id).await?
+                else {
                     break;
                 };
                 let Some(display_name) = binding.display_name() else {
@@ -591,5 +594,116 @@ impl<'p, 'v, S: ObjectStore + ?Sized> Order<'p, 'v, S> {
             .into_iter()
             .rev()
             .fold(AbsolutePath::root(), |path, name| path.join(name)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::classify::Classifier;
+    use super::super::memory::PlanningMemory;
+    use super::super::operations::{BindingChange, InodePlan};
+    use super::super::state::StateReader;
+    use super::super::MergeAllowance;
+    use crate::authorize::Authorizer;
+    use crate::test_support::{namespace_store_with_segment_cache, writer_at, NamespaceFixture};
+    use loonfs_objectstore::local_fs_store::LocalFsStore;
+    use loonfs_test_support::stores::RecordingStore;
+    use loonfs_types::format::wal::MergeRecord;
+    use loonfs_types::{CommitSeq, FilesystemEvent, InodeKind, NamespaceId};
+    use std::collections::{HashMap, HashSet};
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    /// The edges that `order` reads are the target's parent bindings that
+    /// the classification's walk of each inode read through the target's
+    /// session, so `order` reads them from the session and sends no segment
+    /// read. Here the target's view has an empty block memo and an empty
+    /// block cache after the classification, as in the plan of a merge whose
+    /// blocks no longer fit the cache, so a lookup through the view would
+    /// send a GET.
+    #[tokio::test]
+    async fn order_reads_the_edges_that_the_classification_walked_from_the_session() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store =
+            RecordingStore::metadata_segments(LocalFsStore::new(directory.path()).expect("store"));
+        let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+        let fixture = NamespaceFixture::new(&store, &namespace_id, &writer_at("writer", 1));
+        fixture.create().await.expect("bootstrap");
+        let commit = fixture
+            .write_file_bytes("/p/q/f.txt", b"f", None)
+            .await
+            .expect("write file");
+        let file = commit
+            .events
+            .iter()
+            .find_map(|event| match event {
+                FilesystemEvent::FileCreated { inode_id, .. } => Some(*inode_id),
+                _ => None,
+            })
+            .expect("the file's inode");
+        fixture.folded_manifest().await.expect("fold the tail");
+        let classified = namespace_store_with_segment_cache(&store, &namespace_id);
+        let classified = classified
+            .load_current_metadata_view()
+            .await
+            .expect("load metadata view");
+        let evicted = namespace_store_with_segment_cache(&store, &namespace_id);
+        let evicted = evicted
+            .load_current_metadata_view()
+            .await
+            .expect("load metadata view");
+        let memory = PlanningMemory::new(MergeAllowance::unshared(NonZeroUsize::MAX, 5));
+        let mut target = StateReader::new(classified.metadata_view(), &memory);
+        let state = target.state(file).await.expect("state").expect("a file");
+        let record = MergeRecord {
+            source_namespace_id: namespace_id.clone(),
+            source_after_seq: CommitSeq(0),
+            source_through_seq: CommitSeq(0),
+            covered_ranges: Vec::new(),
+            conflict_report: Vec::new(),
+        };
+        let reader = || StateReader::new(classified.metadata_view(), &memory);
+        let mut classifier = Classifier {
+            main: &classified,
+            target: target.with_view(evicted.metadata_view()),
+            base: reader(),
+            source: reader(),
+            before: reader(),
+            fork_authorizer: Authorizer::Service,
+            fork_head: reader(),
+            record: &record,
+            fork_point_seq: CommitSeq(0),
+            memory: Arc::clone(&memory),
+            own_seqs: HashMap::new(),
+            plans: vec![InodePlan {
+                inode_id: file,
+                kind: InodeKind::File,
+                binding: Some(BindingChange::Delete {
+                    expected_binding_version: crate::binding_version::encode(
+                        state.edge().expect("a binding").binding,
+                        &namespace_id,
+                    ),
+                    expected_revision_no: None,
+                }),
+                updates: Vec::new(),
+                hidden: false,
+            }],
+            planned_bytes: 0,
+            layout_bytes: 0,
+            unsized_layouts: Vec::new(),
+            subtree_checks: Vec::new(),
+            conflicted: HashSet::new(),
+            skipped: HashMap::new(),
+            first_conflict: None,
+            replay: None,
+        };
+
+        store.reset();
+        let edges = classifier.edges().await.expect("edges");
+        let reads = store.take_get_keys();
+        assert!(reads.is_empty(), "{reads:?}");
+        // The file, `/p/q`, and `/p`.
+        assert_eq!(edges.len(), 3, "{edges:?}");
+        assert!(edges.contains_key(&file));
     }
 }

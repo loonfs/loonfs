@@ -173,6 +173,14 @@ impl<'a, 'store, S: ObjectStore + ?Sized> StateReader<'a, 'store, S> {
         self.view
     }
 
+    /// Returns this reader with its session as it is, reading through
+    /// `view` the lookups that don't go through the session, so a test can
+    /// give those lookups a view with an empty block memo.
+    #[cfg(test)]
+    pub(super) fn with_view(self, view: MetadataView<'a, 'store, S>) -> Self {
+        Self { view, ..self }
+    }
+
     pub(super) fn session(&mut self) -> &mut MetadataViewSession<'a, 'store, S> {
         &mut self.session
     }
