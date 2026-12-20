@@ -87,6 +87,65 @@ pub const MAX_SCAN_REFILL_BYTES: u64 = 1024 * 1024;
 /// ([`MAX_BLOCK_MEMO_BYTES`]).
 pub const MAX_SCAN_DECODED_BYTES: usize = 2 * 1024 * 1024;
 
+/// Most stored bytes between two data blocks that a load of the blocks of
+/// many keys fetches in one ranged GET.
+///
+/// The load sorts the blocks it fetches from a segment by offset, and joins
+/// two blocks into one GET when the blocks between them take at most this
+/// many stored bytes, up to [`MAX_SCAN_REFILL_BYTES`] for the GET. The bytes
+/// between the two blocks are fetched and dropped. On S3, a ranged GET of a
+/// segment's data blocks took 26 to 30 ms for any size up to that 1 MiB, so
+/// fetching up to 256 KiB more costs less than a second request.
+pub const MAX_JOINED_READ_GAP_BYTES: u64 = 256 * 1024;
+
+/// Most decoded bytes of data blocks that one load of the blocks of many
+/// inodes' rows chooses, across its views and families, with a block cache
+/// that keeps at least eight times as much in memory.
+///
+/// A merge loads the blocks of its next inodes' rows in every view that it
+/// reads before it looks the rows up, and it reads the rows of the inodes
+/// that the load covered before it loads the next ones. The load's limit is
+/// the smaller of this and an eighth of what the block cache keeps in
+/// memory, so 32 MiB of the default 256 MiB cache, and zero for a cache that
+/// keeps nothing. The limit is on the blocks that a load chooses, not on
+/// what enters the cache. The chosen blocks have to stay a small part of the
+/// cache, or the cache evicts the first blocks of a load before the lookups
+/// read them, and the lookups fetch them again.
+///
+/// A merge's loads can put more than this limit into the cache, for four
+/// reasons. After the load of a step of inodes, the merge loads their
+/// ancestors' rows one level at a time, each level in loads with a limit of
+/// their own, and it reads the step's states only after the last level, so
+/// a step and its ancestors can take several limits. A load checks the limit after each step of
+/// inodes, so it can pass the limit by one step's blocks (see
+/// `INODES_PER_LOAD_STEP` in the metadata view). It counts each block's
+/// decoded bytes as the segment's index gives them, which is less than the
+/// cache charges for the decoded block. And it doesn't count the blocks
+/// that fetching filters and indexes puts into the cache: the filter or
+/// index load fetches a segment small enough to be fetched whole in one GET,
+/// and inserts the blocks that a whole-segment read caches, even when the
+/// segment's filter admits none of the keys. The merge
+/// allowance doesn't count the loaded blocks either, because they're in the
+/// block cache, under the cache's own budget.
+pub const MAX_KEY_LOAD_DECODED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Most inodes that one load of the blocks of many inodes' rows covers.
+///
+/// A merge walk reads the states of the inodes that a load covered, and
+/// checks its memory as it reads them, before it loads the next ones. A
+/// load of inodes that choose few or no blocks, such as inodes whose rows
+/// are all in the WAL tail, never reaches
+/// [`MAX_KEY_LOAD_DECODED_BYTES`], so without this count one load, and the
+/// ancestor lookups that follow it, would run over every inode of the walk
+/// before its first memory check. The count bounds how far the loads run
+/// ahead of those checks, and 16,384 keeps a dense merge of 100,000 inodes
+/// to a handful of loads.
+///
+/// It also bounds the ancestors whose parents one step's ancestor pass looks
+/// up, across its levels and views. The pass then stops, and the walk's own
+/// lookups fetch the rows of the ancestors that it didn't reach.
+pub const MAX_INODES_PER_LOAD: usize = 16_384;
+
 /// Most decoded bytes that one operation's block memo keeps: the index,
 /// filter, and lookup blocks that the operation has read.
 ///

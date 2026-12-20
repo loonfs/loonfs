@@ -30,9 +30,11 @@
 pub(crate) mod block_memo;
 pub(crate) mod build;
 pub(crate) mod cache;
+pub(crate) mod cache_only;
 pub(crate) mod data_block_load;
 pub(crate) mod index_block_load;
 pub(crate) mod keeper;
+pub(crate) mod key_block_load;
 pub(crate) mod row;
 pub(crate) mod runs;
 pub(crate) mod scan;
@@ -50,5 +52,7 @@ pub use self::segment_block_cache::{
     LoadedSegmentBlock, MemorySegmentBlocks, SegmentBlockCache, SegmentBlockLoad,
 };
 
+pub(crate) use self::cache_only::CacheOnlyStore;
 pub(crate) use self::keeper::{KeptBy, SegmentKeeper};
+pub(crate) use self::key_block_load::{KeyBlockLoad, LookupKey, RunsRead};
 pub(crate) use self::scan::{BlocksPerRefill, PageBounds, VerifiedMetadataSegments};

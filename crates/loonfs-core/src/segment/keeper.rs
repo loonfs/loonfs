@@ -26,6 +26,16 @@ use loonfs_types::{ManifestNo, SnapshotId};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
+/// The checks of a keeper that checks nothing (see [`SegmentKeeper::unchecked`]).
+struct Unchecked;
+
+#[async_trait::async_trait]
+impl KeeperChecks for Unchecked {
+    async fn check_kept(&self, _manifest_no: ManifestNo, _kept_by: &KeptBy) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// What keeps the segments of a manifest in the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KeptBy {
@@ -82,6 +92,13 @@ impl<'a> SegmentKeeper<'a> {
             kept_by,
             checked: Arc::new(OnceCell::new()),
         }
+    }
+
+    /// Returns a keeper that never checks the store, so a missing segment
+    /// stays its load's own error, for segments that read only the block
+    /// cache (see [`VerifiedMetadataSegments::cache_only`](super::VerifiedMetadataSegments::cache_only)).
+    pub(crate) fn unchecked() -> SegmentKeeper<'static> {
+        SegmentKeeper::new(Unchecked, KeptBy::Current)
     }
 
     /// Returns `error`, the error of a load of manifest `manifest_no`'s
