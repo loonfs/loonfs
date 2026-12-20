@@ -1394,7 +1394,7 @@ Pool collection compares a deleted namespace's retirement deadline against its o
 
 | Session and namespace | Action |
 | --- | --- |
-| Open session | Keep until expiry plus `T`, then write an aborted outcome record and clean up its content and provider transfer state. If another request ended the session first with an abort, clean up its content and provider transfer state right away, and keep its records until abort time plus `T`. If it ended with a completion, keep its records until the completed-content grace passes, whatever the namespace's status. |
+| Open session | Keep until expiry plus `T` (the same wait that applies to a user snapshot after its expiry, see [Snapshot cleanup](#117-snapshot-cleanup), and no safety rule depends on the wait), then write an aborted outcome record and clean up its content and provider transfer state. If another request ended the session first with an abort, clean up its content and provider transfer state right away, and keep its records until abort time plus `T`. If it ended with a completion, keep its records until the completed-content grace passes, whatever the namespace's status. |
 | Aborted session | Keep until abort time plus `T`, then run content and provider cleanup again and delete its records. |
 | Completed session in an active or initializing namespace | Keep until the completed-content grace passes, then delete its records. Content follows [Content roots](#119-content-roots). |
 | Session in a deleted namespace, before retirement deadline | Keep it and report the deadline. |

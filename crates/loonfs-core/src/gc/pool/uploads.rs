@@ -299,16 +299,24 @@ impl<S: ObjectStore> PoolStore<S> {
         }
     }
 
-    /// Aborts a session after its lease and grace period expire, then cleans up
+    /// Aborts a session once its expiry is the grace window old, then cleans up
     /// its unpublished content.
     ///
-    /// The outcome record is created with put-if-absent, so this abort can't
-    /// replace a completion that was recorded first. A completion that arrives
-    /// after the lease is refused, so the grace only covers a completing host
-    /// whose clock runs behind the collector's. When the session ended in an
-    /// abort, the collection deletes its content, because no commit can
-    /// reference it. If the other request also deletes the content, the
-    /// second delete finds nothing.
+    /// The collection waits the grace window after a session's expiry, as it
+    /// does after a user snapshot's expiry, and no safety rule depends on the
+    /// wait. The outcome record is created with put-if-absent, so this abort
+    /// can't replace a completion that was recorded first, and a completion
+    /// checks the session record after its own outcome put. An object written
+    /// after the abort is deleted by the aborted session's second cleanup, or
+    /// by pool collection's content sweep if it's written after that cleanup.
+    /// By the end of the wait, every host whose clock is within the clock
+    /// allowance has stopped staging, signing parts for, and completing the
+    /// session, and every part URL signed before the expiry has expired. The
+    /// cost of the wait is that an abandoned session's object, parts, and
+    /// records are kept a day longer. When the session ended in an abort, the
+    /// collection deletes its content, because no commit can reference it. If
+    /// the other request also deletes the content, the second delete finds
+    /// nothing.
     async fn abort_expired_session(
         &self,
         clock: &OperationClock,
