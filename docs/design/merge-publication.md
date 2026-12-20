@@ -231,7 +231,7 @@ The writer's position and every cached view in its process move to the merge's h
 
 ### Budgets and collection
 
-A namespace's [collection](../specs/glossary.md#collection) deletes an unlisted segment once it's 24 hours old (the [grace window](../specs/glossary.md#grace-window)). A compaction unit bounds this exposure with a 12-hour budget plus the completion bound. A merge's plan gets a budget too, checked before the manifest put, and it has to be shorter, because the fork's content has to stay rooted for the whole plan, and the pool's collection relies on this inequality ([Content roots](../specs/format.md#119-content-roots)):
+A namespace's [collection](../specs/glossary.md#collection) deletes an unlisted segment once it's 24 hours old (the [grace window](../specs/glossary.md#grace-window)). An install bounds a compaction unit's exposure by refusing its put when the unit's oldest output is more than 11 hours and 55 minutes old (`MAX_BUILD_OUTPUT_AGE_MS`), so a collector finds a listed output at most 12 hours and 5 minutes old. A merge's plan gets a budget too, checked before the manifest put, and it has to be shorter, because the fork's content has to stay rooted for the whole plan, and the pool's collection relies on this inequality ([Content roots](../specs/format.md#119-content-roots)):
 
 ```text
 POOL_ROOTS_READ_BUDGET_MS + GC_SAFETY_MARGIN_MS
@@ -239,7 +239,7 @@ POOL_ROOTS_READ_BUDGET_MS + GC_SAFETY_MARGIN_MS
     < GC_GRACE_WINDOW_MS
 ```
 
-With a plan budget `B` in place of the 5-minute snapshot lifetime, the left side is 12 hours + 5 minutes + `B` + 5 minutes, so the inequality is true while `B` is shorter than 11 hours and 50 minutes, and a compaction's 12 hours and 25 minutes doesn't fit. This design sets `B` to 6 hours (a choice, not a measurement).
+With a plan budget `B` in place of the 5-minute snapshot lifetime, the left side is 12 hours + 5 minutes + `B` + 5 minutes, so the inequality is true while `B` is shorter than 11 hours and 50 minutes, and a compaction's 11 hours and 55 minutes doesn't fit. This design sets `B` to 6 hours (a choice, not a measurement).
 
 ### The request
 
