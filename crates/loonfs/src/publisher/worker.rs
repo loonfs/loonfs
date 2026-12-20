@@ -159,8 +159,8 @@ impl NamespacePublisher {
         batch
     }
 
-    /// Puts `batch`, the commits that the worker took and that a full WAL
-    /// object left out, back at the front of the queue, so the worker takes
+    /// Puts `batch`, the commits that the worker took and that their batch
+    /// left out, back at the front of the queue, so the worker takes
     /// them as its next batch, ahead of every commit that arrived after them.
     fn queue_at_front(&self, batch: OpenBatch) {
         let change = {
@@ -193,9 +193,8 @@ impl NamespacePublisher {
 
     /// Publishes one batch and delivers each result, except to the commits
     /// that go back to the queue (see `attempt_steps`): the new commits that
-    /// the engine refused at the write stop, and the commits that the
-    /// batch's full WAL object left out, with the retryable commits behind
-    /// them.
+    /// the engine refused at the write stop, and the commits that the batch
+    /// left out, with the retryable commits behind them.
     ///
     /// Returns those commits in arrival order, to go back to the front of
     /// the queue.
@@ -426,8 +425,8 @@ impl NamespacePublisher {
             assert!(
                 !results
                     .iter()
-                    .any(|result| matches!(result, Err(Error::Core(CoreError::WalObjectFull)))),
-                "a commit that a full WAL object left out should go back to the queue"
+                    .any(|result| matches!(result, Err(Error::Core(CoreError::LeftForNextBatch)))),
+                "a commit that its batch left out should go back to the queue"
             );
             for (request, result) in requests.into_iter().zip(results) {
                 wait_traces.push((result_label(&result), self.elapsed_ms_since(selected_at)));
@@ -488,9 +487,8 @@ impl NamespacePublisher {
     /// `candidates`, and the number of retries.
     ///
     /// A candidate that the engine refused at the write stop or left out of
-    /// a full WAL object goes back to the queue, and so does a retryable
-    /// candidate behind one that a full WAL object left out (see
-    /// `attempt_steps`). A wait at the write stop can end with no new
+    /// its batch goes back to the queue, and so does a retryable candidate
+    /// behind one that the batch left out (see `attempt_steps`). A wait at the write stop can end with no new
     /// manifest, when the session's fold fails, so the candidate keeps its
     /// loaded rows.
     async fn publish_attempts(&self, candidates: Vec<CommitCandidate>) -> (Vec<TakenOutcome>, u64) {
@@ -569,8 +567,8 @@ enum TakenOutcome {
     /// The commit's result goes to its caller.
     Deliver(Result<RecordedCommit>),
     /// The commit goes back to the queue, because the engine refused it at
-    /// the write stop (with `write_stop_reason`), or a full WAL object left
-    /// it out or left out a commit ahead of it.
+    /// the write stop (with `write_stop_reason`), or its batch left it out
+    /// or left out a commit ahead of it.
     QueueAgain {
         candidate: CommitCandidate,
         write_stop_reason: Option<String>,
@@ -590,24 +588,25 @@ enum AttemptStep {
 
 /// Returns the step for each result of one attempt, in the order of
 /// `observed`, which is the commits' arrival order. A commit that the engine
-/// refused at the write stop or left out of a full WAL object goes back to
-/// the queue, a retryable result (see [`is_retryable_wal_publish`]) is
-/// published again, and every other result goes to the caller.
+/// refused at the write stop or left out of its batch goes back to the
+/// queue, a retryable result (see [`is_retryable_wal_publish`]) is published
+/// again, and every other result goes to the caller.
 ///
-/// A retryable commit behind the first one that a full WAL object left out
-/// goes back to the queue too, in its place, because a retry would plan it
-/// ahead of the commit in front of it.
+/// A retryable commit behind the first one that the batch left out goes
+/// back to the queue too, in its place, because a retry would plan it ahead
+/// of the commit in front of it.
 fn attempt_steps<T>(observed: &[std::result::Result<T, CoreError>]) -> Vec<AttemptStep> {
-    let mut behind_full = false;
+    let mut behind_left_out = false;
     observed
         .iter()
         .map(|result| {
             let error = result.as_ref().err();
-            behind_full |= error.is_some_and(|error| matches!(error, CoreError::WalObjectFull));
+            behind_left_out |=
+                error.is_some_and(|error| matches!(error, CoreError::LeftForNextBatch));
             if error.is_some_and(returns_to_queue) {
                 AttemptStep::QueueAgain
             } else if is_retryable_wal_publish(result) {
-                if behind_full {
+                if behind_left_out {
                     AttemptStep::QueueAgain
                 } else {
                     AttemptStep::Retry
@@ -669,9 +668,9 @@ fn is_maintenance_required(error: &CoreError) -> bool {
 
 /// Returns whether a commit whose result is `error` goes back to the queue
 /// because of that error, which happens when the engine refused the commit
-/// at the write stop or left it out of its batch's full WAL object.
+/// at the write stop or left it out of its batch.
 fn returns_to_queue(error: &CoreError) -> bool {
-    is_maintenance_required(error) || matches!(error, CoreError::WalObjectFull)
+    is_maintenance_required(error) || matches!(error, CoreError::LeftForNextBatch)
 }
 
 fn result_label<T, E>(result: &std::result::Result<T, E>) -> PublishOutcome {
@@ -708,12 +707,12 @@ mod tests {
     use super::*;
     use loonfs_types::{ManifestNo, NamespaceId};
 
-    /// Checks that a retryable commit behind the first commit that a full
-    /// WAL object left out goes back to the queue with it, that a retryable
-    /// commit ahead of it is published again, and that a final result
-    /// behind it goes to its caller.
+    /// Checks that a retryable commit behind the first commit that its batch
+    /// left out goes back to the queue with it, that a retryable commit
+    /// ahead of it is published again, and that a final result behind it
+    /// goes to its caller.
     #[test]
-    fn a_retryable_commit_behind_a_full_wal_object_goes_back_to_the_queue() {
+    fn a_retryable_commit_behind_a_left_out_commit_goes_back_to_the_queue() {
         let replaced = || CoreError::ManifestReplaced {
             namespace_id: NamespaceId::parse("demo").expect("namespace id"),
             replaced_manifest_no: ManifestNo(1),
@@ -722,7 +721,7 @@ mod tests {
         let observed = [
             Err(replaced()),
             Ok(()),
-            Err(CoreError::WalObjectFull),
+            Err(CoreError::LeftForNextBatch),
             Err(replaced()),
             Err(CoreError::PathNotFound("/missing".to_owned())),
         ];

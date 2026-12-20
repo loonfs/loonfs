@@ -233,20 +233,23 @@ async fn content_reclaimed_during_view_load_cannot_be_published() {
 }
 
 #[tokio::test]
-async fn publication_retry_does_not_refresh_expired_content_evidence() {
-    assert_expired_content_stays_rejected_on_retry(2).await;
+async fn content_evidence_that_expires_during_the_view_load_ends_the_batch() {
+    assert_expired_content_ends_the_batch(2).await;
 }
 
-/// Checks that the batch's second plan still refuses the expired content
+/// Checks that the check before the put still refuses the expired content
 /// when the view load ends exactly the publication budget after the batch's
 /// commit time, the latest time at which the batch still publishes.
 #[tokio::test]
-async fn publication_retry_at_the_budget_does_not_refresh_expired_content_evidence() {
-    assert_expired_content_stays_rejected_on_retry(crate::limits::METADATA_PUBLICATION_BUDGET_MS)
-        .await;
+async fn content_evidence_that_expires_at_the_budget_ends_the_batch() {
+    assert_expired_content_ends_the_batch(crate::limits::METADATA_PUBLICATION_BUDGET_MS).await;
 }
 
-async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
+/// Checks that a batch whose candidate's evidence expires during its view
+/// load sends no put, refuses that candidate with its own error, keeps the
+/// replay of a receipt, and leaves the other candidate out, and that the
+/// next batch publishes that candidate with its own commit time.
+async fn assert_expired_content_ends_the_batch(elapsed_ms: u64) {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("retry-expiry").expect("namespace id");
     let store = BlockingStore::new(
@@ -289,13 +292,12 @@ async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
     store.block_next();
     let candidates = vec![expired, later, replay];
     let batch = OperationClock::start(publication.now_ms, timer.clone());
-    // The batch's first plan finds the proof expired after loading its view,
-    // sends nothing, and plans again against the same view.
+    // Admission checks the proof at the batch's start, and the check before
+    // the put finds it expired after the view load.
     let publish = engine.publish_batch_alone(&candidates, &batch);
     let advance = async {
         store.wait_until_blocked().await;
-        // Cross the inclusive proof deadline during the view load only. The
-        // second plan must not make this evidence valid again.
+        // Cross the inclusive proof deadline during the view load only.
         timer.0.store(elapsed_ms, Ordering::SeqCst);
         store.release();
     };
@@ -307,23 +309,29 @@ async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
             .code(),
         loonfs_types::ErrorCode::ContentNotPrepared
     );
-    assert_eq!(
-        result.results[1]
-            .as_ref()
-            .expect("valid peer")
-            .commit()
-            .committed_seq,
-        CommitSeq(2)
-    );
-    assert_eq!(
-        result.results[1]
-            .as_ref()
-            .expect("valid peer")
-            .commit()
-            .committed_at_ms,
-        publication.now_ms
-    );
+    assert_matches!(result.results[1], Err(CoreError::LeftForNextBatch));
     assert_eq!(result.results[2].as_ref().expect("replay"), &original);
+    let head_unchanged = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_read_state()
+        .await
+        .expect("head");
+    assert_eq!(
+        (head_unchanged.seq, head_unchanged.wal_no),
+        (head_before.seq, head_before.wal_no),
+        "the batch sent no put"
+    );
+    let next_at_ms = publication.now_ms + elapsed_ms;
+    let result = engine
+        .publish_batch_alone(
+            &candidates[1..2],
+            &OperationClock::start(next_at_ms, timer.clone()),
+        )
+        .await;
+    let later = result.results[0]
+        .as_ref()
+        .expect("the next batch publishes it");
+    assert_eq!(later.commit().committed_seq, CommitSeq(2));
+    assert_eq!(later.commit().committed_at_ms, next_at_ms);
     let head_after = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_state()
         .await

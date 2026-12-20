@@ -835,16 +835,14 @@ async fn a_batch_planned_longer_ago_than_the_budget_fails_and_succeeds_when_sent
     }
 }
 
-/// Checks that a batch that plans twice fails when its second plan ends more
-/// than the publication budget after the batch's commit time, though less
-/// than the budget after that plan started, and sends no WAL put. The
-/// evidence of staged content expires during the first plan, so the batch
-/// plans again. Each plan writes a span object for a fork's append to an
-/// inherited file whose layout is an inline extent, and the store moves the
-/// clock 10 minutes at each content write. So the second plan ends 20
-/// minutes after the commit time and 10 minutes after that plan started.
+/// Checks that a batch whose staged content's evidence expires during its
+/// plan plans once, sends no WAL put, and leaves out a fork's append beside
+/// the expired commit, and that the next batch publishes the append with
+/// that batch's commit time. Each plan of the append writes a span object
+/// for an inherited file whose layout is an inline extent, and the store
+/// moves the clock 10 minutes at each content write.
 #[tokio::test]
-async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
+async fn a_batch_whose_evidence_expires_leaves_the_append_for_the_next_batch() {
     use crate::path::write::CommitIntent;
     use loonfs_test_support::clock::ManualClock;
     use loonfs_test_support::stores::OperationSelector;
@@ -897,23 +895,34 @@ async fn a_batch_that_plans_again_is_bounded_from_its_commit_time() {
             1_000 + STOP_MS / 2,
         )],
     );
-    let candidates = [expiring, request("append", vec![append("/file-0", b"?")])];
+    let appended = request("append", vec![append("/file-0", b"?")]);
     let clock = crate::time::OperationClock::start(1_000, timer.clone());
     file.store.reset();
-    let outcome = engine.publish_batch_alone(&candidates, &clock).await;
-    let [expired, late] = outcome.results.as_slice() else {
+    let outcome = engine
+        .publish_batch_alone([expiring, appended.clone()], &clock)
+        .await;
+    let [expired, left_out] = outcome.results.as_slice() else {
         panic!("expected a result per candidate");
     };
     assert_eq!(
         expired.as_ref().expect_err("the proof expired").code(),
         loonfs_types::ErrorCode::ContentNotPrepared
     );
-    assert_matches!(
-        late,
-        Err(CoreError::MetadataPublicationBudgetExceeded { .. })
+    assert_matches!(left_out, Err(CoreError::LeftForNextBatch));
+    assert_eq!(slowed.attempts(), 1, "the batch plans once");
+    assert_eq!(wal_puts(&file, &target), 0, "the batch sent a WAL put");
+
+    let next_at_ms = 1_000 + STOP_MS;
+    let clock = crate::time::OperationClock::start(next_at_ms, timer.clone());
+    let outcome = engine.publish_batch_alone([appended], &clock).await;
+    let commit = outcome.results[0].as_ref().expect("the append commits");
+    assert_eq!(commit.commit().committed_at_ms, next_at_ms);
+    assert_eq!(
+        slowed.attempts(),
+        2,
+        "the next batch plans the append again"
     );
-    assert_eq!(slowed.attempts(), 2, "each plan writes one content object");
-    assert_eq!(wal_puts(&file, &target), 0, "the late batch sent a WAL put");
+    assert_eq!(wal_puts(&file, &target), 1);
 }
 
 /// Checks that a merge writes, for a chain whose layout in the fork ends in

@@ -65,7 +65,7 @@ impl PublishBatchReport {
 }
 
 /// Tracks one candidate's result and whether publication can change it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[allow(
     clippy::large_enum_variant,
     reason = "every slot settles to an outcome, so boxing would add an allocation per commit"
@@ -79,8 +79,8 @@ pub(super) enum BatchOutcomeSlot {
 }
 
 impl BatchOutcomeSlot {
-    /// Returns whether another plan of the same batch leaves this slot as it
-    /// is: a result that doesn't depend on the batch's accepted commits.
+    /// Returns whether this slot's result stands when the batch sends no put:
+    /// a result that doesn't depend on the batch's accepted commits.
     fn stands_without_the_batch(&self) -> bool {
         match self {
             Self::Settled {
@@ -100,37 +100,35 @@ pub(crate) struct PublicationClock<'a> {
 /// WAL object, which it sends as `session`'s writer (see
 /// [`SharedWriterSessionStatus::send_put`]).
 ///
-/// Content evidence ages while the batch plans, so the batch checks the
-/// evidence of every accepted candidate again right before the put. When a
-/// candidate's evidence has expired by then, the batch sends nothing and
-/// plans again against the same view at the time of that check, where
-/// admission refuses the candidate with its own error. A result that an
-/// earlier plan settled without the batch stands, and the candidate isn't
-/// prepared again, so a commit whose preparation panicked keeps that error.
-/// Each plan after the first settles at least one more candidate, the one
-/// whose evidence expired, so a batch of N candidates plans again at most N
-/// times, N + 1 plans in all.
-///
 /// Every commit of the batch records the wall time when `clock.batch`
 /// started as its commit time (`committed_at_ms`). A retention advance keeps
 /// the revisions that a commit replaces for the grace window after the
 /// commit time, so a commit published long after its commit time would
 /// leave readers less than that window. Right before the put, the batch
-/// also checks how long ago its commit time was. If the commit time is more
-/// than the publication budget
+/// checks how long ago its commit time was. If the commit time is more than
+/// the publication budget
 /// ([`METADATA_PUBLICATION_BUDGET_MS`](crate::limits::METADATA_PUBLICATION_BUDGET_MS))
 /// before that check, the batch sends no WAL put, as a fold over its budget
 /// sends no manifest put. A result that stands without the batch keeps its
-/// value, as it does after an expired evidence check: a receipt, a refusal
-/// that admission makes before it plans the candidate, the error of a panic
-/// in the candidate's preparation, and a refusal planned before the batch's
-/// first accepted candidate. Every other candidate, including a refusal
-/// planned against a view that includes an accepted candidate, fails with
-/// `MetadataPublicationBudgetExceeded`, so the caller sends those commits
-/// again (format spec, "Clock and operation assumptions"). Every plan of the
-/// batch starts after the batch's commit time, so the check also bounds the
-/// age of the content objects that a plan writes, which no root refers to
-/// until the put.
+/// value: a receipt, a refusal that admission makes before it plans the
+/// candidate, the error of a panic in the candidate's preparation, and a
+/// refusal planned before the batch's first accepted candidate. Every other
+/// candidate, including a refusal planned against a view that includes an
+/// accepted candidate, fails with `MetadataPublicationBudgetExceeded`, so
+/// the caller sends those commits again (format spec, "Clock and operation
+/// assumptions"). The plan starts after the batch's commit time, so the
+/// check also bounds the age of the content objects that the plan writes,
+/// which no root refers to until the put.
+///
+/// Content evidence ages while the batch plans, so the batch then checks
+/// the evidence of every accepted candidate again. When a candidate's
+/// evidence has expired by then, the batch sends no WAL put either. That
+/// candidate fails with its own error, a result that stands without the
+/// batch, and so does each other candidate whose evidence expired. Every
+/// candidate whose result stands without the batch keeps it, as at the
+/// budget check, and every other candidate fails with `LeftForNextBatch`,
+/// so the caller publishes those candidates again in a later batch. Each
+/// such batch settles at least the candidate whose evidence expired.
 ///
 /// A batch that returns, or is dropped, while it's still planning sends no
 /// put, so the session keeps its epoch.
@@ -151,57 +149,49 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
         "a commit ID should appear once in a batch"
     );
     let namespace_id = &view.head().namespace_id;
-    let mut admission_now_ms = clock.batch.observed_at_ms(&clock.attempt);
-    let mut settled = vec![None; candidates.len()];
-    loop {
-        let (mut slots, accepted_payloads) =
-            plan_batch(candidates, view, clock.batch, admission_now_ms, &settled).await;
-        let Some(commits) = WalCommits::new(accepted_payloads) else {
-            return PublishBatchReport::unchanged(finish_batch_outcomes(slots));
-        };
-        let wal = match prepare_wal_object(
-            view.head(),
-            view.acquired_writer.writer_epoch,
-            WalObjectBody::Commits(commits),
-        ) {
-            Ok(wal) => wal,
-            Err(error) => return abort_batch(slots, &error),
-        };
-        let resulting_head = view.head().after_wal_object(wal.envelope().payload());
-        let publication_now_ms = clock.batch.now_ms();
-        if let Err(error) = clock.batch.ensure_metadata_publication_budget(namespace_id) {
-            fail_slots_that_need_the_batch(&mut slots, &error);
-            return PublishBatchReport::unchanged(finish_batch_outcomes(slots));
-        }
-        if !accepted_content_still_valid(candidates, &slots, namespace_id, publication_now_ms) {
-            admission_now_ms = publication_now_ms;
-            for (settled, slot) in settled.iter_mut().zip(slots) {
-                if slot.stands_without_the_batch() {
-                    *settled = Some(slot);
-                }
-            }
-            continue;
-        }
-        let published = session
-            .send_put(publish_wal_object(view.store(), &wal))
-            .await;
-        if let Err(error) = published {
-            let mut report = abort_batch(slots, &error);
-            report.effect = PublishViewEffect::Invalidated;
-            return report;
-        }
+    let admission_now_ms = clock.batch.observed_at_ms(&clock.attempt);
+    let (mut slots, accepted_payloads) =
+        plan_batch(candidates, view, clock.batch, admission_now_ms).await;
+    let Some(commits) = WalCommits::new(accepted_payloads) else {
+        return PublishBatchReport::unchanged(finish_batch_outcomes(slots));
+    };
+    let wal = match prepare_wal_object(
+        view.head(),
+        view.acquired_writer.writer_epoch,
+        WalObjectBody::Commits(commits),
+    ) {
+        Ok(wal) => wal,
+        Err(error) => return abort_batch(slots, &error),
+    };
+    let resulting_head = view.head().after_wal_object(wal.envelope().payload());
+    let publication_now_ms = clock.batch.now_ms();
+    if let Err(error) = clock.batch.ensure_metadata_publication_budget(namespace_id) {
+        fail_slots_that_need_the_batch(&mut slots, &error);
+        return PublishBatchReport::unchanged(finish_batch_outcomes(slots));
+    }
+    if settle_expired_content(candidates, &mut slots, namespace_id, publication_now_ms) {
+        fail_slots_that_need_the_batch(&mut slots, &CoreError::LeftForNextBatch);
+        return PublishBatchReport::unchanged(finish_batch_outcomes(slots));
+    }
+    let published = session
+        .send_put(publish_wal_object(view.store(), &wal))
+        .await;
+    if let Err(error) = published {
+        let mut report = abort_batch(slots, &error);
+        report.effect = PublishViewEffect::Invalidated;
+        return report;
+    }
 
-        let wal_bytes = wal.as_bytes().len();
-        let payload = wal.into_envelope().into_payload();
-        settle_published_slots(&mut slots, namespace_id, payload.records());
-        return PublishBatchReport {
-            results: finish_batch_outcomes(slots),
-            effect: PublishViewEffect::Advanced {
-                body: payload.body,
-                head: resulting_head,
-                wal_bytes,
-            },
-        };
+    let wal_bytes = wal.as_bytes().len();
+    let payload = wal.into_envelope().into_payload();
+    settle_published_slots(&mut slots, namespace_id, payload.records());
+    PublishBatchReport {
+        results: finish_batch_outcomes(slots),
+        effect: PublishViewEffect::Advanced {
+            body: payload.body,
+            head: resulting_head,
+            wal_bytes,
+        },
     }
 }
 
@@ -214,25 +204,21 @@ fn commit_ids_are_unique(candidates: &[CommitCandidate]) -> bool {
 }
 
 /// Plans `candidates` in order against `view`, with content evidence checked
-/// at `admission_now_ms`. A candidate whose slot `settled` has, from an
-/// earlier plan of the batch, keeps that slot and isn't prepared again.
-/// Returns each candidate's slot, and the WAL records of the accepted
-/// candidates.
+/// at `admission_now_ms`. Returns each candidate's slot, and the WAL records
+/// of the accepted candidates.
 ///
 /// A candidate whose plan would take the WAL object past one of its limits
 /// fails with `CommitTooLarge` when no candidate of this plan was accepted
 /// ahead of it, because the candidate doesn't fit in a WAL object by itself.
 /// Behind an accepted candidate, the WAL object is full instead, and the
-/// batch ends there. That candidate fails with `WalObjectFull`, and its plan
-/// is discarded. Every later candidate fails with `WalObjectFull` without
-/// being prepared, except one that keeps a slot from an earlier plan, whose
-/// result doesn't depend on the batch.
+/// batch ends there. That candidate fails with `LeftForNextBatch`, and its
+/// plan is discarded. Every later candidate fails with `LeftForNextBatch`
+/// without being prepared.
 async fn plan_batch<S: ObjectStore + ?Sized>(
     candidates: &[CommitCandidate],
     view: &PublishMetadataView<'_, S>,
     clock: &OperationClock,
     admission_now_ms: u64,
-    settled: &[Option<BatchOutcomeSlot>],
 ) -> (Vec<BatchOutcomeSlot>, Vec<WalCommitPayload>) {
     let batch_size = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
     let namespace_id = &view.head().namespace_id;
@@ -256,11 +242,7 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
         accepted_count = tracing::field::Empty
     );
     async {
-        for (index, candidate) in candidates.iter().enumerate() {
-            if let Some(slot) = &settled[index] {
-                slots.push(slot.clone());
-                continue;
-            }
+        for candidate in candidates {
             if wal_object_full {
                 slots.push(wal_object_full_slot());
                 continue;
@@ -325,11 +307,11 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
 }
 
 /// Returns the slot of a candidate that the batch's full WAL object leaves
-/// out. The result depends on the batch, because another plan of the batch
-/// can accept fewer candidates ahead of it.
+/// out. The result depends on the batch, because it says that the batch's
+/// put contains the candidates accepted ahead of this one.
 fn wal_object_full_slot() -> BatchOutcomeSlot {
     BatchOutcomeSlot::Settled {
-        outcome: Err(CoreError::WalObjectFull),
+        outcome: Err(CoreError::LeftForNextBatch),
         depends_on_batch: true,
     }
 }
@@ -349,19 +331,32 @@ fn exceeded_wal_object_limit(
     }
 }
 
-/// Returns whether the content references of every accepted candidate still
-/// pass at `publication_now_ms`, the time right before the put.
-fn accepted_content_still_valid(
+/// Settles each accepted slot whose candidate's content references fail at
+/// `publication_now_ms`, the time right before the put, with that failure,
+/// and returns whether any slot was settled. The failure stands without the
+/// batch, because the evidence only gets older.
+fn settle_expired_content(
     candidates: &[CommitCandidate],
-    slots: &[BatchOutcomeSlot],
+    slots: &mut [BatchOutcomeSlot],
     namespace_id: &NamespaceId,
     publication_now_ms: u64,
 ) -> bool {
-    candidates.iter().zip(slots).all(|(candidate, slot)| {
-        !matches!(slot, BatchOutcomeSlot::Accepted)
-            || validate_candidate_content_references(candidate, namespace_id, publication_now_ms)
-                .is_ok()
-    })
+    let mut expired = false;
+    for (candidate, slot) in candidates.iter().zip(slots) {
+        if !matches!(slot, BatchOutcomeSlot::Accepted) {
+            continue;
+        }
+        if let Err(error) =
+            validate_candidate_content_references(candidate, namespace_id, publication_now_ms)
+        {
+            *slot = BatchOutcomeSlot::Settled {
+                outcome: Err(error),
+                depends_on_batch: false,
+            };
+            expired = true;
+        }
+    }
+    expired
 }
 
 /// Settles each accepted slot with the commit that its record in the
@@ -469,7 +464,6 @@ fn finish_batch_outcomes(slots: Vec<BatchOutcomeSlot>) -> Vec<Result<RecordedCom
 mod tests {
     use super::*;
     use crate::path::write::{CommitIntent, FilesystemOperation};
-    use crate::test_support::WriterAt;
 
     use loonfs_objectstore::keys::wal_prefix;
     use loonfs_objectstore::local_fs_store::LocalFsStore;
@@ -479,11 +473,19 @@ mod tests {
     use tempfile::tempdir;
 
     /// Checks that a batch whose candidate's content evidence expires
-    /// between admission and the put refuses that candidate with its own
-    /// error, and publishes the other candidate with one put against the
-    /// same view.
+    /// between admission and the put sends no put, refuses that candidate
+    /// with its own error, and leaves every other candidate for the next
+    /// batch, and that the next batch publishes them in their order with its
+    /// own commit time.
+    ///
+    /// `expired` puts `/expired`, so `same-path`, which creates a directory
+    /// there, is refused against the batch's plan. That refusal depends on
+    /// `expired`, which the batch doesn't publish, so `same-path` is left
+    /// out too, and the next batch creates its directory. The evidence of
+    /// `waits` expires while it waits, so the next batch refuses it with its
+    /// own error.
     #[tokio::test]
-    async fn an_expired_candidate_is_refused_and_the_other_is_published() {
+    async fn an_expired_candidate_is_refused_and_the_batch_leaves_the_others_out() {
         use crate::storage::content_admission::PreparedContent;
         use loonfs_test_support::clock::ManualClock;
         use loonfs_test_support::stores::{KeyPredicate, OperationSelector, RecordingStore};
@@ -494,19 +496,16 @@ mod tests {
             KeyPredicate::any(),
         );
         let namespace_id = NamespaceId::parse("demo").expect("namespace id");
-        let context = WriterAt {
-            writer_id: loonfs_types::WriterId::parse("writer").expect("writer id"),
-            now_ms: 1_000,
-        };
+        let context = crate::test_support::writer_at("writer", 1_000);
         crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
             .create()
             .await
             .expect("bootstrap");
-        let acquired = crate::test_support::namespace_store(&store, &namespace_id)
+        let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+        let acquired = namespace
             .acquire_writer_epoch(&context.writer_id)
             .await
             .expect("acquire writer");
-        let namespace = crate::test_support::namespace_store(&store, &namespace_id);
         let view = namespace
             .load_publish_metadata_view(
                 acquired,
@@ -515,7 +514,7 @@ mod tests {
             )
             .await
             .expect("publish view");
-        let candidates = [("expired", 1_001), ("valid", 2_000)].map(|(name, expires_at_ms)| {
+        let put = |name: &str, expires_at_ms: u64| {
             let content_ref = PreparedContent::inline(
                 bytes::Bytes::from_static(b"content"),
                 loonfs_types::ChecksumAlgorithm::Crc64nvme,
@@ -541,8 +540,22 @@ mod tests {
                     expires_at_ms,
                 )],
             )
-        });
+        };
+        let first = put("first", 2_000);
+        let same_path = CommitCandidate::new(crate::test_support::create_directory_request(
+            "same-path",
+            "expired",
+        ));
+        let waits = put("waits", 1_002);
+        let candidates = [
+            first.clone(),
+            put("expired", 1_001),
+            same_path.clone(),
+            waits.clone(),
+        ];
         store.reset();
+        // Admission checks the evidence at 1_000, and the check before the
+        // put at 1_001.
         let timer = std::sync::Arc::new(ManualClock::new(0));
         let batch = OperationClock::start(context.now_ms, timer.clone());
         let attempt = batch.observe();
@@ -558,20 +571,55 @@ mod tests {
         )
         .await;
 
+        assert_matches!(result.results[0], Err(CoreError::LeftForNextBatch));
         assert_eq!(
-            result.results[0]
+            result.results[1]
                 .as_ref()
                 .expect_err("expired content")
                 .code(),
             loonfs_types::ErrorCode::ContentNotPrepared
         );
-        result.results[1]
-            .as_ref()
-            .expect("the other candidate is published");
+        assert_matches!(result.results[2], Err(CoreError::LeftForNextBatch));
+        assert_matches!(result.results[3], Err(CoreError::LeftForNextBatch));
+        assert_matches!(result.effect, PublishViewEffect::Unchanged);
+        assert_eq!(store.count(OperationSelector::Put), 0);
+
+        let next_at_ms = context.now_ms + 5;
+        let next = OperationClock::start(next_at_ms, timer.clone());
+        let result = publish_namespace_commits_batch_against_publish_view(
+            &[first, same_path, waits],
+            &view,
+            PublicationClock {
+                batch: &next,
+                attempt: next.observe(),
+            },
+            &crate::test_support::session_status(),
+        )
+        .await;
+        let committed = |index: usize| {
+            let commit = result.results[index].as_ref().expect("committed").commit();
+            (
+                commit.commit_id.as_str(),
+                commit.committed_seq,
+                commit.committed_at_ms,
+            )
+        };
+        assert_eq!(
+            [committed(0), committed(1)],
+            [
+                ("first", CommitSeq(1), next_at_ms),
+                ("same-path", CommitSeq(2), next_at_ms)
+            ]
+        );
+        assert_eq!(
+            result.results[2]
+                .as_ref()
+                .expect_err("the evidence expired while it waited")
+                .code(),
+            loonfs_types::ErrorCode::ContentNotPrepared
+        );
         assert_matches!(result.effect, PublishViewEffect::Advanced { .. });
         assert_eq!(store.count(OperationSelector::Put), 1);
-        assert_eq!(store.count(OperationSelector::CompareAndSwap), 0);
-        assert_eq!(store.count(OperationSelector::Delete), 0);
     }
 
     /// Checks that a batch whose put would start one millisecond more than
@@ -732,7 +780,7 @@ mod tests {
     /// Checks that a candidate whose plan doesn't fit in the WAL object
     /// behind an accepted candidate ends the batch, though it fits in a WAL
     /// object by itself. A and B each put 3 MiB of inline content, and a WAL
-    /// object stores at most 4 MiB. A commits, B fails with `WalObjectFull`,
+    /// object stores at most 4 MiB. A commits, B fails with `LeftForNextBatch`,
     /// and so does C behind it, because the batch doesn't prepare C. (C's
     /// content preparation failed, so admission would have refused C with
     /// that error.) The WAL object contains A's record alone.
@@ -811,8 +859,8 @@ mod tests {
         .await;
 
         let committed = result.results[0].as_ref().expect("A commits");
-        assert_matches!(result.results[1], Err(CoreError::WalObjectFull));
-        assert_matches!(result.results[2], Err(CoreError::WalObjectFull));
+        assert_matches!(result.results[1], Err(CoreError::LeftForNextBatch));
+        assert_matches!(result.results[2], Err(CoreError::LeftForNextBatch));
         let PublishViewEffect::Advanced {
             body: WalObjectBody::Commits(commits),
             ..
