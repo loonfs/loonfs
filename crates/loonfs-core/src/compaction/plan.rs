@@ -379,10 +379,10 @@ pub(crate) fn select_family_group(
 /// runs first, and groups with as many delta runs in the group order.
 ///
 /// Each fold adds one delta run that has rows of every group the fold
-/// writes, so a group's count of delta runs shows how far its compaction is
-/// behind, whatever the number of rows. So a group that each fold writes few
-/// rows for, such as the commits group, isn't left behind the groups that
-/// each fold writes many rows for.
+/// writes, so a group's count of delta runs shows how many folds its
+/// compaction is behind. A group whose folds write few rows can be as far
+/// behind as a group whose folds write many, and ranked by rows it was
+/// served only when no group with more rows had a window due.
 pub(super) fn ranked_family_groups(payload: &NamespaceManifestPayload) -> Vec<MetadataFamilyGroup> {
     let mut ranked = MetadataFamilyGroup::ALL
         .into_iter()
@@ -500,8 +500,9 @@ mod planning_tests {
 
     /// Checks that the planner serves the group with the most delta runs
     /// first: the content layouts, with two delta runs of one row each, come
-    /// before the inodes, with one delta run of 600 rows. With as many delta
-    /// runs each, the groups keep the group order.
+    /// before the inodes, with one delta run of 600 rows. With one delta run
+    /// each, the groups keep the group order, though the content layouts,
+    /// the later group, have more rows.
     #[test]
     fn the_group_with_the_most_delta_runs_is_selected_before_the_group_with_the_most_rows() {
         const BASE: &[(MetadataRowFamily, u64)] = &[
@@ -513,6 +514,10 @@ mod planning_tests {
             (MetadataRowFamily::ContentLayouts, 1),
         ];
         const LAYOUTS: &[(MetadataRowFamily, u64)] = &[(MetadataRowFamily::ContentLayouts, 1)];
+        const MORE_LAYOUTS: &[(MetadataRowFamily, u64)] = &[
+            (MetadataRowFamily::Inodes, 1),
+            (MetadataRowFamily::ContentLayouts, 600),
+        ];
         // Every group with a delta run has a window at this limit, so the
         // selection follows the ranking.
         let at_the_limit = MetadataRunPolicy {
@@ -528,7 +533,7 @@ mod planning_tests {
                 ],
             ),
             (
-                &[BASE, BOTH][..],
+                &[BASE, MORE_LAYOUTS][..],
                 [
                     MetadataFamilyGroup::Inodes,
                     MetadataFamilyGroup::ContentLayouts,
