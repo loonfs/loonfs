@@ -553,15 +553,21 @@ impl NamespacePublisher {
     /// alone. It reads the manifest and the WAL tail from the store, so it
     /// takes a read permit from the runtime's execution budget first, as a
     /// read that settles a position does, and a session that keeps its
-    /// position takes none. A call that waited for the engine while another
-    /// task loaded the position returns that position. A fenced session
-    /// returns `writer_fenced`.
+    /// position takes none. The session's stop ends the wait for the read
+    /// permit with the session's refusal (see [`Self::unless_stopped`]),
+    /// whichever work waits, because a caller can keep a read view, and so
+    /// a read permit, until a shutdown that waits for this work returns. A
+    /// call that waited for the engine while another task loaded the
+    /// position returns that position. A fenced session returns
+    /// `writer_fenced`.
     pub(super) async fn writer_position(&self) -> Result<WriterPosition> {
         drop(self.live_session()?);
         if let Some(position) = self.current_position() {
             return Ok(position);
         }
-        let _permit = self.context.runtime_core.read_permit().await;
+        let _permit = self
+            .unless_stopped(self.context.runtime_core.read_permit())
+            .await?;
         let mut engine = self.lock_engine().await;
         if let Some(position) = engine.writer_position() {
             return Ok(position);

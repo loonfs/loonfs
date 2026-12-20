@@ -549,6 +549,75 @@ async fn an_open_of_a_session_without_a_position_loads_it_or_fails() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// An operation of a session without a position that loads the position
+/// first, with a read permit.
+#[derive(Debug, Clone, Copy)]
+enum PositionLoad {
+    Snapshot,
+    RetentionWindow,
+}
+
+/// Checks that a shutdown ends a snapshot's and a retention window change's
+/// wait for the read permit that a session without a position loads its
+/// position with, and that each returns `shutting_down`. The caller keeps
+/// the runtime's only read permit, as a kept read view does, until the
+/// shutdown returns, so a shutdown that waited for either operation would
+/// never return.
+#[tokio::test]
+async fn a_shutdown_ends_a_wait_for_the_read_permit_that_loads_a_position() {
+    for load in [PositionLoad::Snapshot, PositionLoad::RetentionWindow] {
+        let store: SharedStore = Arc::new(loonfs_test_support::stores::MemoryStore::new(
+            loonfs_types::ChecksumAlgorithm::Crc64nvme,
+        ));
+        let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+        let writer = TestCore {
+            execution_budget: ExecutionBudget::builder()
+                .max_concurrent_reads(NonZeroUsize::MIN)
+                .build(),
+            ..TestCore::unpaced()
+        }
+        .writer(store)
+        .await;
+        writer
+            .create_namespace(&namespace_id)
+            .await
+            .expect("create namespace");
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace");
+        writer.mode.publisher.drop_session_view(&namespace_id).await;
+        assert!(namespace.session().publisher.current_position().is_none());
+
+        let kept_view = writer.execution_budget().read_permit().await;
+        let operation = tokio::spawn(async move {
+            match load {
+                PositionLoad::Snapshot => namespace.create_snapshot().await.map(drop),
+                PositionLoad::RetentionWindow => {
+                    namespace.set_retention_window(None).await.map(drop)
+                }
+            }
+        });
+        bounded(Duration::from_secs(10), async {
+            while writer.execution_budget().stats().reads_waiting != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the operation waits for the read permit");
+        bounded(Duration::from_secs(10), writer.shutdown())
+            .await
+            .expect("the shutdown doesn't wait for the operation")
+            .expect("shutdown");
+        let error = operation
+            .await
+            .expect("join the operation")
+            .expect_err("the shutdown refuses the operation");
+        assert_eq!(error.code(), ErrorCode::ShuttingDown, "{load:?}");
+        drop(kept_view);
+    }
+}
+
 /// Checks that a fold that this runtime publishes while a commit's WAL put is
 /// in flight moves the position that reads start from onto its manifest at
 /// once, without waiting for the publish to release the engine, and that the
