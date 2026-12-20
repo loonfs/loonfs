@@ -383,7 +383,7 @@ pub struct MergeConflictRevision {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MergeBound {
-    /// One WAL object, which stores the merge's commit and any other merges in its batch.
+    /// One WAL object, which is smaller than the merge's commit.
     WalObject,
     /// The server's merge allowance, which limits the estimated peak memory of the merges that
     /// the server plans and publishes at the same time.
