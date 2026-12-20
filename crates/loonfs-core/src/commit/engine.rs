@@ -444,6 +444,13 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// [`Self::writer`]) returns its refusal for every candidate, without a
     /// request to the store.
     ///
+    /// A candidate whose plan doesn't fit in the WAL object behind the
+    /// candidates accepted ahead of it fails with
+    /// [`CoreError::WalObjectFull`], and so does each later candidate that
+    /// the batch doesn't decide. The caller publishes those candidates again,
+    /// in their order, in a later batch that the first of them leads, where
+    /// the first gets a result of its own.
+    ///
     /// # Panics
     ///
     /// Panics if a commit ID appears more than once in `candidates`, or if
