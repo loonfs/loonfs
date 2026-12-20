@@ -743,11 +743,11 @@ mod tests {
 
     /// Checks that a candidate whose plan doesn't fit in the WAL object
     /// behind an accepted candidate ends the batch, though it fits in a WAL
-    /// object by itself. A and B each put 3 MiB of inline content, and the
-    /// WAL object takes 4 MiB. A commits, B fails with `WalObjectFull`, and
-    /// so does C behind it, without being prepared: C's content preparation
-    /// failed, which admission would have returned. The WAL object contains
-    /// A's record alone.
+    /// object by itself. A and B each put 3 MiB of inline content, and a WAL
+    /// object stores at most 4 MiB. A commits, B fails with `WalObjectFull`,
+    /// and so does C behind it, because the batch doesn't prepare C. (C's
+    /// content preparation failed, so admission would have refused C with
+    /// that error.) The WAL object contains A's record alone.
     #[tokio::test]
     async fn a_candidate_that_does_not_fit_behind_an_accepted_one_ends_the_batch() {
         use crate::storage::inline_content::InlineContent;

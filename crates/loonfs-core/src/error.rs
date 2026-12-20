@@ -86,12 +86,12 @@ pub enum CoreError {
         estimated_bytes: usize,
         max_bytes: usize,
     },
-    /// The WAL object of the commit's batch is full: the commit's plan
-    /// doesn't fit beside the commits accepted ahead of it, so the batch
-    /// ends before the commit. Only a batch's plan returns this error. The
-    /// engine's caller publishes the commit again as the leader of a later
-    /// batch, as the runtime's publisher does from the front of its queue,
-    /// so no caller of the runtime receives it.
+    /// The commit's batch ended before the commit because the batch's WAL
+    /// object was full. Either the commit's own plan didn't fit beside the
+    /// commits accepted ahead of it, or an earlier commit's plan didn't, and
+    /// the batch didn't plan this commit. Only a batch's plan returns this
+    /// error. The runtime's publisher puts the commit back at the front of
+    /// its queue, so no caller of the runtime receives this error.
     #[error("the batch's WAL object has no room for this commit")]
     WalObjectFull,
     /// A merge's estimated bytes exceed one WAL object or the publisher's

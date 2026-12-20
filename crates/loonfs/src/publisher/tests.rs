@@ -920,8 +920,8 @@ fn inline_put_candidate(name: &str, count: usize) -> CommitCandidate {
     CommitCandidate::with_inline_content(request, Vec::new(), values)
 }
 
-/// Joins every queued batch into one, as a queue whose bound counted fewer
-/// bytes than the plans write would have grouped them.
+/// Joins every queued batch into one, as the queue would if its bounds
+/// estimated fewer bytes than the plans write.
 fn join_queued_batches(publisher: &NamespacePublisher) {
     let mut state = publisher_state(publisher);
     let mut joined = state.queue.pop_front().expect("a queued batch");
@@ -1036,7 +1036,8 @@ async fn a_commit_whose_planned_layouts_fill_the_wal_object_commits_in_the_next(
     // Size the two commits by their bounds before planning. A takes the
     // room that B leaves, in whole access updates, and B takes what remains
     // in directory creates, so the two bounds fall short of the WAL object
-    // by less than one directory create, which is less than B's 20 layouts.
+    // by less than one directory create, which is fewer bytes than the 20
+    // layouts that B's plan adds.
     let bound = |candidate: &CommitCandidate| candidate.wal_record_bytes_upper_bound();
     let access_update_bytes = bound(&access_updates(2)) - bound(&access_updates(1));
     let a_fields_bytes = bound(&access_updates(1)) - access_update_bytes;
@@ -1073,8 +1074,8 @@ async fn a_commit_whose_planned_layouts_fill_the_wal_object_commits_in_the_next(
 /// Checks that a commit that a full WAL object left out is planned before a
 /// commit that arrived after it. A and B, which each put 3 MiB of inline
 /// content, are one batch, and C arrives after them in a batch of its own.
-/// B goes back to the front of the queue, ahead of C, so the three commit
-/// in arrival order in three WAL objects.
+/// B goes back to the front of the queue, ahead of C, so A, B and C commit
+/// in arrival order, in three WAL objects.
 #[tokio::test]
 async fn a_commit_left_out_of_a_full_wal_object_is_planned_before_a_later_one() {
     use loonfs_types::format::wal::{

@@ -109,8 +109,8 @@ impl NamespacePublisher {
                 // A commit behind one that the engine refused at the write
                 // stop would be refused too, so they all wait. When the wait
                 // passes, only a commit with a write-stop reason is refused,
-                // and the others publish next. Commits that only a full WAL
-                // object left out are the next batch.
+                // and the others are published next. When no commit was
+                // refused at the write stop, the commits are the next batch.
                 if returned
                     .candidates
                     .iter()
@@ -159,9 +159,9 @@ impl NamespacePublisher {
         batch
     }
 
-    /// Puts `batch`, commits that the worker took and that a full WAL object
-    /// left out, back at the front of the queue, so the worker takes them as
-    /// its next batch, ahead of every commit that arrived after them.
+    /// Puts `batch`, the commits that the worker took and that a full WAL
+    /// object left out, back at the front of the queue, so the worker takes
+    /// them as its next batch, ahead of every commit that arrived after them.
     fn queue_at_front(&self, batch: OpenBatch) {
         let change = {
             let mut state = self.lock_state();
@@ -191,9 +191,11 @@ impl NamespacePublisher {
         }
     }
 
-    /// Publishes one batch and delivers each result, except to the new
-    /// commits that the engine refused at the write stop and the commits that
-    /// the batch's full WAL object left out.
+    /// Publishes one batch and delivers each result, except to the commits
+    /// that go back to the queue (see `attempt_steps`): the new commits that
+    /// the engine refused at the write stop, and the commits that the
+    /// batch's full WAL object left out, with the retryable commits behind
+    /// them.
     ///
     /// Returns those commits in arrival order, to go back to the front of
     /// the queue.
@@ -486,9 +488,11 @@ impl NamespacePublisher {
     /// `candidates`, and the number of retries.
     ///
     /// A candidate that the engine refused at the write stop or left out of
-    /// a full WAL object goes back to the queue. A wait at the write stop can
-    /// end with no new manifest, when the session's fold fails, so the
-    /// candidate keeps its loaded rows.
+    /// a full WAL object goes back to the queue, and so does a retryable
+    /// candidate behind one that a full WAL object left out (see
+    /// `attempt_steps`). A wait at the write stop can end with no new
+    /// manifest, when the session's fold fails, so the candidate keeps its
+    /// loaded rows.
     async fn publish_attempts(&self, candidates: Vec<CommitCandidate>) -> (Vec<TakenOutcome>, u64) {
         if self.context.writer.upgrade().is_none() {
             let error = Error::from(CoreError::ShuttingDown);
@@ -564,8 +568,9 @@ impl NamespacePublisher {
 enum TakenOutcome {
     /// The commit's result goes to its caller.
     Deliver(Result<RecordedCommit>),
-    /// The commit goes back to the queue: the engine refused it at the write
-    /// stop, with `write_stop_reason`, or left it out of a full WAL object.
+    /// The commit goes back to the queue, because the engine refused it at
+    /// the write stop (with `write_stop_reason`), or a full WAL object left
+    /// it out or left out a commit ahead of it.
     QueueAgain {
         candidate: CommitCandidate,
         write_stop_reason: Option<String>,
@@ -662,9 +667,9 @@ fn is_maintenance_required(error: &CoreError) -> bool {
     matches!(error, CoreError::MaintenanceRequired { .. })
 }
 
-/// Returns whether a commit whose result is `error` goes back to the queue:
-/// the engine refused the commit at the write stop, or left it out of its
-/// batch's full WAL object.
+/// Returns whether a commit whose result is `error` goes back to the queue
+/// because of that error, which happens when the engine refused the commit
+/// at the write stop or left it out of its batch's full WAL object.
 fn returns_to_queue(error: &CoreError) -> bool {
     is_maintenance_required(error) || matches!(error, CoreError::WalObjectFull)
 }
