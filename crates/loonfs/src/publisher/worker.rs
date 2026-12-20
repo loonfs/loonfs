@@ -556,6 +556,11 @@ impl NamespacePublisher {
 
 /// What happens to one commit that the worker took, once its batch's
 /// attempts end.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per taken commit, moved once into the queue or to delivery, so boxing \
+              would add an allocation per commit and save nothing"
+)]
 enum TakenOutcome {
     /// The commit's result goes to its caller.
     Deliver(Result<RecordedCommit>),
