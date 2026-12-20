@@ -1183,7 +1183,10 @@ async fn a_session_compaction_ends_with_its_call_once_admission_closes() {
         .expect("the session's compaction ends")
         .expect("the compaction task");
 
-    assert!(compactions(&recorder, "completed") <= 16);
+    assert!(
+        compactions(&recorder, "completed") <= 1,
+        "only the unit in progress may publish after admission closes"
+    );
     let due = writer.maintenance().due(&namespace_id).await.expect("due");
     assert!(due.compaction_due, "the rest of the backlog is still due");
     writer.shutdown().await.expect("shut down writer");
