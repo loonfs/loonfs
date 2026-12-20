@@ -234,10 +234,11 @@ fn commit_ids_are_unique(candidates: &[CommitCandidate]) -> bool {
 /// A candidate whose plan would take the WAL object past one of its limits
 /// fails with `CommitTooLarge` when no candidate of this plan was accepted
 /// ahead of it, because the candidate doesn't fit in a WAL object by itself.
-/// Behind an accepted candidate, the WAL object is full instead: the batch
-/// ends there, and that candidate and every later one without a slot from
-/// an earlier plan fail with `WalObjectFull`, unprepared, so the publisher
-/// queues them again in arrival order.
+/// Behind an accepted candidate, the WAL object is full instead, and the
+/// batch ends there. That candidate fails with `WalObjectFull`, and its plan
+/// is discarded. Every later candidate fails with `WalObjectFull` without
+/// being prepared, except one that keeps a slot from an earlier plan, whose
+/// result doesn't depend on the batch.
 async fn plan_batch<S: ObjectStore + ?Sized>(
     candidates: &[CommitCandidate],
     view: &PublishMetadataView<'_, S>,

@@ -19,7 +19,7 @@ What waits is the commit's place in the namespace's queue, where the commit is a
 1. Publishes the batch as it does now. A retry with a retained [receipt](../specs/glossary.md#commit-receipt) still returns its original result, and a refusal at the write stop starts a fold.
 2. Keeps the refused commits at the front of the queue instead of returning the refusal.
 3. Releases its publication slot, so other namespaces keep publishing, and waits until the fold finishes or the oldest waiting commit reaches the write-stop wait.
-4. Returns `maintenance_required` to each queued commit that has reached the write-stop wait.
+4. Returns `maintenance_required` to each queued commit that was refused at the write stop and has reached the write-stop wait.
 5. Takes a publication slot again, and publishes the queue in arrival order.
 
 Each fold that publishes a manifest wakes the worker. The fold runs as a session task, and that task folds again while the tail that its last fold left is still over the fold trigger, so the worker doesn't wait for the task to end. A fold that publishes nothing ends the task, and the task's end also wakes the worker. That happens when a fold of the session already folded the tail, and when the fold fails (the next publish starts another fold).

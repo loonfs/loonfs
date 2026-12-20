@@ -107,8 +107,10 @@ impl NamespacePublisher {
                     inline_content_bytes,
                 };
                 // A commit behind one that the engine refused at the write
-                // stop would be refused too, so they all wait. Commits that
-                // only a full WAL object left out are the next batch.
+                // stop would be refused too, so they all wait. When the wait
+                // passes, only a commit with a write-stop reason is refused,
+                // and the others publish next. Commits that only a full WAL
+                // object left out are the next batch.
                 if returned
                     .candidates
                     .iter()
