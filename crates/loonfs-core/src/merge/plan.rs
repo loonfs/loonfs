@@ -194,6 +194,9 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 report: Vec::new(),
             }),
         };
+        // The steps after each inode's classification read the target
+        // without a report, so each step ends by charging the rows that it
+        // read.
         with_split_hint(
             classifier.classify(touched).await,
             fork_view,
@@ -202,6 +205,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             allowance,
         )
         .await?;
+        memory.charge_rows();
         let targets = with_split_hint(
             classifier.check_targets().await,
             fork_view,
@@ -210,6 +214,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             allowance,
         )
         .await?;
+        memory.charge_rows();
         if classifier.replay.is_some() {
             with_split_hint(
                 classifier.skip_conflicts(&targets).await,
@@ -219,6 +224,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 allowance,
             )
             .await?;
+            memory.charge_rows();
         }
         let MergeOperations {
             operations,
@@ -228,6 +234,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         } = classifier
             .order(&targets.holders, &targets.depends_on)
             .await?;
+        memory.charge_rows();
         let moves_or_deletes_a_directory = classifier.plans.iter().any(|plan| {
             plan.kind == InodeKind::Directory
                 && matches!(

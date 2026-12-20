@@ -24,14 +24,14 @@ const PATH_REPORT_BYTES: usize = 1024 * 1024;
 /// The plan also keeps, in its rows, the answers that it reads from the
 /// manifest of the namespace that it merges into, for the writer's plan of
 /// the merge (see [`LoadedRows`]). The rows last from the plan to the
-/// merge's publication, so each report that the allowance accepts also
-/// grows the reservation to the estimate plus the rows' weight. When the
-/// allowance has no room for that, the report closes the rows and the plan
-/// goes on without them, so a merge is never refused for its rows, and the
-/// writer then reads those rows from the segments. The rows that the
-/// reservation leaves out are those read since the last report: one inode's
-/// during the classification, and after it the target check's and the
-/// order's, which the commit's final check charges.
+/// merge's publication, so the plan charges them to the reservation, on top
+/// of the last reported estimate, after each report that the allowance
+/// accepts and at the end of each step that reads them without a report:
+/// the subtree check, the target check, the replay's conflict skip, and the
+/// order. So the rows read within one step are charged at that step's end.
+/// When the allowance has no room for them, the plan closes the rows and
+/// goes on without them, so a merge is never refused for its own rows, and
+/// the writer then reads those rows from the segments.
 ///
 /// The working bytes that a report checks never fall short of the
 /// planner's estimate by more than one page of the fork's commits, which the
@@ -49,6 +49,9 @@ pub(super) struct PlanningMemory {
 #[derive(Default)]
 struct Usage {
     planned_bytes: usize,
+    /// The planned bytes and the working bytes that the last report
+    /// checked, which the rows' charge adds the rows to.
+    reported: (usize, usize),
     touched_bytes: usize,
     page_bytes: usize,
     path_bytes: usize,
@@ -122,10 +125,25 @@ impl PlanningMemory {
         self.report(|usage| usage.path_bytes - usage.reported_path_bytes >= PATH_REPORT_BYTES)
     }
 
+    /// Grows the merge's reservation to the estimate of the last report
+    /// plus the weight of the plan's rows, and closes the rows when the
+    /// allowance has no room for them. It refuses nothing.
+    pub(super) fn charge_rows(&self) {
+        let (planned_bytes, working_bytes) = self.lock().reported;
+        let rows_bytes = self.rows.bytes();
+        if rows_bytes > 0
+            && !self
+                .allowance
+                .grow_with_rows(planned_bytes, working_bytes, rows_bytes)
+        {
+            self.rows.close();
+        }
+    }
+
     /// Applies `update` to the usage, and checks the allowance when `update`
-    /// returns true, then charges the rows, or closes them when the
-    /// allowance has no room. The check grows the merge's reservation
-    /// through a trait object, so it runs after the lock is released.
+    /// returns true, then charges the rows. The check grows the merge's
+    /// reservation through a trait object, so it runs after the lock is
+    /// released.
     fn report(&self, update: impl FnOnce(&mut Usage) -> bool) -> Result<()> {
         let (planned_bytes, working_bytes) = {
             let mut usage = self.lock();
@@ -136,14 +154,8 @@ impl PlanningMemory {
             (usage.planned_bytes, usage.working_bytes())
         };
         self.allowance.check(planned_bytes, working_bytes)?;
-        let rows_bytes = self.rows.bytes();
-        if rows_bytes > 0
-            && !self
-                .allowance
-                .grow_with_rows(planned_bytes, working_bytes, rows_bytes)
-        {
-            self.rows.close();
-        }
+        self.lock().reported = (planned_bytes, working_bytes);
+        self.charge_rows();
         Ok(())
     }
 
