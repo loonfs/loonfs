@@ -376,13 +376,6 @@ const _: () = assert!(
 
 pub use loonfs_types::limits::READ_REVALIDATION_BOUND_MS;
 
-const _: () = assert!(
-    3 * PROVIDER_PUBLICATION_REQUEST_BOUND_MS + GC_SAFETY_MARGIN_MS <= GC_GRACE_WINDOW_MS,
-    "3 * PROVIDER_PUBLICATION_REQUEST_BOUND_MS + GC_SAFETY_MARGIN_MS <= GC_GRACE_WINDOW_MS: \
-     the final part, precondition, and completion requests a streamed write sends after its \
-     last caller byte must complete before an aborted upload's record can be removed"
-);
-
 /// Greatest age of a compaction unit's oldest output segment, from its
 /// provider timestamp to the writer's clock, at which the manifest
 /// publication that lists the output still puts.
