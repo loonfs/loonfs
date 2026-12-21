@@ -197,6 +197,168 @@ fn every_one_of_is_a_discriminated_non_null_union() {
     }
 }
 
+/// Returns whether the server decodes a payload as one wire type.
+type Decode = fn(Value) -> bool;
+
+/// The unions declared without a catch-all, with one payload of each that the server decodes.
+/// `deny_unknown_fields` is on each enum, so one payload shows whether the decoder rejects an
+/// unknown field.
+fn closed_unions() -> Vec<(&'static str, Decode, Value)> {
+    fn decodes<T: serde::de::DeserializeOwned>(payload: Value) -> bool {
+        serde_json::from_value::<T>(payload).is_ok()
+    }
+    let inode_id = loonfs_types::inode_id::EXAMPLE;
+    vec![
+        (
+            "CreateUploadBody",
+            decodes::<loonfs_types::CreateUploadBody>,
+            json!({"mode": "service_proxied"}),
+        ),
+        (
+            "CompleteUploadBody",
+            decodes::<loonfs_types::CompleteUploadBody>,
+            json!({"mode": "service_proxied"}),
+        ),
+        (
+            "CommitPrecondition",
+            decodes::<loonfs_types::CommitPrecondition>,
+            json!({"kind": "namespace_head", "expected_head_seq": 1}),
+        ),
+        (
+            "FilesystemOperation",
+            decodes::<loonfs_types::FilesystemOperation>,
+            json!({"kind": "create_directory", "path": "/docs"}),
+        ),
+        (
+            "RetentionTarget",
+            decodes::<loonfs_types::RetentionTarget>,
+            json!({"kind": "head"}),
+        ),
+        (
+            "RunMaintenanceJobRequest",
+            decodes::<loonfs_types::RunMaintenanceJobRequest>,
+            json!({"kind": "gc"}),
+        ),
+        (
+            "RunPoolMaintenanceJobRequest",
+            decodes::<loonfs_types::RunPoolMaintenanceJobRequest>,
+            json!({"kind": "gc"}),
+        ),
+        (
+            "MergeConflict",
+            decodes::<loonfs_types::MergeConflict>,
+            json!({"kind": "dependency", "inode_id": inode_id, "dependency": {"path": "/docs"}}),
+        ),
+    ]
+}
+
+#[test]
+fn every_variant_of_a_union_without_a_catch_all_rejects_unknown_fields() {
+    let spec: Value = serde_json::from_str(
+        &std::fs::read_to_string(OPENAPI_JSON_PATH).expect("read static openapi json"),
+    )
+    .expect("parse openapi json");
+    let schemas = spec
+        .get("components")
+        .and_then(|components| components.get("schemas"))
+        .and_then(Value::as_object)
+        .expect("openapi schemas object");
+    let mut unions = closed_unions();
+    // An object that flattens a closed group, rather than a union.
+    unions.push((
+        "MergeConflictVersion",
+        |payload| serde_json::from_value::<loonfs_types::MergeConflictVersion>(payload).is_ok(),
+        json!({"path": "/docs"}),
+    ));
+
+    for (schema_name, decode, accepted) in unions {
+        let mut rejected = accepted.clone();
+        rejected["unknown_field"] = json!(1);
+        assert!(decode(accepted.clone()), "the server rejects {accepted}");
+        assert!(!decode(rejected.clone()), "the server accepts {rejected}");
+        assert!(
+            schema_admits_fields(schemas, schema_name, &accepted),
+            "`{schema_name}` rejects {accepted}"
+        );
+        assert!(
+            !schema_admits_fields(schemas, schema_name, &rejected),
+            "`{schema_name}` admits {rejected}"
+        );
+        let variants = match schemas[schema_name].get("oneOf") {
+            Some(_) => one_of_schema_names(schemas, schema_name),
+            None => vec![schema_name],
+        };
+        for variant in variants {
+            assert_eq!(
+                schemas[variant].get("additionalProperties"),
+                Some(&json!(false)),
+                "`{variant}` of `{schema_name}` admits unknown fields"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_variant_of_a_union_with_a_catch_all_rejects_unknown_fields() {
+    let spec: Value = serde_json::from_str(
+        &std::fs::read_to_string(OPENAPI_JSON_PATH).expect("read static openapi json"),
+    )
+    .expect("parse openapi json");
+    let schemas = spec
+        .get("components")
+        .and_then(|components| components.get("schemas"))
+        .and_then(Value::as_object)
+        .expect("openapi schemas object");
+    let closed: BTreeSet<&str> = closed_unions().iter().map(|(name, ..)| *name).collect();
+    let open: Vec<&str> = schemas
+        .iter()
+        .filter(|(name, schema)| {
+            schema.get("discriminator").is_some() && !closed.contains(name.as_str())
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        open.contains(&"RunMaintenanceJobResponse") && open.contains(&"PathEntry"),
+        "the open unions include the responses and the composites: {open:?}"
+    );
+    for schema_name in open {
+        for variant in one_of_schema_names(schemas, schema_name) {
+            assert_ne!(
+                schemas[variant].get("additionalProperties"),
+                Some(&json!(false)),
+                "`{variant}` of `{schema_name}` rejects unknown fields"
+            );
+        }
+    }
+}
+
+/// Returns whether the payload's field names pass the `additionalProperties` keyword of the
+/// schema, or of the union variant that the payload's tag selects.
+fn schema_admits_fields(
+    schemas: &serde_json::Map<String, Value>,
+    schema_name: &str,
+    payload: &Value,
+) -> bool {
+    let mut schema = &schemas[schema_name];
+    if let Some(discriminator) = schema.get("discriminator") {
+        let tag = payload[discriminator["propertyName"]
+            .as_str()
+            .expect("discriminator property name")]
+        .as_str()
+        .expect("payload tag");
+        let reference = discriminator["mapping"][tag]
+            .as_str()
+            .expect("discriminator mapping for the payload's tag");
+        schema = component_schema_for_ref(schemas, reference).expect("variant component");
+    }
+    schema.get("additionalProperties") != Some(&json!(false))
+        || payload
+            .as_object()
+            .expect("payload object")
+            .keys()
+            .all(|field| schema["properties"].get(field).is_some())
+}
+
 #[test]
 fn no_schema_a_response_reaches_admits_null() {
     let spec: Value = serde_json::from_str(

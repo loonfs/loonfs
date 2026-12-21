@@ -2,9 +2,12 @@
 //!
 //! Utoipa derives fields from the wire types. These declarations choose the tag,
 //! the few types whose fields belong to every variant, and the catch-all variant
-//! or string value a client decodes but the document leaves out. Assembly is
-//! local to each declared type, and it never searches a document for unions or
-//! guesses tags.
+//! or string value a client decodes but the document leaves out. A union
+//! declared without a catch-all is a request or durable type that rejects
+//! unknown fields, so each of its variants has `additionalProperties: false`.
+//! A union with a catch-all is a response, whose variants accept unknown
+//! fields. Assembly is local to each declared type, and it never searches a
+//! document for unions or guesses tags.
 
 use super::*;
 use serde_json::{json, Map, Value};
@@ -85,8 +88,18 @@ impl NamedSchemas {
     fn tagged<T: ToSchema>(&mut self, tag: &str, catch_all: Option<&str>) {
         let source = Source::of::<T>();
         let mut union = source.schema.clone();
-        if let Some(catch_all) = catch_all {
-            strip_catch_all(&mut union, tag, catch_all, &T::name());
+        match catch_all {
+            Some(catch_all) => strip_catch_all(&mut union, tag, catch_all, &T::name()),
+            // A union without a catch-all is a request or durable type, which rejects unknown
+            // fields (`deny_unknown_fields` on the enum), so every variant is closed.
+            None => {
+                for variant in union["oneOf"]
+                    .as_array_mut()
+                    .expect("a tagged union schema should have a `oneOf` array")
+                {
+                    variant["additionalProperties"] = json!(false);
+                }
+            }
         }
         self.union(&T::name(), tag, union, &source, None);
     }
@@ -270,6 +283,13 @@ impl NamedSchemas {
                 member.get("allOf").is_none() && member.get("oneOf").is_none(),
                 "flattened member must be an object"
             );
+            // Utoipa doesn't write `additionalProperties: false` on an `allOf`, so a member
+            // that rejects unknown fields keeps the merged object closed. Union variants are
+            // closed by their declaration (see `tagged`), so this matters for an object that
+            // flattens a closed group, such as `MergeConflictVersion`.
+            if member["additionalProperties"] == json!(false) {
+                schema["additionalProperties"] = json!(false);
+            }
             merge_fields(&mut schema, member);
         }
         schema

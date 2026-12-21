@@ -390,6 +390,7 @@
         ]
       },
       "CommitPreconditionAccessRevision": {
+        "additionalProperties": false,
         "description": "A requirement that the inode is visible and has the access revision that the caller read.",
         "properties": {
           "expected_access_revision_no": {
@@ -415,6 +416,7 @@
         "type": "object"
       },
       "CommitPreconditionAttributesRevision": {
+        "additionalProperties": false,
         "description": "A requirement that the inode is visible and has the attribute revision that the caller read.",
         "properties": {
           "expected_attributes_revision_no": {
@@ -440,6 +442,7 @@
         "type": "object"
       },
       "CommitPreconditionFileRevision": {
+        "additionalProperties": false,
         "description": "A requirement that the inode is visible and has the content revision that the caller read.",
         "properties": {
           "expected_revision_no": {
@@ -465,6 +468,7 @@
         "type": "object"
       },
       "CommitPreconditionInodeBinding": {
+        "additionalProperties": false,
         "description": "A requirement that a visible inode still has the binding that the caller read.",
         "properties": {
           "expected_binding_version": {
@@ -490,6 +494,7 @@
         "type": "object"
       },
       "CommitPreconditionNameAbsence": {
+        "additionalProperties": false,
         "description": "A requirement that no visible entry with this name exists under the parent inode.",
         "properties": {
           "display_name": {
@@ -515,6 +520,7 @@
         "type": "object"
       },
       "CommitPreconditionNamespaceHead": {
+        "additionalProperties": false,
         "description": "A requirement that the head sequence before the commit equals `expected_head_seq`.",
         "properties": {
           "expected_head_seq": {
@@ -535,6 +541,7 @@
         "type": "object"
       },
       "CommitPreconditionPathAbsence": {
+        "additionalProperties": false,
         "description": "A requirement that no visible entry exists at the full path.",
         "properties": {
           "kind": {
@@ -555,6 +562,7 @@
         "type": "object"
       },
       "CommitPreconditionPathBinding": {
+        "additionalProperties": false,
         "description": "A requirement that the path still has the binding that the caller read.",
         "properties": {
           "expected_binding_version": {
@@ -613,6 +621,7 @@
         ]
       },
       "CompleteUploadBodyDirectMultipart": {
+        "additionalProperties": false,
         "description": "The completion of a direct multipart upload.",
         "properties": {
           "content": {
@@ -641,6 +650,7 @@
         "type": "object"
       },
       "CompleteUploadBodyDirectPut": {
+        "additionalProperties": false,
         "description": "The completion of a direct PUT upload.",
         "properties": {
           "content": {
@@ -661,6 +671,7 @@
         "type": "object"
       },
       "CompleteUploadBodyServiceProxied": {
+        "additionalProperties": false,
         "description": "The completion of a service-proxied upload.",
         "properties": {
           "mode": {
@@ -1015,6 +1026,7 @@
         ]
       },
       "CreateUploadBodyDirectMultipart": {
+        "additionalProperties": false,
         "description": "A transport in which the client writes the object in parts through presigned part uploads.",
         "properties": {
           "mode": {
@@ -1036,6 +1048,7 @@
         "type": "object"
       },
       "CreateUploadBodyDirectPut": {
+        "additionalProperties": false,
         "description": "A transport in which the client writes the whole object through one presigned request.",
         "properties": {
           "mode": {
@@ -1057,6 +1070,7 @@
         "type": "object"
       },
       "CreateUploadBodyServiceProxied": {
+        "additionalProperties": false,
         "description": "A transport in which the client sends the bytes to the service, which writes the content\nobject.",
         "properties": {
           "mode": {
@@ -2209,6 +2223,7 @@
         ]
       },
       "FilesystemOperationAppendFile": {
+        "additionalProperties": false,
         "description": "An operation that adds bytes to the end of a file as its next revision.",
         "properties": {
           "expected_inode_id": {
@@ -2243,6 +2258,7 @@
         "type": "object"
       },
       "FilesystemOperationAppendFileByInode": {
+        "additionalProperties": false,
         "description": "An operation that adds bytes to the end of a file inode as its next revision.",
         "properties": {
           "expected_revision_no": {
@@ -2273,6 +2289,7 @@
         "type": "object"
       },
       "FilesystemOperationCopyByInode": {
+        "additionalProperties": false,
         "description": "An operation that copies a file inode to a new name under a parent inode.",
         "properties": {
           "behavior": {
@@ -2315,6 +2332,7 @@
         "type": "object"
       },
       "FilesystemOperationCopyPath": {
+        "additionalProperties": false,
         "description": "An operation that copies a file from one path to another.",
         "properties": {
           "behavior": {
@@ -2352,6 +2370,7 @@
         "type": "object"
       },
       "FilesystemOperationCreateDirectory": {
+        "additionalProperties": false,
         "description": "An operation that creates one directory.",
         "properties": {
           "kind": {
@@ -2376,6 +2395,7 @@
         "type": "object"
       },
       "FilesystemOperationCreateDirectoryByInode": {
+        "additionalProperties": false,
         "description": "An operation that creates a directory under an existing parent inode.",
         "properties": {
           "display_name": {
@@ -2401,6 +2421,7 @@
         "type": "object"
       },
       "FilesystemOperationCreateFileByInode": {
+        "additionalProperties": false,
         "description": "An operation that creates a file with an unused name under an existing parent inode.\n\nThe operation requires exactly one of `content_ref` and `inline_content`.",
         "properties": {
           "content_ref": {
@@ -2435,6 +2456,7 @@
         "type": "object"
       },
       "FilesystemOperationDeleteByInode": {
+        "additionalProperties": false,
         "description": "An operation that deletes an inode if its current binding version is\n`expected_binding_version`.",
         "properties": {
           "behavior": {
@@ -2464,6 +2486,7 @@
         "type": "object"
       },
       "FilesystemOperationDeletePath": {
+        "additionalProperties": false,
         "description": "An operation that deletes the file or directory at one path.",
         "properties": {
           "behavior": {
@@ -2492,6 +2515,7 @@
         "type": "object"
       },
       "FilesystemOperationMoveByInode": {
+        "additionalProperties": false,
         "description": "An operation that moves an inode if its current binding version is\n`expected_binding_version`.",
         "properties": {
           "behavior": {
@@ -2539,6 +2563,7 @@
         "type": "object"
       },
       "FilesystemOperationMovePath": {
+        "additionalProperties": false,
         "description": "An operation that moves a file or directory from one path to another.",
         "properties": {
           "behavior": {
@@ -2576,6 +2601,7 @@
         "type": "object"
       },
       "FilesystemOperationPutFile": {
+        "additionalProperties": false,
         "description": "An operation that creates or replaces one file from uploaded or inline content.\n\nThe operation requires exactly one of `content_ref` and `inline_content`.",
         "properties": {
           "behavior": {
@@ -2617,6 +2643,7 @@
         "type": "object"
       },
       "FilesystemOperationPutFileRevisionByInode": {
+        "additionalProperties": false,
         "description": "An operation that adds a revision to a file inode if the inode's current revision is\n`expected_revision_no`.\n\nThe operation requires exactly one of `content_ref` and `inline_content`.",
         "properties": {
           "content_ref": {
@@ -2651,6 +2678,7 @@
         "type": "object"
       },
       "FilesystemOperationRestoreDeleted": {
+        "additionalProperties": false,
         "description": "An operation that restores the deletion that `inode_id` and `deletion_seq` identify.\n\nTo choose the destination, set `destination_path`, or set `destination_parent_inode_id` and\n`destination_display_name`. If you set neither, the restore uses the parent and name\nrecorded with the deletion.",
         "properties": {
           "deletion_seq": {
@@ -2688,6 +2716,7 @@
         "type": "object"
       },
       "FilesystemOperationRestoreRevision": {
+        "additionalProperties": false,
         "description": "An operation that restores an older revision as the current revision of the file at a path.",
         "properties": {
           "kind": {
@@ -2713,6 +2742,7 @@
         "type": "object"
       },
       "FilesystemOperationRestoreRevisionByInode": {
+        "additionalProperties": false,
         "description": "An operation that restores an older revision as the current revision of a file inode.",
         "properties": {
           "inode_id": {
@@ -2738,6 +2768,7 @@
         "type": "object"
       },
       "FilesystemOperationUpdateAccess": {
+        "additionalProperties": false,
         "description": "An operation that replaces the access row of the inode that a path resolves to.\n\nThe root path is a valid target.",
         "properties": {
           "boundary": {
@@ -2776,6 +2807,7 @@
         "type": "object"
       },
       "FilesystemOperationUpdateAccessByInode": {
+        "additionalProperties": false,
         "description": "An operation that replaces the access row of a visible inode.\n\nThe root inode is a valid target.",
         "properties": {
           "boundary": {
@@ -2810,6 +2842,7 @@
         "type": "object"
       },
       "FilesystemOperationUpdateAttributes": {
+        "additionalProperties": false,
         "description": "An operation that writes and removes attributes on the inode that a path resolves to.",
         "properties": {
           "expected_attributes_revision_no": {
@@ -2857,6 +2890,7 @@
         "type": "object"
       },
       "FilesystemOperationUpdateAttributesByInode": {
+        "additionalProperties": false,
         "description": "An operation that writes and removes attributes on a visible inode.",
         "properties": {
           "expected_attributes_revision_no": {
@@ -3905,6 +3939,7 @@
         ]
       },
       "MergeConflictAccess": {
+        "additionalProperties": false,
         "description": "The inode's current access row was committed after the fork point by a commit that isn't a\nmerge of this fork.",
         "properties": {
           "base": {
@@ -3937,6 +3972,7 @@
         "type": "object"
       },
       "MergeConflictAttributes": {
+        "additionalProperties": false,
         "description": "The inode's current attribute row was committed after the fork point by a commit that\nisn't a merge of this fork.",
         "properties": {
           "base": {
@@ -3969,6 +4005,7 @@
         "type": "object"
       },
       "MergeConflictBinding": {
+        "additionalProperties": false,
         "description": "The inode's current binding was committed after the fork point by a commit that isn't a\nmerge of this fork.",
         "properties": {
           "base": {
@@ -4001,6 +4038,7 @@
         "type": "object"
       },
       "MergeConflictContent": {
+        "additionalProperties": false,
         "description": "The file's current revision was committed after the fork point by a commit that isn't a\nmerge of this fork.",
         "properties": {
           "base": {
@@ -4033,6 +4071,7 @@
         "type": "object"
       },
       "MergeConflictDependency": {
+        "additionalProperties": false,
         "description": "The change depends on a change that a rebase's replay commit skipped: a create, a\nrestore, or a move into a directory whose create or restore was skipped, or the delete of\na directory that still contains an inode whose move out of it was skipped.",
         "properties": {
           "base": {
@@ -4066,6 +4105,7 @@
         "type": "object"
       },
       "MergeConflictName": {
+        "additionalProperties": false,
         "description": "Another inode has the name that the fork's create or move needs. `target` is the version\nof that inode.",
         "properties": {
           "base": {
@@ -4098,6 +4138,7 @@
         "type": "object"
       },
       "MergeConflictSubtree": {
+        "additionalProperties": false,
         "description": "Something below a directory that the fork deleted or moved changed after the fork point.",
         "properties": {
           "base": {
@@ -4130,6 +4171,7 @@
         "type": "object"
       },
       "MergeConflictVersion": {
+        "additionalProperties": false,
         "description": "One version of an inode in a merge conflict.",
         "properties": {
           "content_ref": {
@@ -4151,6 +4193,7 @@
         "type": "object"
       },
       "MergeConflictVisibility": {
+        "additionalProperties": false,
         "description": "A deletion hides the inode or one of its ancestors, or the parent that an inode that the\nfork created or moved needs.",
         "properties": {
           "base": {
@@ -5306,6 +5349,7 @@
         ]
       },
       "RetentionTargetCutoff": {
+        "additionalProperties": false,
         "description": "The last commit made at or before a time.\n\nCommit times come from writers' clocks and need not increase with sequence, so the advance\nreads commits upward from the floor and stops at the first one made after the cutoff.",
         "properties": {
           "cutoff_at_ms": {
@@ -5328,6 +5372,7 @@
         "type": "object"
       },
       "RetentionTargetHead": {
+        "additionalProperties": false,
         "description": "The folded manifest head.",
         "properties": {
           "kind": {
@@ -5343,6 +5388,7 @@
         "type": "object"
       },
       "RetentionTargetSeq": {
+        "additionalProperties": false,
         "description": "A sequence.",
         "properties": {
           "kind": {
@@ -5363,6 +5409,7 @@
         "type": "object"
       },
       "RetentionTargetWindow": {
+        "additionalProperties": false,
         "description": "The last commit made at or before the server's current time minus the namespace's\nretention window. When the namespace has no window, the floor stays where it is.\n\nThe advance reads the namespace's window from the manifest that it plans from, so a host\nthat advances floors on a schedule needs no extra request to read each namespace's window.",
         "properties": {
           "kind": {
@@ -5415,6 +5462,7 @@
         ]
       },
       "RunMaintenanceJobRequestGc": {
+        "additionalProperties": false,
         "description": "A garbage collection job for aged, unreferenced objects, which also collects the grep\nindex's objects when the deployment maintains a grep index.",
         "properties": {
           "kind": {
@@ -5430,6 +5478,7 @@
         "type": "object"
       },
       "RunMaintenanceJobRequestInstall": {
+        "additionalProperties": false,
         "description": "A job that installs a build result that another process built and wrote to the\nnamespace's store.",
         "properties": {
           "build_id": {
@@ -5450,6 +5499,7 @@
         "type": "object"
       },
       "RunMaintenanceJobRequestMetadata": {
+        "additionalProperties": false,
         "description": "A job that folds the WAL tail and compacts metadata until nothing is due, or until the job\nreaches its work limit.",
         "properties": {
           "kind": {
@@ -5471,6 +5521,7 @@
         "type": "object"
       },
       "RunMaintenanceJobRequestRetention": {
+        "additionalProperties": false,
         "description": "A job that advances the retention floor toward the folded manifest head, or toward the\ntarget that the request sets.\n\nThe floor doesn't pass a commit that's less than 24 hours old.",
         "properties": {
           "kind": {
@@ -5490,6 +5541,7 @@
         "type": "object"
       },
       "RunMaintenanceJobRequestRetentionWindow": {
+        "additionalProperties": false,
         "description": "A job that sets or clears the namespace's retention window.",
         "properties": {
           "kind": {
@@ -5730,6 +5782,7 @@
         ]
       },
       "RunPoolMaintenanceJobRequestGc": {
+        "additionalProperties": false,
         "description": "A garbage collection job for the pool's aged, unreferenced content objects and upload\nrecords.",
         "properties": {
           "kind": {
