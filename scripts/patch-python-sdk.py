@@ -83,11 +83,17 @@ source = replace_once(
     source,
     "def _should_retry(response: httpx.Response) -> bool:\n"
     "    return response.status_code >= 500 or response.status_code in [429, 408, 409]\n",
+    "# _MAX_ERROR_ENVELOPE_BYTES is more than a LoonFS error envelope takes.\n"
+    "_MAX_ERROR_ENVELOPE_BYTES = 1 << 20\n"
+    "\n"
+    "\n"
     "def _has_error_envelope(response: httpx.Response) -> bool:\n"
-    "    # LoonFS returns an error as a JSON object with a code and a message.\n"
+    "    # LoonFS returns an error as a JSON object with a code and a message. A\n"
+    "    # streamed body longer than _MAX_ERROR_ENVELOPE_BYTES isn't read, and it\n"
+    "    # isn't an envelope.\n"
     "    try:\n"
     "        body = response.json()\n"
-    "    except ValueError:\n"
+    "    except (ValueError, httpx.ResponseNotRead):\n"
     "        return False\n"
     '    return isinstance(body, dict) and isinstance(body.get("code"), str) and isinstance(body.get("message"), str)\n'
     "\n"
@@ -112,8 +118,52 @@ source = replace_once(
     "        return False\n"
     "    if _retry_rule_reads_the_body(response) and _has_error_envelope(response):\n"
     '        return "retry-after" in response.headers\n'
-    "    return _has_resent_status(response)\n",
+    "    return _has_resent_status(response)\n"
+    "\n"
+    "\n"
+    "def _with_body(response: httpx.Response, content: typing.Any) -> httpx.Response:\n"
+    "    # The new body is decoded, so it has no content encoding.\n"
+    "    headers = response.headers.copy()\n"
+    '    headers.pop("content-encoding", None)\n'
+    "    return httpx.Response(response.status_code, headers=headers, content=content, request=response.request)\n"
+    "\n"
+    "\n"
+    "def _read_error_start(response: httpx.Response) -> httpx.Response:\n"
+    "    # Reads at most _MAX_ERROR_ENVELOPE_BYTES of a streamed error response, so\n"
+    "    # the SDK doesn't read a large body from another server, such as a proxy,\n"
+    "    # before it resends the request. The returned response has the same body,\n"
+    "    # with the bytes read so far in front of the bytes that weren't.\n"
+    "    rest = response.iter_bytes()\n"
+    "    start = []\n"
+    "    size = 0\n"
+    "    for chunk in rest:\n"
+    "        start.append(chunk)\n"
+    "        size += len(chunk)\n"
+    "        if size > _MAX_ERROR_ENVELOPE_BYTES:\n"
+    "            return _with_body(response, itertools.chain(start, rest))\n"
+    '    return _with_body(response, b"".join(start))\n'
+    "\n"
+    "\n"
+    "async def _aread_error_start(response: httpx.Response) -> httpx.Response:\n"
+    "    # The asynchronous form of _read_error_start.\n"
+    "    rest = response.aiter_bytes()\n"
+    "    start = []\n"
+    "    size = 0\n"
+    "    async for chunk in rest:\n"
+    "        start.append(chunk)\n"
+    "        size += len(chunk)\n"
+    "        if size > _MAX_ERROR_ENVELOPE_BYTES:\n"
+    "\n"
+    "            async def body() -> typing.AsyncIterator[bytes]:\n"
+    "                for piece in start:\n"
+    "                    yield piece\n"
+    "                async for piece in rest:\n"
+    "                    yield piece\n"
+    "\n"
+    "            return _with_body(response, body())\n"
+    '    return _with_body(response, b"".join(start))\n',
 )
+source = replace_once(source, "import email.utils\n", "import email.utils\nimport itertools\n")
 # The generated stream methods send a request once. A file read goes through
 # them, so the patch resends a streamed request by the same rule, before the
 # caller reads any of the response.
@@ -129,8 +179,8 @@ stream_arguments = (
     "            timeout=timeout,\n"
 )
 for enter, read, sleep in (
-    ("with", "stream.read()", "time.sleep(delay)"),
-    ("async with", "await stream.aread()", "await asyncio.sleep(delay)"),
+    ("with", "stream = _read_error_start(stream)", "time.sleep(delay)"),
+    ("async with", "stream = await _aread_error_start(stream)", "await asyncio.sleep(delay)"),
 ):
     source = replace_once(
         source,
