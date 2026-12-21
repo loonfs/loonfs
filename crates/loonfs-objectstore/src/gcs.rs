@@ -311,6 +311,7 @@ impl ProviderSigner for GcsRequestSigner {
                 crate::signed_request::metadata_from_signed_head(
                     key,
                     &response,
+                    None,
                     "x-goog-generation",
                     stored_crc32c_from_headers,
                 )

@@ -312,6 +312,7 @@ impl ProviderSigner for S3RequestSigner {
                 crate::signed_request::metadata_from_signed_head(
                     key,
                     &response,
+                    None,
                     VERSION_ID_HEADER,
                     s3_stored_checksum,
                 )
