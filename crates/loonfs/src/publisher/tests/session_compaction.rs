@@ -1191,3 +1191,75 @@ async fn a_session_compaction_ends_with_its_call_once_admission_closes() {
     assert!(due.compaction_due, "the rest of the backlog is still due");
     writer.shutdown().await.expect("shut down writer");
 }
+
+/// Checks that a fold that publishes while the session's compaction checks
+/// an older manifest makes the compaction check again. The runtime caches no
+/// manifest, so each check reads its manifest from the store. The store
+/// blocks the fold that makes a unit due at its manifest put, and the
+/// compaction's check at its read of the manifest before that one. The fold
+/// then publishes, the check finds nothing due on the older manifest, and
+/// after the drain a metadata call finds nothing to compact.
+#[tokio::test]
+async fn a_fold_during_the_compactions_last_check_makes_it_check_again() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("fold-during-check").expect("namespace id");
+    let reads = BlockingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::Read,
+    );
+    let store = Arc::new(BlockingStore::new(
+        reads,
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::Put,
+    ));
+    let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+        .session_fold_at_wal_objects(FOLD_EVERY_WRITE)
+        .metadata_cache(
+            crate::MetadataCache::builder()
+                .max_manifest_bytes(0)
+                .build(),
+        )
+        .build()
+        .await
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
+    let namespace =
+        session_one_fold_short(&writer, store.inner().inner(), namespace_id.as_str()).await;
+
+    store.block_next();
+    namespace
+        .put_file("/file-due", b"body")
+        .await
+        .expect("put the file whose fold makes compaction due");
+    bounded(Duration::from_secs(10), store.wait_until_blocked())
+        .await
+        .expect("the fold reaches its manifest put");
+    store.inner().block_next();
+    namespace.session().publisher.start_compaction();
+    bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
+        .await
+        .expect("the compaction's check reads the manifest before the fold's");
+    store.release();
+    bounded(Duration::from_secs(10), namespace.wait_for_fold())
+        .await
+        .expect("the fold publishes while the check is parked")
+        .expect("the fold task");
+    store.inner().release();
+    bounded(Duration::from_secs(30), writer.drain())
+        .await
+        .expect("the session's compaction ends")
+        .expect("drain");
+
+    let response = namespace
+        .maintain_metadata(&crate::MaintenanceCancellation::new())
+        .await
+        .expect("the metadata call");
+    assert_eq!(
+        (response.outcome, response.compaction_units),
+        (crate::MetadataMaintenanceOutcome::CaughtUp, 0),
+        "the session's compaction left nothing due"
+    );
+    writer.shutdown().await.expect("shut down writer");
+}

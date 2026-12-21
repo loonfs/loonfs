@@ -115,8 +115,11 @@ impl NamespacePublisher {
 
     /// Starts the session's metadata compaction unless the runtime doesn't
     /// build (see [`RuntimeConfig::writer_builds`](crate::RuntimeConfig::writer_builds)),
-    /// one is running, or the session no longer admits work. A panicked
-    /// compaction may run again after the next fold.
+    /// one is running, or the session no longer admits work. When one is
+    /// running, the call records a check that the task owes, because the
+    /// task's call in progress may have read a manifest older than the fold's
+    /// (see [`Self::run_compaction`]). A panicked compaction may run again
+    /// after the next fold.
     pub(super) fn start_compaction(&self) {
         if !self.context.runtime_core.config().writer_builds {
             return;
@@ -130,6 +133,7 @@ impl NamespacePublisher {
             .as_ref()
             .is_some_and(SessionTask::is_running)
         {
+            state.compaction_check_owed = true;
             return;
         }
         let publisher = self.clone();
@@ -147,10 +151,19 @@ impl NamespacePublisher {
     /// with work still due, so a backlog that a burst of writes left drains
     /// without waiting for the next fold. A call that published one unit and
     /// then stopped after three refused units counts as progress, so the
-    /// same window can be built and refused three more times. The task ends
-    /// after a call that finds nothing due, publishes nothing or fails, and
-    /// before a call once the session no longer admits work (the check that
+    /// same window can be built and refused three more times. After a call
+    /// that finds nothing due, publishes nothing or fails, the task calls
+    /// again when a fold published while that call ran (see
+    /// [`Self::start_compaction`]), and otherwise ends. It also ends before a
+    /// call once the session no longer admits work (the check that
     /// [`Self::start_compaction`] makes). The next fold starts it again.
+    ///
+    /// The task clears the owed check before each call, under the lock of
+    /// its admission check. After the call, it reads the owed check and
+    /// clears its slot under one state lock, as the worker clears its own
+    /// (see `clear_worker_if_idle`), so a fold that finishes before that lock
+    /// leaves a check that the task makes, and a fold that finishes after it
+    /// finds no task and starts one.
     ///
     /// Each unit takes the namespace's compaction lock and a compaction
     /// permit for itself, so this task and a host's metadata call on the
@@ -159,17 +172,26 @@ impl NamespacePublisher {
     /// unit.
     async fn run_compaction(&self) {
         loop {
-            if self.context.writer.upgrade().is_none()
-                || self.admitted_session(&self.lock_state()).is_err()
-            {
+            if self.context.writer.upgrade().is_none() {
                 return;
+            }
+            {
+                let mut state = self.lock_state();
+                if self.admitted_session(&state).is_err() {
+                    return;
+                }
+                // The call reads every manifest published before it starts.
+                state.compaction_check_owed = false;
             }
             let result = Box::pin(self.compact_namespace(None, &self.stop)).await;
             match result {
                 Ok(response)
                     if response.outcome == MetadataMaintenanceOutcome::Due
-                        && response.compaction_units > 0 => {}
-                Ok(_) => return,
+                        && response.compaction_units > 0 =>
+                {
+                    continue;
+                }
+                Ok(_) => {}
                 Err(error) => {
                     phase_event!(
                         self.context.runtime_core,
@@ -177,10 +199,14 @@ impl NamespacePublisher {
                         self.namespace_id,
                         tracing::Level::WARN,
                         error = %error.public_message(),
-                        "session metadata compaction failed; the next fold starts it again"
+                        "session metadata compaction failed"
                     );
-                    return;
                 }
+            }
+            let mut state = self.lock_state();
+            if !std::mem::take(&mut state.compaction_check_owed) {
+                state.compaction = None;
+                return;
             }
         }
     }
