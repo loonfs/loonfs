@@ -1193,12 +1193,12 @@ async fn a_session_compaction_ends_with_its_call_once_admission_closes() {
 }
 
 /// Checks that a fold that publishes while the session's compaction checks
-/// an older manifest makes the compaction check again. The runtime keeps no
-/// manifest, so each check reads its manifest from the store. The fold that
-/// makes a unit due is parked at its manifest put, and the compaction's
-/// check is parked at its read of the manifest before that one. The fold
+/// an older manifest makes the compaction check again. The runtime caches no
+/// manifest, so each check reads its manifest from the store. The store
+/// blocks the fold that makes a unit due at its manifest put, and the
+/// compaction's check at its read of the manifest before that one. The fold
 /// then publishes, the check finds nothing due on the older manifest, and
-/// the drain that follows leaves nothing for a metadata call to compact.
+/// after the drain a metadata call finds nothing to compact.
 #[tokio::test]
 async fn a_fold_during_the_compactions_last_check_makes_it_check_again() {
     let temp_dir = tempdir().expect("tempdir");
