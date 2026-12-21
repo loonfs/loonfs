@@ -340,9 +340,13 @@ impl ProviderSigner for AzureRequestSigner {
                 let response = self
                     .send(key, http::Request::head(url), HttpRequestBody::empty())
                     .await?;
-                metadata_from_signed_head(key, &response, VERSION_ID_HEADER, |headers| {
-                    stored_crc64(headers, STORED_CRC64_HEADER)
-                })
+                metadata_from_signed_head(
+                    key,
+                    &response,
+                    error_code(&response),
+                    VERSION_ID_HEADER,
+                    |headers| stored_crc64(headers, STORED_CRC64_HEADER),
+                )
             })
             .await
     }
@@ -808,27 +812,47 @@ mod tests {
         }
     }
 
-    /// Checks that a failed request's error names the service's error code.
+    /// Checks that a failed request's error names the service's error code,
+    /// for a HEAD as for other requests, and that a HEAD of a missing blob
+    /// still reports the blob as absent.
     #[test]
     fn a_failed_requests_error_names_the_services_error_code() {
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            ERROR_CODE_HEADER,
-            http::HeaderValue::from_static("InvalidResourceName"),
-        );
-        let response = SignedResponse {
-            status: http::StatusCode::BAD_REQUEST,
-            headers,
-            body: Bytes::new(),
+        let key = "namespaces/demo/wal/1";
+        let response = |status: http::StatusCode, code: &'static str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(ERROR_CODE_HEADER, http::HeaderValue::from_static(code));
+            SignedResponse {
+                status,
+                headers,
+                body: Bytes::new(),
+            }
         };
+        let head = |response: &SignedResponse| {
+            metadata_from_signed_head(
+                key,
+                response,
+                error_code(response),
+                VERSION_ID_HEADER,
+                |_| None,
+            )
+        };
+        let invalid = response(http::StatusCode::BAD_REQUEST, "InvalidResourceName");
 
-        let error = ensure_succeeded("namespaces/demo/wal/1", &response, error_code(&response))
-            .expect_err("a failed request");
+        let errors = [
+            ensure_succeeded(key, &invalid, error_code(&invalid)).expect_err("a failed request"),
+            head(&invalid).expect_err("a failed head"),
+        ];
 
+        for error in errors {
+            assert_matches!(
+                error,
+                ObjectStoreError::Transport { message, retryable: false, .. }
+                    if message == "provider request failed: InvalidResourceName"
+            );
+        }
         assert_matches!(
-            error,
-            ObjectStoreError::Transport { message, retryable: false, .. }
-                if message == "provider request failed: InvalidResourceName"
+            head(&response(http::StatusCode::NOT_FOUND, "BlobNotFound")),
+            Ok(None)
         );
     }
 

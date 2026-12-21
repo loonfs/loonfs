@@ -94,14 +94,19 @@ pub(crate) async fn send_request(
     })
 }
 
+/// Returns the object metadata in a signed HEAD `response`, or `None` when
+/// the object is missing. A HEAD response has no body, so `code` is the
+/// provider's error code from a response header, for a provider that sends
+/// one.
 pub(crate) fn metadata_from_signed_head(
     key: &str,
     response: &SignedResponse,
+    code: Option<&str>,
     version_header: &str,
     stored_checksum: impl FnOnce(&http::HeaderMap) -> Option<Checksum>,
 ) -> Result<Option<crate::ObjectMetadata>> {
     if !response.status.is_success() {
-        return match request_error(key, response.status, None) {
+        return match request_error(key, response.status, code) {
             ObjectStoreError::NotFound { .. } => Ok(None),
             error => Err(error),
         };
@@ -230,9 +235,10 @@ mod tests {
                 ("last-modified", "Thu, 01 Jan 1970 00:00:01 GMT"),
             ],
         );
-        let metadata = metadata_from_signed_head("key", &response, "x-amz-version-id", |_| None)
-            .expect("head")
-            .expect("object");
+        let metadata =
+            metadata_from_signed_head("key", &response, None, "x-amz-version-id", |_| None)
+                .expect("head")
+                .expect("object");
         assert_eq!(metadata.last_modified_at_ms, Some(1000));
         let epoch = head(
             200,
@@ -242,7 +248,7 @@ mod tests {
                 ("last-modified", "Thu, 01 Jan 1970 00:00:00 GMT"),
             ],
         );
-        let metadata = metadata_from_signed_head("key", &epoch, "x-amz-version-id", |_| None)
+        let metadata = metadata_from_signed_head("key", &epoch, None, "x-amz-version-id", |_| None)
             .expect("head")
             .expect("object");
         assert_eq!(metadata.last_modified_at_ms, None);
@@ -252,7 +258,7 @@ mod tests {
     fn a_signed_head_reports_the_length_and_etag_or_absence() {
         let key = "namespaces/demo/content/con_1";
         let read = |response: &SignedResponse| {
-            metadata_from_signed_head(key, response, "x-amz-version-id", |_| None)
+            metadata_from_signed_head(key, response, None, "x-amz-version-id", |_| None)
         };
         let metadata = read(&head(200, &[("content-length", "12"), ("etag", "\"v1\"")]))
             .expect("present")
