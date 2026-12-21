@@ -199,9 +199,12 @@ impl NamespacePublisher {
                 .session_fold_at_wal_objects()
                 .get(),
         };
-        // The session's close doesn't end the waits of the session's own
-        // fold for the fold lock and a fold permit, because the commits that
-        // the close drains can wait at the write stop for the fold.
+        // A close doesn't end this fold's waits for the fold lock and a fold
+        // permit, because commits that the close drains can wait at the write
+        // stop for this fold. A close does end its wait for a read permit
+        // (see `Self::writer_position`). The worker then publishes those
+        // commits again, and their refusal at the write stop starts the next
+        // fold from the position that the engine loaded.
         match self.fold(when, WhenStopped::Continue).await {
             Ok(NamespaceFold::Folded(folded)) => {
                 let published = folded.response.outcome == FoldWalOutcome::Published;

@@ -549,20 +549,20 @@ async fn an_open_of_a_session_without_a_position_loads_it_or_fails() {
     writer.shutdown().await.expect("shutdown");
 }
 
-/// An operation of a session without a position that loads the position
-/// first, with a read permit.
+/// An operation that first loads the session's position, with a read
+/// permit, when the session keeps none.
 #[derive(Debug, Clone, Copy)]
 enum PositionLoad {
     Snapshot,
     RetentionWindow,
 }
 
-/// Checks that a shutdown ends a snapshot's and a retention window change's
-/// wait for the read permit that a session without a position loads its
-/// position with, and that each returns `shutting_down`. The caller keeps
-/// the runtime's only read permit, as a kept read view does, until the
-/// shutdown returns, so a shutdown that waited for either operation would
-/// never return.
+/// Checks that a shutdown ends a snapshot creation's and a retention window
+/// change's wait for a read permit on a session without a position, and that
+/// each returns `shutting_down`. Each operation waits for the permit to load
+/// the position. The caller keeps the runtime's only read permit until the
+/// shutdown returns, as a kept read view does, so a shutdown that waited for
+/// either operation would never return.
 #[tokio::test]
 async fn a_shutdown_ends_a_wait_for_the_read_permit_that_loads_a_position() {
     for load in [PositionLoad::Snapshot, PositionLoad::RetentionWindow] {
