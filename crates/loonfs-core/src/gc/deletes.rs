@@ -49,7 +49,7 @@ impl CollectionReport for PoolGcResponse {
     }
 }
 
-fn soonest(current_ms: Option<u64>, candidate_ms: Option<u64>) -> Option<u64> {
+pub(super) fn soonest(current_ms: Option<u64>, candidate_ms: Option<u64>) -> Option<u64> {
     current_ms.into_iter().chain(candidate_ms).min()
 }
 

@@ -273,6 +273,81 @@ async fn an_unverified_snapshot_left_without_its_manifest_is_deleted_at_the_grac
         .expect("current view remains readable");
 }
 
+/// Checks that a collection reports the earlier of an unverified snapshot's
+/// two cleanup times (a grace window after its expiry, or after its provider
+/// timestamp) as its next reclamation time, whichever comes first, and that
+/// the first collection to delete the record is the one at that time.
+#[tokio::test]
+async fn an_unverified_snapshot_is_reported_reclaimable_at_its_earlier_cleanup_time() {
+    // Every object other than the snapshot record is a grace window older
+    // than the snapshot, so no other object sets the next reclamation time.
+    let created_at_ms = 2 * GC_GRACE_WINDOW_MS;
+    let expires_at_ms = created_at_ms + 1_000;
+    for modified_at_ms in [expires_at_ms + 1_000, expires_at_ms - 500] {
+        let directory = tempdir().expect("directory");
+        let namespace_id = NamespaceId::parse("demo").expect("namespace");
+        let store = MetadataMapStore::new(
+            MetadataMapStore::aged(
+                LocalFsStore::new(directory.path()).expect("store"),
+                KeyPredicate::any(),
+            ),
+            KeyPredicate::prefix(snapshot_prefix(&namespace_id)),
+            move |mut metadata| {
+                metadata.last_modified_at_ms = Some(modified_at_ms);
+                metadata
+            },
+        );
+        let setup = writer_at("creator", created_at_ms);
+        let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+        fixture.create().await.expect("bootstrap");
+        let owner = SnapshotOwner::User {
+            name: None,
+            expires_at_ms: Some(expires_at_ms),
+            deleted_at_ms: None,
+        };
+        let snapshot = crate::test_support::namespace_store(&store, &namespace_id)
+            .create_snapshot_record(
+                owner,
+                fixture.folded_manifest().await.expect("fold"),
+                &setup.clock(),
+            )
+            .await
+            .map(|(record, _)| crate::snapshot::snapshot_record_summary(record))
+            .expect("snapshot");
+        fixture
+            .write_file_bytes("/file", b"new", None)
+            .await
+            .expect("write");
+        fixture.folded_manifest().await.expect("fold");
+        store
+            .delete(&metadata_manifest_object(
+                &namespace_id,
+                &snapshot.manifest_no,
+            ))
+            .await
+            .expect("delete the snapshot's manifest");
+        let (store, namespace_id) = (&store, &namespace_id);
+        let collect = |now_ms| async move {
+            crate::test_support::namespace_store(store, namespace_id)
+                .gc(&writer_at("collector", now_ms).clock())
+                .await
+                .expect("collect")
+        };
+
+        let reclaimable_at_ms = expires_at_ms.min(modified_at_ms) + GC_GRACE_WINDOW_MS;
+        let young = collect(expires_at_ms).await;
+        assert_eq!(
+            young.next_reclamation_at_ms,
+            Some(reclaimable_at_ms),
+            "modified at {modified_at_ms}"
+        );
+        let early = collect(reclaimable_at_ms - 1).await;
+        assert_eq!(early.deleted_snapshots_by_owner.user, 0);
+        let due = collect(reclaimable_at_ms).await;
+        assert_eq!(due.deleted_snapshots_by_owner.user, 1);
+    }
+}
+
 #[tokio::test]
 async fn snapshot_removed_after_listing_does_not_make_a_collected_basis_corruption() {
     let directory = tempdir().expect("directory");
