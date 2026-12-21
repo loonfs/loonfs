@@ -2,7 +2,7 @@
 //! manifest and its snapshots protect.
 
 use super::charged_set::{ChargedQueue, ChargedSet, CollectionMemory};
-use super::deletes::Decision;
+use super::deletes::{soonest, Decision};
 use super::families::CandidateFamily;
 use super::roots::{
     ListedSnapshotKey, MissingManifest, NamespaceRoots, RetirementStatus, SnapshotManifest,
@@ -214,9 +214,14 @@ impl LiveSet {
                 SnapshotManifest::Missing(MissingManifest::RecordGone) => Decision::Gone,
                 SnapshotManifest::Missing(MissingManifest::UnverifiedUser(record)) => {
                     match sweep_snapshot_record(&snapshot.entry.key, &record, status, now_ms) {
-                        Decision::Retain { .. } => {
-                            unverified_candidate(&namespace.namespace_id, snapshot.entry, now_ms)
-                        }
+                        Decision::Retain {
+                            reclaimable_at_ms, ..
+                        } => unverified_candidate(
+                            &namespace.namespace_id,
+                            snapshot.entry,
+                            reclaimable_at_ms,
+                            now_ms,
+                        ),
                         decision => decision,
                     }
                 }
@@ -278,19 +283,31 @@ fn protect_manifest(objects: &mut ChargedSet<String>, manifest: &LoadedManifest)
 /// manifest is missing, once the record's provider age is at least the grace
 /// window at `now_ms`, and keeps it otherwise. Waiting for the grace window
 /// keeps the collection from deleting a candidate that its creator is still
-/// verifying or deleting (format spec, "Snapshot cleanup").
+/// verifying or deleting (format spec, "Snapshot cleanup"). The ordinary
+/// user snapshot rules delete the record at `record_reclaimable_at_ms`, so a
+/// kept snapshot is reclaimable at the earlier of the two times.
 fn unverified_candidate(
     namespace_id: &NamespaceId,
     snapshot: ListedObject,
+    record_reclaimable_at_ms: Option<u64>,
     now_ms: u64,
 ) -> Decision<GcResponse> {
     let key = snapshot.key.clone();
-    let decision = Decision::aged(
+    let decision = match Decision::aged(
         snapshot,
         GC_GRACE_WINDOW_MS,
         now_ms,
         |report: &mut GcResponse| &mut report.deleted_snapshots_by_owner.user,
-    );
+    ) {
+        Decision::Retain {
+            reason,
+            reclaimable_at_ms,
+        } => Decision::Retain {
+            reason,
+            reclaimable_at_ms: soonest(reclaimable_at_ms, record_reclaimable_at_ms),
+        },
+        decision => decision,
+    };
     if let Decision::Delete { .. } = decision {
         tracing::warn!(
             namespace_id = %namespace_id,
