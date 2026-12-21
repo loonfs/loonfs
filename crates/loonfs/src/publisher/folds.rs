@@ -344,8 +344,11 @@ impl NamespacePublisher {
     /// So the fold keeps the lane only for its put and the boundary read
     /// after it. The lane comes after the fold lock and the fold permit, and
     /// before the engine, which the fold locks only to load a position that
-    /// the session doesn't keep. A fold that has its permit runs to its end,
-    /// so the session's stop doesn't end its wait for the lane.
+    /// the session doesn't keep. The session's stop doesn't end the fold's
+    /// wait for the lane. The stop can end the fold's earlier wait for a read
+    /// permit, which the fold takes only to load a position that the session
+    /// doesn't keep (see [`Self::writer_position`]), and a fold that ends
+    /// there publishes nothing.
     ///
     /// Under [`FoldWhen::PositionHasCommit`], the fold starts only from the
     /// position that the session keeps, and returns the session's refusal of
@@ -553,15 +556,22 @@ impl NamespacePublisher {
     /// alone. It reads the manifest and the WAL tail from the store, so it
     /// takes a read permit from the runtime's execution budget first, as a
     /// read that settles a position does, and a session that keeps its
-    /// position takes none. A call that waited for the engine while another
-    /// task loaded the position returns that position. A fenced session
-    /// returns `writer_fenced`.
+    /// position takes none. The session's stop ends the wait for the read
+    /// permit with the session's refusal (see [`Self::unless_stopped`]) for
+    /// every caller, the session's own fold included. Without that, a caller
+    /// that keeps a read view, and so a read permit, until a shutdown returns
+    /// would deadlock with the shutdown, which waits for the work that waits
+    /// here. A call that waited for the engine while another task loaded the
+    /// position returns that position. A fenced session returns
+    /// `writer_fenced`.
     pub(super) async fn writer_position(&self) -> Result<WriterPosition> {
         drop(self.live_session()?);
         if let Some(position) = self.current_position() {
             return Ok(position);
         }
-        let _permit = self.context.runtime_core.read_permit().await;
+        let _permit = self
+            .unless_stopped(self.context.runtime_core.read_permit())
+            .await?;
         let mut engine = self.lock_engine().await;
         if let Some(position) = engine.writer_position() {
             return Ok(position);
