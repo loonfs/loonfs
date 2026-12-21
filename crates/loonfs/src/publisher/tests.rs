@@ -1194,7 +1194,11 @@ async fn a_commit_left_out_of_a_full_wal_object_waits_out_the_pacing_interval() 
     bounded(
         Duration::from_secs(10),
         recv_commit(
-            admit_commit(&publisher, &namespace_id, create_directory_request("c", "c")),
+            admit_commit(
+                &publisher,
+                &namespace_id,
+                create_directory_request("c", "c"),
+            ),
             "c",
         ),
     )
