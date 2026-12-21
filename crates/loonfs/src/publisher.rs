@@ -277,8 +277,13 @@ struct NamespacePublisherState {
     /// admission order deterministic.
     worker: Option<WorkerHandle>,
     fold: Option<SessionTask>,
-    /// One metadata compaction at a time, started when a fold publishes.
+    /// One metadata compaction at a time, started when a fold publishes. The
+    /// task clears the slot under the same lock that finds no check owed, as
+    /// the worker clears its own (see [`NamespacePublisher::run_compaction`]).
     compaction: Option<SessionTask>,
+    /// Whether a fold published while the compaction task ran, so the task
+    /// calls the compaction path again before it ends.
+    compaction_check_owed: bool,
     /// The number of maintenance calls that hosts run on the session now
     /// (see [`maintenance::AdmittedMaintenance`]), which the session's close
     /// and the runtime's drain wait to reach zero. It's at most the number
@@ -349,6 +354,7 @@ impl NamespacePublisher {
                 worker: None,
                 fold: None,
                 compaction: None,
+                compaction_check_owed: false,
                 maintenance: watch::Sender::new(0),
                 next_task_id: 0,
                 last_publish: None,
