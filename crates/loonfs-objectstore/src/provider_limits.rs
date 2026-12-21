@@ -75,9 +75,9 @@ pub const PROVIDER_TRANSFER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120)
 
 /// Request-phase allowance for a single-request publication.
 ///
-/// LoonFS checks a publication put's retry deadline after each backoff as
-/// well as before it, so no send of the put is admitted after that deadline,
-/// and the largest retry backoff in the bound is a conservative allowance.
+/// LoonFS checks a publication put's retry deadline before each backoff and
+/// again after it, so no retry of the put begins after that deadline. The
+/// largest retry backoff in the bound is therefore a conservative allowance.
 /// The bound is the sum of the operation deadline, the largest
 /// retry backoff, and the transfer attempt timeout, rounded up to 5 minutes,
 /// and the assertion below checks only that sum. The work before a request
