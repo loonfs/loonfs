@@ -1146,9 +1146,11 @@ async fn a_commit_left_out_of_a_full_wal_object_is_planned_before_a_later_one() 
 
 /// Checks that a commit that a full WAL object left out waits out the pacing
 /// interval from its batch's publish, as a request queued behind that
-/// publish does. A and B are one batch, and they fit one WAL object one at a
-/// time. The session's clock stays at the time of A's publish, so B
-/// publishes once the test moves the clock to the end of the interval.
+/// publish does, and that the namespace is idle again once that commit has
+/// its result. A and B are one batch, and they fit one WAL object one at a
+/// time. The session's clock moves only when the test moves it, so B
+/// publishes once the clock reaches the end of the interval, and C, sent
+/// after B's result, publishes without the clock moving again.
 #[tokio::test]
 async fn a_commit_left_out_of_a_full_wal_object_waits_out_the_pacing_interval() {
     use loonfs_types::format::wal::{
@@ -1189,6 +1191,15 @@ async fn a_commit_left_out_of_a_full_wal_object_waits_out_the_pacing_interval() 
         .expect("the commit publishes at the end of the interval")
         .expect("receiver")
         .expect("commit");
+    bounded(
+        Duration::from_secs(10),
+        recv_commit(
+            admit_commit(&publisher, &namespace_id, create_directory_request("c", "c")),
+            "c",
+        ),
+    )
+    .await
+    .expect("a request to the idle namespace publishes at once");
     publisher.wait_for_worker().await;
 }
 
