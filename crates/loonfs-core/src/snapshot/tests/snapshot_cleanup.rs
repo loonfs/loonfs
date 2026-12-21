@@ -273,10 +273,10 @@ async fn an_unverified_snapshot_left_without_its_manifest_is_deleted_at_the_grac
         .expect("current view remains readable");
 }
 
-/// Checks that a collection reports the earlier of an unverified snapshot's
-/// two cleanup times (a grace window after its expiry, or after its provider
-/// timestamp) as its next reclamation time, whichever comes first, and that
-/// the first collection to delete the record is the one at that time.
+/// Checks that a collection reports an unverified snapshot's next
+/// reclamation time as the earlier of its two cleanup times (a grace window
+/// after its expiry or after its provider timestamp), and that the first
+/// collection to delete the record is the one at that time.
 #[tokio::test]
 async fn an_unverified_snapshot_is_reported_reclaimable_at_its_earlier_cleanup_time() {
     // Every object other than the snapshot record is a grace window older

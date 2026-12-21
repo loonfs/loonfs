@@ -283,9 +283,9 @@ fn protect_manifest(objects: &mut ChargedSet<String>, manifest: &LoadedManifest)
 /// manifest is missing, once the record's provider age is at least the grace
 /// window at `now_ms`, and keeps it otherwise. Waiting for the grace window
 /// keeps the collection from deleting a candidate that its creator is still
-/// verifying or deleting (format spec, "Snapshot cleanup"). A kept snapshot
-/// can be reclaimed at the earlier of that time and `record_reclaimable_at_ms`,
-/// the time at which its record's expiry or delete time allows the deletion.
+/// verifying or deleting (format spec, "Snapshot cleanup"). The ordinary
+/// user snapshot rules delete the record at `record_reclaimable_at_ms`, so a
+/// kept snapshot is reclaimable at the earlier of the two times.
 fn unverified_candidate(
     namespace_id: &NamespaceId,
     snapshot: ListedObject,
