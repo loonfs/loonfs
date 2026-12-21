@@ -195,8 +195,9 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
 /// layout rows fill one segment of about 1.2 MB, ordered by content ID, which
 /// is random, so the files' layouts are in different blocks in no order. A
 /// merge that looked the layouts up one at a time would keep one GET of the
-/// segment in flight at once, and the lookups keep at most
-/// `STORE_READS_IN_FLIGHT` in flight.
+/// segment in flight at once. The test watches this segment's GETs alone, so
+/// it checks `STORE_READS_IN_FLIGHT` against the lookups' reads of one
+/// segment, not against all of the merge's reads.
 #[tokio::test]
 async fn a_cold_merge_looks_up_a_forks_layouts_several_at_a_time() {
     const FILES: usize = 600;
