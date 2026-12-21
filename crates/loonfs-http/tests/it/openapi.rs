@@ -197,10 +197,13 @@ fn every_one_of_is_a_discriminated_non_null_union() {
     }
 }
 
+/// Returns whether the server decodes a payload as one wire type.
+type Decode = fn(Value) -> bool;
+
 /// The unions declared without a catch-all, with one payload of each that the server decodes.
 /// `deny_unknown_fields` is on each enum, so one payload shows whether the decoder rejects an
 /// unknown field.
-fn closed_unions() -> Vec<(&'static str, fn(Value) -> bool, Value)> {
+fn closed_unions() -> Vec<(&'static str, Decode, Value)> {
     fn decodes<T: serde::de::DeserializeOwned>(payload: Value) -> bool {
         serde_json::from_value::<T>(payload).is_ok()
     }
