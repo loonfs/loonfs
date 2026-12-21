@@ -420,13 +420,12 @@ impl NamespacePublisher {
                     deliveries.push((waiter, result));
                 }
             }
-            // Every request that the session admitted has an entry in
-            // `in_flight` until its result is delivered, the queued ones
-            // included. When this delivery leaves none, the namespace is idle,
-            // and the next request may return these results, so it publishes
-            // at once. A commit that its batch sent back to the queue keeps its
-            // entry, so the commit waits out the interval from its batch's
-            // start, as a request queued behind that batch does.
+            // Each admitted request keeps its entry in `in_flight` until its
+            // result is delivered, including a commit that its batch sent back
+            // to the queue. With no entry left, the namespace is idle, and the
+            // next request, which may depend on these results, publishes at
+            // once. Otherwise, the commits still waiting publish after the
+            // interval from this batch's start.
             if state.in_flight.is_empty() {
                 state.last_publish = None;
             }

@@ -195,10 +195,10 @@ pub struct RuntimeConfig {
     ///
     /// A request to an idle namespace publishes immediately. The interval
     /// paces the requests that queued behind a publish, and the commits that
-    /// a publish sent back to the queue, so concurrent
-    /// publishes share fewer, larger WAL objects, and each caller still
-    /// waits for its own durable result. Defaults to 15 ms, and zero keeps
-    /// only the batching that publications in flight cause.
+    /// a publish sent back to the queue, so concurrent publishes share fewer,
+    /// larger WAL objects, and each caller still waits for its own durable
+    /// result. Defaults to 15 ms, and zero keeps only the batching that
+    /// publications in flight cause.
     pub min_publish_interval_ms: u64,
     /// Admission limits and write-stop wait that a writable runtime applies
     /// to each namespace's publication requests.
