@@ -470,6 +470,68 @@ async fn closing_and_draining_wait_for_commits_at_the_write_stop() {
         .expect("shut down writer");
 }
 
+/// Checks that a close ends the session fold's wait for the read permit
+/// that loads a dropped position, and that the commit waiting at the write
+/// stop for that fold is still committed. The fold's refusal ends the
+/// commit's wait. The worker then publishes the commit again, and the engine
+/// loads the position without a read permit, refuses the commit at the
+/// write stop, and starts the next fold from that position. The caller
+/// keeps the runtime's only read permit, as a kept read view does, until
+/// the close returns.
+#[tokio::test]
+async fn a_close_refuses_the_session_fold_at_the_read_permit_and_the_waiting_commit_commits() {
+    let fixture = fixture_at_the_write_stop(|builder| {
+        builder.execution_budget(
+            ExecutionBudget::builder()
+                .max_concurrent_folds(NonZeroUsize::MIN)
+                .max_concurrent_reads(NonZeroUsize::MIN)
+                .build(),
+        )
+    })
+    .await;
+    let budget = fixture.writer.execution_budget().clone();
+    let fold_permit = budget.fold_permit().await;
+    let commit = spawn_commit(
+        &fixture.namespace,
+        CommitCandidate::new(create_directory_request("at-the-stop", "at-the-stop")),
+    );
+    // The session's fold loaded nothing: it starts from the position that the
+    // engine's refusal left, and waits for the fold permit.
+    wait_for_fold_waiters(&fixture.writer, 1).await;
+    let kept_view = budget.read_permit().await;
+    let close = tokio::spawn(fixture.namespace.clone().close());
+    wait_until(
+        || {
+            fixture.namespace.session_status()
+                == NamespaceSessionStatus::Closing(SessionEnd::Closed)
+        },
+        "the close stops admitting work",
+    )
+    .await;
+    let namespace_id = NamespaceId::parse("stopped").expect("valid namespace id");
+    fixture
+        .writer
+        .mode
+        .publisher
+        .drop_session_view(&namespace_id)
+        .await;
+    let publisher = fixture.namespace.session().publisher.clone();
+    assert!(publisher.current_position().is_none());
+
+    drop(fold_permit);
+    settle_commit(commit)
+        .await
+        .expect("the next fold commits the waiting commit");
+    let report = bounded(Duration::from_secs(10), close)
+        .await
+        .expect("the close doesn't wait for the read permit")
+        .expect("join the close");
+    assert_eq!(report.closed.map(|closed| closed.drained_commits), Some(1));
+    assert_eq!(counter(&fixture.recorder, "loonfs.publisher.wal_folds"), 1);
+    drop(kept_view);
+    fixture.writer.shutdown().await.expect("shut down writer");
+}
+
 /// Checks that a commit whose WAL put has an unknown outcome and brings
 /// the tail to the write stop keeps `outcome_unknown` instead of waiting at
 /// the write stop, and that the same request sent again through a new
