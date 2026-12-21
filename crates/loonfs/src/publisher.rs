@@ -291,9 +291,9 @@ struct NamespacePublisherState {
     /// of the session's handles' calls in flight.
     maintenance: watch::Sender<usize>,
     next_task_id: u64,
-    /// The last reserved WAL put. `None` is an idle namespace: nothing was
-    /// queued when its last batch settled, so the next request publishes
-    /// immediately.
+    /// The last reserved WAL put. `None` is an idle namespace: the last
+    /// delivery of results left no admitted request waiting for one, so the
+    /// next request publishes immediately.
     last_publish: Option<Observation>,
     /// The seq of the newest commit this session published, and `None`
     /// before its first.
