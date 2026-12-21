@@ -263,6 +263,12 @@ struct AssemblyClock {
 
 impl AssemblyClock {
     async fn new() -> Self {
+        Self::paced(0).await
+    }
+
+    /// Returns the fixture in a runtime whose publications start at least
+    /// `min_publish_interval_ms` apart.
+    async fn paced(min_publish_interval_ms: u64) -> Self {
         let directory = tempdir().expect("directory");
         let namespace_id = NamespaceId::parse("late-proof").expect("namespace");
         let clock = Arc::new(ManualClock::new(
@@ -282,14 +288,14 @@ impl AssemblyClock {
             },
         ));
         let recorder = Arc::new(DefaultMetricsRecorder::new());
-        let writer = TestCore {
+        let mut core = TestCore {
             timer: clock.clone(),
             wall_clock: clock.clone(),
             metrics_recorder: Some(recorder.clone()),
-            ..TestCore::unpaced()
-        }
-        .writer(store.clone())
-        .await;
+            ..TestCore::default()
+        };
+        core.config.min_publish_interval_ms = min_publish_interval_ms;
+        let writer = core.writer(store.clone()).await;
         writer
             .create_namespace(&namespace_id)
             .await
@@ -416,6 +422,31 @@ async fn a_commit_whose_proof_expires_while_its_batch_plans_sends_the_others_bac
     );
     assert!(merged.merge.is_some());
     assert_eq!(recv_committed(later, "later").await.0, CommitSeq(7));
+    fixture.publisher.wait_for_worker().await;
+}
+
+/// Checks that a commit that a batch sends back at an expired content proof
+/// waits out the pacing interval from that batch's start, because the batch
+/// took the publish slot although it sent no put. The session's clock moves
+/// only at each assembly, so the append publishes once the test moves the
+/// clock to the end of the interval.
+#[tokio::test]
+async fn a_commit_sent_back_at_an_expired_proof_waits_out_the_pacing_interval() {
+    let fixture = AssemblyClock::paced(400).await;
+    let expiring = fixture.expiring_put("expires", ASSEMBLY_MS / 2).await;
+    let slot_at_ms = fixture.clock.now_ms();
+    let [mut append, expired] = fixture.admit_batch([append_to_a("append"), expiring]);
+    assert_eq!(
+        recv_error(expired).await.code(),
+        ErrorCode::ContentNotPrepared
+    );
+
+    bounded(Duration::from_millis(200), &mut append)
+        .await
+        .expect_err("a commit sent back to the queue waits out the pacing interval");
+    fixture.clock.set_ms(slot_at_ms + 400);
+    let (_, committed_at_ms) = recv_committed(append, "append").await;
+    assert!(committed_at_ms >= slot_at_ms + 400, "{committed_at_ms}");
     fixture.publisher.wait_for_worker().await;
 }
 

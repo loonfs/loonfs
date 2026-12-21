@@ -341,7 +341,8 @@ async fn a_merge_left_out_of_a_full_wal_object_commits_in_the_next_one() {
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::prefix(wal_prefix(&namespace_id)),
     ));
-    let (_session, publisher) = inline_limit_publisher(&store, &namespace_id).await;
+    let (_session, publisher) =
+        inline_limit_publisher(&store, &namespace_id, TestCore::unpaced()).await;
     let [a, b, merged] = admit_all(
         &publisher,
         [

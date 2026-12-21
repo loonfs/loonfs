@@ -403,11 +403,6 @@ impl NamespacePublisher {
         let mut wait_traces = Vec::new();
         {
             let mut state = self.lock_state();
-            // Nothing queued behind this publish means no load to batch, and the
-            // next request may return these results: it publishes at once.
-            if state.queue.is_empty() {
-                state.last_publish = None;
-            }
             assert_eq!(
                 results.len(),
                 requests.len(),
@@ -424,6 +419,16 @@ impl NamespacePublisher {
                 if let Some(waiter) = state.in_flight.remove(&request) {
                     deliveries.push((waiter, result));
                 }
+            }
+            // Every request that the session admitted has an entry in
+            // `in_flight` until its result is delivered, the queued ones
+            // included. When this delivery leaves none, the namespace is idle,
+            // and the next request may return these results, so it publishes
+            // at once. A commit that its batch sent back to the queue keeps its
+            // entry, so the commit waits out the interval from its batch's
+            // start, as a request queued behind that batch does.
+            if state.in_flight.is_empty() {
+                state.last_publish = None;
             }
         }
 

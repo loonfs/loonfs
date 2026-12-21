@@ -779,7 +779,8 @@ async fn publisher_splits_batches_at_the_inline_limit_without_failing_commits() 
             LocalFsStore::new(directory.path()).expect("store"),
             KeyPredicate::prefix(wal_prefix(&namespace_id)),
         ));
-        let (_session, publisher) = inline_limit_publisher(&store, &namespace_id).await;
+        let (_session, publisher) =
+            inline_limit_publisher(&store, &namespace_id, TestCore::unpaced()).await;
         let half = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES / MAX_WAL_INLINE_CONTENT_BYTES / 2;
         let mut responses = Vec::new();
         for (name, count) in [("first", half), ("second", half + extra_values)] {
@@ -947,15 +948,16 @@ fn join_queued_batches(publisher: &NamespacePublisher) {
     });
 }
 
-/// Returns a publisher whose WAL objects take the whole inline limit, after
-/// a first commit, with `store` reset, so that it records only later puts.
+/// Returns a publisher whose WAL objects take the whole inline limit, in a
+/// runtime with the other settings and the clocks of `core`, after a first
+/// commit, with `store` reset, so that it records only later puts.
 async fn inline_limit_publisher(
     store: &Arc<RecordingStore<LocalFsStore>>,
     namespace_id: &NamespaceId,
+    mut core: TestCore,
 ) -> (TestSession, NamespacePublisher) {
     use loonfs_types::format::wal::MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
 
-    let mut core = TestCore::unpaced();
     core.config
         .inline_content
         .inline_content_wal_object_budget_bytes = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
@@ -1102,7 +1104,8 @@ async fn a_commit_left_out_of_a_full_wal_object_is_planned_before_a_later_one() 
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::prefix(wal_prefix(&namespace_id)),
     ));
-    let (_session, publisher) = inline_limit_publisher(&store, &namespace_id).await;
+    let (_session, publisher) =
+        inline_limit_publisher(&store, &namespace_id, TestCore::unpaced()).await;
     // Three quarters of the WAL object's inline limit each, so that A and B
     // fit one at a time and not together.
     let values = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES / MAX_WAL_INLINE_CONTENT_BYTES * 3 / 4;
@@ -1138,6 +1141,54 @@ async fn a_commit_left_out_of_a_full_wal_object_is_planned_before_a_later_one() 
         ]
     );
     assert_eq!(store.count(OperationSelector::PutCreateIfAbsent), 3);
+    publisher.wait_for_worker().await;
+}
+
+/// Checks that a commit that a full WAL object left out waits out the pacing
+/// interval from its batch's publish, as a request queued behind that
+/// publish does. A and B are one batch, and they fit one WAL object one at a
+/// time. The session's clock stays at the time of A's publish, so B
+/// publishes once the test moves the clock to the end of the interval.
+#[tokio::test]
+async fn a_commit_left_out_of_a_full_wal_object_waits_out_the_pacing_interval() {
+    use loonfs_types::format::wal::{
+        MAX_WAL_INLINE_CONTENT_BYTES, MAX_WAL_OBJECT_INLINE_CONTENT_BYTES,
+    };
+
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("paced-full-batch").expect("namespace");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+    ));
+    let timer = Arc::new(ManualClock::new(0));
+    let mut core = TestCore {
+        timer: timer.clone(),
+        ..TestCore::default()
+    };
+    core.config.min_publish_interval_ms = 400;
+    let (_session, publisher) = inline_limit_publisher(&store, &namespace_id, core).await;
+    let values = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES / MAX_WAL_INLINE_CONTENT_BYTES * 3 / 4;
+    let [a, mut b] = ["a", "b"].map(|name| {
+        try_admit_candidate(
+            &publisher,
+            &namespace_id,
+            inline_put_candidate(name, values),
+        )
+        .expect("admit")
+    });
+    join_queued_batches(&publisher);
+    recv_commit(a, "a").await;
+
+    bounded(Duration::from_millis(200), &mut b)
+        .await
+        .expect_err("a commit that its batch left out waits out the pacing interval");
+    timer.set_ms(400);
+    bounded(Duration::from_secs(10), b)
+        .await
+        .expect("the commit publishes at the end of the interval")
+        .expect("receiver")
+        .expect("commit");
     publisher.wait_for_worker().await;
 }
 
