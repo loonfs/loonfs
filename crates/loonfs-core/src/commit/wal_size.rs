@@ -79,8 +79,10 @@ const CONTENT_REF_BYTES: usize = cbor_map_bytes(&[
     ("size_bytes", INTEGER_BYTES),
     ("checksum", CHECKSUM_BYTES),
 ]);
-const POSITION_BYTES: usize =
-    cbor_map_bytes(&[("seq", INTEGER_BYTES), ("delta_index", INDEX_BYTES)]);
+const POSITION_BYTES: usize = cbor_map_bytes(&[
+    ("committed_seq", INTEGER_BYTES),
+    ("delta_index", INDEX_BYTES),
+]);
 /// A revision delta, with the file's current edge, whose summary row replay
 /// writes under that edge.
 const REVISION_BYTES: usize = delta_bytes(
