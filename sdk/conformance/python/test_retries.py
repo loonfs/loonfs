@@ -3,6 +3,7 @@ envelope, only when it has Retry-After, and another server's error response
 when its status is 408, 429, 500, 502, 503 or 504."""
 
 import asyncio
+import gzip
 
 import httpx
 import pytest
@@ -257,6 +258,21 @@ def test_a_file_read_returns_a_final_error_with_its_whole_body(monkeypatch):
         read_file(monkeypatch, respond)
     assert error.value.status_code == 409
     assert len(error.value.body) == 4 * 1024 * 1024
+
+
+@pytest.mark.parametrize("size", [3, 4 * 1024 * 1024])
+def test_a_file_read_error_has_no_content_length_of_its_compressed_body(monkeypatch, size):
+    """The retry rule decompresses an error's body before the caller reads it,
+    so a Content-Length that counts the compressed bytes would be wrong."""
+    compressed = gzip.compress(b"x" * size)
+
+    def respond(request_number):
+        return httpx.Response(409, headers={"content-encoding": "gzip", **RETRY_AFTER}, content=compressed)
+
+    with pytest.raises(ApiError) as error:
+        read_file(monkeypatch, respond)
+    assert len(error.value.body) == size
+    assert error.value.headers.get("content-length") in (None, str(size))
 
 
 def test_a_raw_upload_is_sent_once(monkeypatch):

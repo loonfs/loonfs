@@ -122,9 +122,11 @@ source = replace_once(
     "\n"
     "\n"
     "def _with_body(response: httpx.Response, content: typing.Any) -> httpx.Response:\n"
-    "    # The new body is decoded, so it has no content encoding.\n"
+    "    # The new body is decompressed, so the headers that describe the\n"
+    "    # compressed body don't apply to it.\n"
     "    headers = response.headers.copy()\n"
     '    headers.pop("content-encoding", None)\n'
+    '    headers.pop("content-length", None)\n'
     "    return httpx.Response(response.status_code, headers=headers, content=content, request=response.request)\n"
     "\n"
     "\n"
