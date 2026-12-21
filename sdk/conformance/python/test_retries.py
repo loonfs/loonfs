@@ -207,8 +207,9 @@ def test_a_file_read_resends_without_the_body_when_the_status_and_the_header_dec
     assert unavailable.bytes_read == 0
 
 
-# A proxy's error body that is longer than the most that the client reads of
-# an error response before it resends the request (1 MiB), in 64 KiB chunks.
+# A proxy's 4 MiB error body in 64 KiB chunks. The client reads at most 1 MiB
+# of an error, plus the rest of the chunk that crosses 1 MiB, before it
+# resends the request.
 LARGE_ERROR_CHUNKS = [b"x" * (64 * 1024)] * 64
 
 
@@ -247,8 +248,9 @@ def test_an_asynchronous_file_read_resends_after_reading_at_most_1_mib_of_an_err
 
 
 def test_a_file_read_returns_a_final_error_with_its_whole_body(monkeypatch):
-    """Another server's 409 with Retry-After is final, so the error has the
-    body, including the part after the bytes that the retry rule read."""
+    """The client doesn't resend another server's 409 with Retry-After, so the
+    error carries the whole body, including the bytes after the 1 MiB that the
+    retry rule read."""
     conflict = Body(LARGE_ERROR_CHUNKS)
 
     def respond(request_number):
