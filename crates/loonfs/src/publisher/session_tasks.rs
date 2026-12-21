@@ -136,8 +136,6 @@ impl NamespacePublisher {
             state.compaction_check_owed = true;
             return;
         }
-        // The new task's first call reads every manifest published so far.
-        state.compaction_check_owed = false;
         let publisher = self.clone();
         let compaction = self.spawn_session_task(&mut state, "compaction", async move {
             publisher.run_compaction().await;
@@ -160,10 +158,12 @@ impl NamespacePublisher {
     /// call once the session no longer admits work (the check that
     /// [`Self::start_compaction`] makes). The next fold starts it again.
     ///
-    /// The task reads the owed check and clears its slot under one state
-    /// lock, as the worker clears its own (see `clear_worker_if_idle`), so a
-    /// fold that finishes before that lock leaves a check that the task
-    /// makes, and a fold that finishes after it finds no task and starts one.
+    /// The task clears the owed check before each call, under the lock of
+    /// its admission check. After the call, it reads the owed check and
+    /// clears its slot under one state lock, as the worker clears its own
+    /// (see `clear_worker_if_idle`), so a fold that finishes before that lock
+    /// leaves a check that the task makes, and a fold that finishes after it
+    /// finds no task and starts one.
     ///
     /// Each unit takes the namespace's compaction lock and a compaction
     /// permit for itself, so this task and a host's metadata call on the
@@ -172,10 +172,16 @@ impl NamespacePublisher {
     /// unit.
     async fn run_compaction(&self) {
         loop {
-            if self.context.writer.upgrade().is_none()
-                || self.admitted_session(&self.lock_state()).is_err()
-            {
+            if self.context.writer.upgrade().is_none() {
                 return;
+            }
+            {
+                let mut state = self.lock_state();
+                if self.admitted_session(&state).is_err() {
+                    return;
+                }
+                // The call reads every manifest published before it starts.
+                state.compaction_check_owed = false;
             }
             let result = Box::pin(self.compact_namespace(None, &self.stop)).await;
             match result {

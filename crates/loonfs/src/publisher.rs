@@ -281,8 +281,9 @@ struct NamespacePublisherState {
     /// task clears the slot under the same lock that finds no check owed, as
     /// the worker clears its own (see [`NamespacePublisher::run_compaction`]).
     compaction: Option<SessionTask>,
-    /// Whether a fold published while the compaction task ran, so the task
-    /// calls the compaction path again before it ends.
+    /// Whether a fold published during the compaction task's current call,
+    /// which may have read an older manifest, so the task calls again before
+    /// it ends.
     compaction_check_owed: bool,
     /// The number of maintenance calls that hosts run on the session now
     /// (see [`maintenance::AdmittedMaintenance`]), which the session's close
