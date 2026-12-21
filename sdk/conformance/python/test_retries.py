@@ -3,6 +3,7 @@ envelope, only when it has Retry-After, and another server's error response
 when its status is 408, 429, 500, 502, 503 or 504."""
 
 import asyncio
+import gzip
 
 import httpx
 import pytest
@@ -113,20 +114,25 @@ def test_an_asynchronous_file_read_follows_the_retry_rule(monkeypatch, response,
     assert len(requests) == expected
 
 
-class Body(httpx.SyncByteStream):
-    """A response body that records whether the client read it, and that can
-    fail after its chunks."""
+class Body(httpx.SyncByteStream, httpx.AsyncByteStream):
+    """A response body that records how many of its bytes the client read, and
+    that can fail after its chunks."""
 
     def __init__(self, chunks, error=None):
         self.chunks = chunks
         self.error = error
-        self.was_read = False
+        self.bytes_read = 0
 
     def __iter__(self):
-        self.was_read = True
-        yield from self.chunks
+        for chunk in self.chunks:
+            self.bytes_read += len(chunk)
+            yield chunk
         if self.error is not None:
             raise self.error
+
+    async def __aiter__(self):
+        for chunk in self:
+            yield chunk
 
 
 def read_file(monkeypatch, respond):
@@ -198,7 +204,77 @@ def test_a_file_read_resends_without_the_body_when_the_status_and_the_header_dec
         return httpx.Response(200, content=b"abc")
 
     assert read_file(monkeypatch, respond) == (b"abc", 2)
-    assert not unavailable.was_read
+    assert unavailable.bytes_read == 0
+
+
+# A proxy's 4 MiB error body in 64 KiB chunks. The client reads at most 1 MiB
+# of an error, plus the rest of the chunk that crosses 1 MiB, before it
+# resends the request.
+LARGE_ERROR_CHUNKS = [b"x" * (64 * 1024)] * 64
+
+
+def test_a_file_read_resends_after_reading_at_most_1_mib_of_an_error(monkeypatch):
+    unavailable = Body(LARGE_ERROR_CHUNKS)
+
+    def respond(request_number):
+        if request_number == 1:
+            return httpx.Response(503, stream=unavailable)
+        return httpx.Response(200, content=b"abc")
+
+    assert read_file(monkeypatch, respond) == (b"abc", 2)
+    assert unavailable.bytes_read == 1024 * 1024 + 64 * 1024
+
+
+def test_an_asynchronous_file_read_resends_after_reading_at_most_1_mib_of_an_error(monkeypatch):
+    monkeypatch.setattr(http_client, "_retry_timeout", lambda response, retries: 0)
+    unavailable = Body(LARGE_ERROR_CHUNKS)
+    requests = []
+
+    def handle(request):
+        requests.append(request.url.path)
+        if len(requests) == 1:
+            return httpx.Response(503, stream=unavailable)
+        return httpx.Response(200, content=b"abc")
+
+    async def read():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = AsyncLoonFS(base_url="http://api.test", token="token", httpx_client=http)
+            chunks = client.files.content("demo", path="/file", request_options={"max_retries": 1})
+            return b"".join([chunk async for chunk in chunks])
+
+    assert asyncio.run(read()) == b"abc"
+    assert len(requests) == 2
+    assert unavailable.bytes_read == 1024 * 1024 + 64 * 1024
+
+
+def test_a_file_read_returns_a_final_error_with_its_whole_body(monkeypatch):
+    """The client doesn't resend another server's 409 with Retry-After, so the
+    error carries the whole body, including the bytes after the 1 MiB that the
+    retry rule read."""
+    conflict = Body(LARGE_ERROR_CHUNKS)
+
+    def respond(request_number):
+        return httpx.Response(409, headers=RETRY_AFTER, stream=conflict)
+
+    with pytest.raises(ApiError) as error:
+        read_file(monkeypatch, respond)
+    assert error.value.status_code == 409
+    assert len(error.value.body) == 4 * 1024 * 1024
+
+
+@pytest.mark.parametrize("size", [3, 4 * 1024 * 1024])
+def test_a_file_read_error_has_no_content_length_of_its_compressed_body(monkeypatch, size):
+    """The retry rule decompresses an error's body before the caller reads it,
+    so a Content-Length that counts the compressed bytes would be wrong."""
+    compressed = gzip.compress(b"x" * size)
+
+    def respond(request_number):
+        return httpx.Response(409, headers={"content-encoding": "gzip", **RETRY_AFTER}, content=compressed)
+
+    with pytest.raises(ApiError) as error:
+        read_file(monkeypatch, respond)
+    assert len(error.value.body) == size
+    assert error.value.headers.get("content-length") in (None, str(size))
 
 
 def test_a_raw_upload_is_sent_once(monkeypatch):
